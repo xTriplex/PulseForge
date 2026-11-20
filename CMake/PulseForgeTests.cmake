@@ -212,12 +212,14 @@ if(BUILD_TESTING)
 		Tests/DerivedDataArtifactStoreTests.cpp
 		Tests/DerivedAssetPreparationTests.cpp
 		Tests/DerivedDataG06Workload.cpp
+		Tests/MaterialGraphCompilerOwnershipTests.cpp
 		Tests/EnvironmentLightingCacheTests.cpp
 		Tests/AssetUploadBudgetTests.cpp
 	)
 	target_include_directories(PulseForgeDerivedDataTests PRIVATE Tests PulseForge/Vendor/json/include)
 	target_link_libraries(PulseForgeDerivedDataTests PRIVATE
 		PulseForgeAssetPreparation PulseForgeDerivedData PulseForgeAssetCpuProducts PulseForgeSceneRenderer)
+	target_link_libraries(PulseForgeDerivedDataTests PRIVATE PulseForgeMaterialGraphCompiler)
 	set_property(TARGET PulseForgeDerivedDataTests PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
 	add_test(NAME PulseForge.DerivedData COMMAND PulseForgeDerivedDataTests)
 	add_executable(PulseForgeDerivedDataConsumer Tests/ModuleConsumers/DerivedDataConsumer.cpp)

@@ -1989,24 +1989,24 @@ void RunMaterialGraphSourceTests(TestRunner& Tests)
 	ColorCompileRequest.Source = ColorSource;
 	ColorCompileRequest.ToolchainFingerprint = CompileRequest.ToolchainFingerprint;
 	const auto ColorCompiled = MaterialGraphCompiler::Compile(ColorCompileRequest);
-	PF_CHECK(Tests, ColorCompiled && ColorCompiled->SemanticRecipe.find("float3 GraphMaterialBaseColor(float2 GraphUV0)") != std::string::npos &&
-		ColorCompiled->SemanticRecipe.find("float3(") != std::string::npos);
+	PF_CHECK(Tests, ColorCompiled && ColorCompiled->Code->SemanticRecipe.find("float3 GraphMaterialBaseColor(float2 GraphUV0)") != std::string::npos &&
+		ColorCompiled->Code->SemanticRecipe.find("float3(") != std::string::npos);
 	MaterialGraphCompileRequest TextureCompileRequest;
 	TextureCompileRequest.Source = TextureSource;
 	TextureCompileRequest.ToolchainFingerprint = CompileRequest.ToolchainFingerprint;
 	const auto TextureCompiled = MaterialGraphCompiler::Compile(TextureCompileRequest);
-	PF_CHECK(Tests, TextureCompiled && TextureCompiled->SemanticRecipe.find("PULSEFORGE_GRAPH_SAMPLES_BASE_COLOR_TEXTURE") != std::string::npos &&
-		TextureCompiled->SemanticRecipe.find("DiffuseTexture.Sample(DiffuseSampler, e0).rgb") != std::string::npos &&
-		TextureCompiled->SemanticRecipe.find("float3 GraphMaterialBaseColor(float2 GraphUV0)") != std::string::npos);
+	PF_CHECK(Tests, TextureCompiled && TextureCompiled->Code->SemanticRecipe.find("PULSEFORGE_GRAPH_SAMPLES_BASE_COLOR_TEXTURE") != std::string::npos &&
+		TextureCompiled->Code->SemanticRecipe.find("DiffuseTexture.Sample(DiffuseSampler, e0).rgb") != std::string::npos &&
+		TextureCompiled->Code->SemanticRecipe.find("float3 GraphMaterialBaseColor(float2 GraphUV0)") != std::string::npos);
 	MaterialGraphCompileRequest PbrOutputsCompileRequest;
 	PbrOutputsCompileRequest.Source = PbrOutputs;
 	PbrOutputsCompileRequest.ToolchainFingerprint = CompileRequest.ToolchainFingerprint;
 	const auto PbrOutputsCompiled = MaterialGraphCompiler::Compile(PbrOutputsCompileRequest);
 	PF_CHECK(Tests, PbrOutputsCompiled &&
-		PbrOutputsCompiled->SemanticRecipe.find("PULSEFORGE_GRAPH_OVERRIDES_METALLIC") != std::string::npos &&
-		PbrOutputsCompiled->SemanticRecipe.find("PULSEFORGE_GRAPH_OVERRIDES_ROUGHNESS") != std::string::npos &&
-		PbrOutputsCompiled->SemanticRecipe.find("GraphMaterialMetallic(float2 GraphUV0)") != std::string::npos &&
-		PbrOutputsCompiled->SemanticRecipe.find("GraphMaterialRoughness(float2 GraphUV0)") != std::string::npos);
+		PbrOutputsCompiled->Code->SemanticRecipe.find("PULSEFORGE_GRAPH_OVERRIDES_METALLIC") != std::string::npos &&
+		PbrOutputsCompiled->Code->SemanticRecipe.find("PULSEFORGE_GRAPH_OVERRIDES_ROUGHNESS") != std::string::npos &&
+		PbrOutputsCompiled->Code->SemanticRecipe.find("GraphMaterialMetallic(float2 GraphUV0)") != std::string::npos &&
+		PbrOutputsCompiled->Code->SemanticRecipe.find("GraphMaterialRoughness(float2 GraphUV0)") != std::string::npos);
 	std::error_code CacheRootError;
 	const auto CacheRoot = std::filesystem::canonical(std::filesystem::temp_directory_path(CacheRootError), CacheRootError) /
 		("PF-MaterialGraphDDC-" + CacheID->ToString());
@@ -2028,10 +2028,10 @@ void RunMaterialGraphSourceTests(TestRunner& Tests)
 	{
 		PF_CHECK(Tests, Compiled->SourceNodes.size() == 3 &&
 			std::find(Compiled->SourceNodes.begin(), Compiled->SourceNodes.end(), UUID(1, 4)) != Compiled->SourceNodes.end());
-		PF_CHECK(Tests, Compiled->SpirV.size() >= 20);
-		PF_CHECK(Tests, Compiled->SpirV[0] == std::byte{ 0x03 } && Compiled->SpirV[1] == std::byte{ 0x02 } &&
-			Compiled->SpirV[2] == std::byte{ 0x23 } && Compiled->SpirV[3] == std::byte{ 0x07 });
-		PF_CHECK(Tests, Compiled->RecipeFingerprint.size() == 32);
+		PF_CHECK(Tests, Compiled->Code && Compiled->Code->SpirV.size() >= 20);
+		PF_CHECK(Tests, Compiled->Code->SpirV[0] == std::byte{ 0x03 } && Compiled->Code->SpirV[1] == std::byte{ 0x02 } &&
+			Compiled->Code->SpirV[2] == std::byte{ 0x23 } && Compiled->Code->SpirV[3] == std::byte{ 0x07 });
+		PF_CHECK(Tests, Compiled->Code->RecipeFingerprint.size() == 32);
 		auto Moved = Source;
 		std::reverse(Moved.Nodes.begin(), Moved.Nodes.end());
 		std::reverse(Moved.Connections.begin(), Moved.Connections.end());
@@ -2041,7 +2041,7 @@ void RunMaterialGraphSourceTests(TestRunner& Tests)
 		PF_CHECK(Tests, MovedSerialized && *MovedSerialized != *Serialized);
 		auto Recompiled = MaterialGraphCompiler::Compile(MaterialGraphCompileRequest{
 			Moved, {}, CompileRequest.ToolchainFingerprint });
-		PF_CHECK(Tests, Recompiled && Recompiled->RecipeFingerprint == Compiled->RecipeFingerprint);
+		PF_CHECK(Tests, Recompiled && Recompiled->Code->RecipeFingerprint == Compiled->Code->RecipeFingerprint);
 		auto Rerouted = Source;
 		Rerouted.Nodes.push_back({ UUID(1, 6), MaterialGraphNodeKind::Reroute, 0.0f, {} });
 		std::erase_if(Rerouted.Connections, [](const MaterialGraphConnection& Connection)
@@ -2053,17 +2053,17 @@ void RunMaterialGraphSourceTests(TestRunner& Tests)
 		MaterialGraphCompileRequest ReroutedRequest = CompileRequest;
 		ReroutedRequest.Source = Rerouted;
 		const auto ReroutedCompile = MaterialGraphCompiler::Compile(ReroutedRequest);
-		PF_CHECK(Tests, ReroutedCompile && ReroutedCompile->RecipeFingerprint == Compiled->RecipeFingerprint);
+		PF_CHECK(Tests, ReroutedCompile && ReroutedCompile->Code->RecipeFingerprint == Compiled->Code->RecipeFingerprint);
 		auto SemanticEdit = Source;
 		SemanticEdit.Nodes[0].Value += 0.125f;
 		auto SemanticRecompiled = MaterialGraphCompiler::Compile(MaterialGraphCompileRequest{
 			SemanticEdit, {}, CompileRequest.ToolchainFingerprint });
-		PF_CHECK(Tests, SemanticRecompiled && SemanticRecompiled->RecipeFingerprint != Compiled->RecipeFingerprint);
+		PF_CHECK(Tests, SemanticRecompiled && SemanticRecompiled->Code->RecipeFingerprint != Compiled->Code->RecipeFingerprint);
 		MaterialGraphCompileRequest CachedCompile = CompileRequest;
 		CachedCompile.CompilerExecutable = "missing-after-first-compile.exe";
 		auto CacheHit = MaterialGraphCompiler::Compile(CachedCompile);
-		PF_CHECK(Tests, CacheHit && CacheHit->SpirV == Compiled->SpirV &&
-			CacheHit->RecipeFingerprint == Compiled->RecipeFingerprint && DxcProcessLaunches == 1);
+		PF_CHECK(Tests, CacheHit && CacheHit->Code->SpirV == Compiled->Code->SpirV &&
+			CacheHit->Code->RecipeFingerprint == Compiled->Code->RecipeFingerprint && DxcProcessLaunches == 1);
 		int CachedGenerationChecks = 0;
 		CachedCompile.IsGenerationCurrent = [&CachedGenerationChecks](uint64_t)
 			{ return ++CachedGenerationChecks == 1; };
@@ -2091,7 +2091,7 @@ void RunMaterialGraphSourceTests(TestRunner& Tests)
 				std::abs(ParameterValueIdentity->Parameters[0].DefaultValue - 0.45f) < 0.0001f);
 			auto ParameterValueChanged = MaterialGraphCompiler::Compile(ParameterRequest);
 			PF_CHECK(Tests, ParameterValueChanged &&
-				ParameterValueChanged->RecipeFingerprint == ParameterCompiled->RecipeFingerprint);
+				ParameterValueChanged->Code->RecipeFingerprint == ParameterCompiled->Code->RecipeFingerprint);
 			PF_CHECK(Tests, ParameterValueChanged && ParameterValueChanged->Parameters.size() == 1 &&
 				std::abs(ParameterValueChanged->Parameters[0].DefaultValue - 0.45f) < 0.0001f);
 			ParameterGraph.Nodes[0].X += 240.0;
@@ -2303,7 +2303,7 @@ void RunMaterialGraphSourceTests(TestRunner& Tests)
 	if (Compiled)
 	{
 		CookedGraphMaterialProduct Product;
-		Product.RecipeFingerprint = Compiled->RecipeFingerprint;
+		Product.RecipeFingerprint = Compiled->Code->RecipeFingerprint;
 		Product.Material.BaseColorFactor = { 0.25f, 0.5f, 0.75f, 0.6f };
 		Product.Material.MetallicFactor = 0.35f;
 		Product.Material.RoughnessFactor = 0.42f;
@@ -2312,7 +2312,7 @@ void RunMaterialGraphSourceTests(TestRunner& Tests)
 		Product.Material.DoubleSided = true;
 		for (const auto& Parameter : Compiled->Parameters)
 			Product.Parameters.push_back({ Parameter.ID, Parameter.Name, Parameter.DefaultValue });
-		Product.SpirV = Compiled->SpirV;
+		Product.SpirV = Compiled->Code->SpirV;
 		auto ProductBytes = Detail::EncodeGraphMaterialProduct(Product);
 		PF_CHECK(Tests, ProductBytes.has_value());
 		if (ProductBytes)

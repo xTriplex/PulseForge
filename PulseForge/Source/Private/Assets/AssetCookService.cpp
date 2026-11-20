@@ -1055,7 +1055,7 @@ namespace PulseForge
 								? AssetCookErrorCode::Cancelled : AssetCookErrorCode::ProductProcessingFailed,
 								"Graph material compilation failed: " + Compiled.error().Message, Product.SourcePath, Product.Asset));
 						CookedGraphMaterialProduct GraphProduct;
-						GraphProduct.RecipeFingerprint = Compiled->RecipeFingerprint;
+						GraphProduct.RecipeFingerprint = Compiled->Code->RecipeFingerprint;
 						GraphProduct.Material.BaseColorTexture = Material->BaseColorTexture;
 						GraphProduct.Material.MetallicRoughnessTexture = Material->MetallicRoughnessTexture;
 						GraphProduct.Material.NormalTexture = Material->NormalTexture;
@@ -1074,7 +1074,7 @@ namespace PulseForge
 						GraphProduct.Material.DoubleSided = Material->DoubleSided;
 						for (const auto& Parameter : Compiled->Parameters)
 							GraphProduct.Parameters.push_back({ Parameter.ID, Parameter.Name, Parameter.DefaultValue });
-						GraphProduct.SpirV = std::move(Compiled->SpirV);
+						GraphProduct.SpirV = Compiled->Code->SpirV;
 						auto Encoded = Detail::EncodeGraphMaterialProduct(GraphProduct);
 						if (!Encoded) return std::unexpected(Error(AssetCookErrorCode::SerializationFailed, Encoded.error(), Product.SourcePath, Product.Asset));
 						Bytes = std::move(*Encoded);

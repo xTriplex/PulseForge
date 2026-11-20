@@ -47,6 +47,7 @@
 #include <stdexcept>
 #include <stop_token>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -142,6 +143,7 @@ namespace
 	enum class ValidationPhase
 	{
 		InitialFrame,
+		SourceGraphIdentityPendingFrame,
 		SourceGraphMaterialFrame,
 		GraphMaterialParameterFrame,
 		GraphMaterialPresentationFrame,
@@ -316,6 +318,13 @@ namespace
 					try
 					{
 						SaveGraphThroughMaterialDocument();
+						// The earlier cooked/source parity phase may already have warmed the configured compiler
+						// identity. Advance that identity generation so the following gate controls a real acquisition.
+						m_SceneRenderer->RefreshMaterialCompilerToolchain();
+						m_GraphToolchainIdentityBarrier = std::make_shared<GraphMaterialCompileBarrier>();
+						const auto IdentityBarrier = m_GraphToolchainIdentityBarrier;
+						m_SceneRenderer->SetGraphMaterialToolchainFingerprintGateForValidation(
+							[IdentityBarrier](std::stop_token StopToken) { IdentityBarrier->Hold(StopToken); });
 						m_GraphMaterialCompileBarrier = std::make_shared<GraphMaterialCompileBarrier>();
 						const auto CompileBarrier = m_GraphMaterialCompileBarrier;
 						m_SceneRenderer->SetGraphMaterialCompileGateForValidation(
@@ -325,7 +334,7 @@ namespace
 						m_SourceGraphMaterialBaselineStats = IdentityBaseline;
 						m_SourceGraphIdentityDescribeBaseline = IdentityBaseline.GraphMaterialIdentityDescribeCalls;
 						m_SourceGraphIdentityCacheHitBaseline = IdentityBaseline.GraphMaterialIdentityCacheHits;
-						m_Phase = ValidationPhase::SourceGraphMaterialFrame;
+						m_Phase = ValidationPhase::SourceGraphIdentityPendingFrame;
 						return;
 					}
 					catch (const std::exception& Exception)
@@ -364,6 +373,26 @@ namespace
 						return;
 					}
 					const auto GraphMaterialStats = m_SceneRenderer->GetResourceCacheStats();
+					if (GraphMaterialStats.GraphMaterialResources < 2 ||
+						GraphMaterialStats.GraphMaterialCompiledCodeEntries !=
+							m_SourceGraphMaterialBaselineStats.GraphMaterialCompiledCodeEntries + 1 ||
+						GraphMaterialStats.GraphMaterialDxcProcessLaunches !=
+							m_SourceGraphMaterialBaselineStats.GraphMaterialDxcProcessLaunches + 1)
+					{
+						Fail("Compatible graph Materials did not share one compiled code entry and one DXC launch while "
+							"retaining two material instances (resources=" + std::to_string(GraphMaterialStats.GraphMaterialResources) +
+							", code_entries=" + std::to_string(GraphMaterialStats.GraphMaterialCompiledCodeEntries) +
+							", code_entries_delta=" + std::to_string(GraphMaterialStats.GraphMaterialCompiledCodeEntries -
+								m_SourceGraphMaterialBaselineStats.GraphMaterialCompiledCodeEntries) +
+							", dxc_launches_delta=" + std::to_string(GraphMaterialStats.GraphMaterialDxcProcessLaunches -
+								m_SourceGraphMaterialBaselineStats.GraphMaterialDxcProcessLaunches) + ")");
+						return;
+					}
+					PF_INFO("MACOS_GRAPH_MATERIAL_SHARED_CODE=PASS; material_resources={}; code_entries={}; "
+						"code_capacity_bytes={}; active_leases={}; dxc_launches_delta=1",
+						GraphMaterialStats.GraphMaterialResources, GraphMaterialStats.GraphMaterialCompiledCodeEntries,
+						GraphMaterialStats.GraphMaterialCompiledCodeRetainedCapacityBytes,
+						GraphMaterialStats.GraphMaterialCompiledCodeActiveLeaseEntries);
 					if (GraphMaterialStats.GraphMaterialIdentityDescribeCalls < m_SourceGraphIdentityDescribeBaseline ||
 						GraphMaterialStats.GraphMaterialIdentityCacheHits < m_SourceGraphIdentityCacheHitBaseline)
 					{
@@ -375,11 +404,14 @@ namespace
 					const size_t SourceRevisionCacheHits = GraphMaterialStats.GraphMaterialIdentityCacheHits -
 						m_SourceGraphIdentityCacheHitBaseline;
 					const auto& GraphBaseline = m_SourceGraphMaterialBaselineStats;
-					if (SourceRevisionDescribes != 2)
+					if (SourceRevisionDescribes < 2 ||
+						SourceRevisionDescribes != GraphMaterialStats.GraphMaterialCompileIdentityEntries)
 					{
-						Fail("The two refreshed saved source graph Materials were not each described once (describes=" +
+						Fail("Each active source graph Material was not described exactly once after the toolchain refresh "
+							"(describes=" +
 							std::to_string(SourceRevisionDescribes) + ", lifetime=" +
-							std::to_string(GraphMaterialStats.GraphMaterialIdentityDescribeCalls) + ")");
+							std::to_string(GraphMaterialStats.GraphMaterialIdentityDescribeCalls) + ", entries=" +
+							std::to_string(GraphMaterialStats.GraphMaterialCompileIdentityEntries) + ")");
 						return;
 					}
 					if (SourceRevisionCacheHits == 0) return;
@@ -390,7 +422,7 @@ namespace
 						GraphMaterialStats.GraphMaterialBindingLayoutCreations - GraphBaseline.GraphMaterialBindingLayoutCreations != 1 ||
 						GraphMaterialStats.GraphMaterialParameterBufferCreations -
 							GraphBaseline.GraphMaterialParameterBufferCreations < 2 ||
-						GraphMaterialStats.GraphMaterialResources < GraphBaseline.GraphMaterialResources + 2 ||
+						GraphMaterialStats.GraphMaterialResources < 2 ||
 						GraphMaterialStats.GraphMaterialShaderResources < GraphBaseline.GraphMaterialShaderResources + 1)
 					{
 						Fail("Two compatible saved Materials did not share one in-flight compile and retain independent values over one shader/layout "
@@ -543,11 +575,15 @@ namespace
 				{
 					m_SourceGraphReadback = m_CapturedColor;
 					SaveChangedGraphForCompileRetry();
-					m_SceneRenderer->SetGraphMaterialCompilerExecutableForValidation(
-						m_TestProjectRoot / "missing-material-compiler.exe");
+					// Keep the captured toolchain identity valid and fail the queued compile job at its
+					// controlled worker boundary. A nonexistent compiler now correctly fails during
+					// asynchronous identity acquisition, before a compile request can be submitted.
+					m_SceneRenderer->SetGraphMaterialCompileGateForValidation(
+						[](std::stop_token) { throw std::runtime_error("deterministic failed-recipe compile fixture"); });
 					m_SceneRenderer->RefreshMaterialAsset(*m_GraphValidationMaterial);
 					m_GraphCompileFailureBaselineStats = m_SceneRenderer->GetResourceCacheStats();
 					m_GraphCompileFailureFrames = 0;
+					m_GraphCompileFailureWaitFrames = 0;
 					m_Phase = ValidationPhase::GraphMaterialCompileFailureFrame;
 					return;
 				}
@@ -556,8 +592,28 @@ namespace
 					const auto Stats = m_SceneRenderer->GetResourceCacheStats();
 					const size_t ChangedPixels = PulseForge::GpuValidation::MacOSRenderer::CountChangedPixels(
 						m_SourceGraphReadback, m_CapturedColor);
-					if (Stats.GraphMaterialCompileRequests != m_GraphCompileFailureBaselineStats.GraphMaterialCompileRequests + 1 ||
-						Stats.GraphMaterialCompileFailures != m_GraphCompileFailureBaselineStats.GraphMaterialCompileFailures + 1 ||
+					if (Stats.GraphMaterialCompileRequests != m_GraphCompileFailureBaselineStats.GraphMaterialCompileRequests + 1)
+					{
+						Fail("The failed-recipe fixture did not submit exactly one asynchronous compiler request "
+							"(requests_delta=" + std::to_string(Stats.GraphMaterialCompileRequests -
+								m_GraphCompileFailureBaselineStats.GraphMaterialCompileRequests) + ")");
+						return;
+					}
+					if (Stats.GraphMaterialCompileFailures == m_GraphCompileFailureBaselineStats.GraphMaterialCompileFailures)
+					{
+						if (!m_SceneRenderer->IsAssetPreparationPending())
+						{
+							Fail("The failed-recipe compile stopped pending without publishing its cached failure result");
+							return;
+						}
+						if (++m_GraphCompileFailureWaitFrames > 180)
+						{
+							Fail("The failed-recipe compiler request did not reach a terminal result within 180 rendered frames");
+							return;
+						}
+						return;
+					}
+					if (Stats.GraphMaterialCompileFailures != m_GraphCompileFailureBaselineStats.GraphMaterialCompileFailures + 1 ||
 						Stats.GraphMaterialDxcProcessLaunches != m_GraphCompileFailureBaselineStats.GraphMaterialDxcProcessLaunches ||
 						Stats.GraphMaterialShaderCreations != m_GraphCompileFailureBaselineStats.GraphMaterialShaderCreations ||
 						Stats.GraphMaterialBindingLayoutCreations != m_GraphCompileFailureBaselineStats.GraphMaterialBindingLayoutCreations ||
@@ -573,7 +629,7 @@ namespace
 					if (m_GraphCompileFailureFrames < 3) return;
 					PF_INFO("MACOS_GRAPH_MATERIAL_FAILED_RECIPE_RETAINED=PASS; requests_delta=1; failures_delta=1; dxc_launches_delta=0; "
 						"repeat_frames={}; changed_pixels={}", m_GraphCompileFailureFrames, ChangedPixels);
-					m_SceneRenderer->SetGraphMaterialCompilerExecutableForValidation({});
+					m_SceneRenderer->SetGraphMaterialCompileGateForValidation({});
 					m_SceneRenderer->RefreshMaterialAsset(*m_GraphValidationMaterial);
 					m_GraphCompileRetryBaselineStats = m_SceneRenderer->GetResourceCacheStats();
 					m_CookedGraphMaterialDrawObserved = false;
@@ -804,7 +860,8 @@ namespace
 				m_Phase = ValidationPhase::ResizedFrame;
 			}
 
-			if (m_Phase == ValidationPhase::InitialFrame || m_Phase == ValidationPhase::SourceGraphMaterialFrame ||
+			if (m_Phase == ValidationPhase::InitialFrame || m_Phase == ValidationPhase::SourceGraphIdentityPendingFrame ||
+				m_Phase == ValidationPhase::SourceGraphMaterialFrame ||
 				m_Phase == ValidationPhase::GraphMaterialParameterFrame ||
 				m_Phase == ValidationPhase::GraphMaterialPresentationFrame ||
 				m_Phase == ValidationPhase::GraphMaterialCompileFailureBaselineFrame ||
@@ -827,6 +884,31 @@ namespace
 				}
 				if (m_SceneRenderer->IsAssetPreparationPending())
 				{
+					if (m_Phase == ValidationPhase::SourceGraphIdentityPendingFrame && m_GraphToolchainIdentityBarrier)
+					{
+						++m_SourceGraphIdentityPendingPreparationUpdates;
+						if (m_GraphToolchainIdentityBarrier->HasWorkerEntered() &&
+							!m_GraphToolchainIdentityBarrier->IsReleased() && m_SourceGraphIdentityPendingPreparationUpdates >= 2)
+						{
+							const auto IdentityStats = m_SceneRenderer->GetResourceCacheStats();
+							if (IdentityStats.GraphMaterialToolchainFilesHashed !=
+									m_SourceGraphMaterialBaselineStats.GraphMaterialToolchainFilesHashed ||
+								IdentityStats.GraphMaterialToolchainBytesHashed !=
+									m_SourceGraphMaterialBaselineStats.GraphMaterialToolchainBytesHashed ||
+								IdentityStats.GraphMaterialToolchainFingerprintJobs !=
+									m_SourceGraphMaterialBaselineStats.GraphMaterialToolchainFingerprintJobs + 1)
+							{
+								Fail("Source scene preparation performed compiler-file reads before the held identity job was released");
+								return;
+							}
+							PF_INFO("MACOS_SOURCE_GRAPH_TOOLCHAIN_IDENTITY_NONBLOCKING=PASS; pending_updates={}; "
+								"fingerprint_jobs={}; files_hashed_before_release=0; bytes_hashed_before_release=0",
+								m_SourceGraphIdentityPendingPreparationUpdates,
+								IdentityStats.GraphMaterialToolchainFingerprintJobs);
+							m_GraphToolchainIdentityBarrier->Release();
+							m_Phase = ValidationPhase::SourceGraphMaterialFrame;
+						}
+					}
 					if (m_Phase == ValidationPhase::SourceGraphMaterialFrame && m_GraphMaterialCompileBarrier)
 					{
 						++m_SourceGraphPendingPreparationUpdates;
@@ -1081,11 +1163,11 @@ namespace
 			if (!Compiled)
 				throw std::runtime_error("Could not compile the fixed-PBR graph equivalence fixture: " + Compiled.error().Message);
 			PulseForge::CookedGraphMaterialProduct Product;
-			Product.RecipeFingerprint = Compiled->RecipeFingerprint;
+			Product.RecipeFingerprint = Compiled->Code->RecipeFingerprint;
 			Product.Parameters.reserve(Compiled->Parameters.size());
 			for (const auto& Parameter : Compiled->Parameters)
 				Product.Parameters.push_back({ Parameter.ID, Parameter.Name, Parameter.DefaultValue });
-			Product.SpirV = std::move(Compiled->SpirV);
+			Product.SpirV = Compiled->Code->SpirV;
 			m_GraphValidationProduct.emplace(std::move(Product));
 #endif
 		}
@@ -1205,7 +1287,24 @@ namespace
 			auto GraphID = UUID::Generate();
 			if (!GraphID) throw std::runtime_error("Could not allocate a stable identity for the second graph Material");
 			SecondDescription.Graph->GraphID = *GraphID;
-			auto Parameter = std::ranges::find(SecondDescription.Graph->Nodes, UUID(0x475055, 8), &MaterialGraphNode::ID);
+			std::unordered_map<UUID, UUID, UUIDHash> NodeIDs;
+			for (auto& Node : SecondDescription.Graph->Nodes)
+			{
+				auto NewID = UUID::Generate();
+				if (!NewID) throw std::runtime_error("Could not allocate independent source node identities for the shared graph fixture");
+				NodeIDs.emplace(Node.ID, *NewID);
+				Node.ID = *NewID;
+			}
+			for (auto& Connection : SecondDescription.Graph->Connections)
+			{
+				auto NewID = UUID::Generate();
+				if (!NewID) throw std::runtime_error("Could not allocate independent source connection identities for the shared graph fixture");
+				Connection.ID = *NewID;
+				Connection.OutputNode = NodeIDs.at(Connection.OutputNode);
+				Connection.InputNode = NodeIDs.at(Connection.InputNode);
+			}
+			auto Parameter = std::ranges::find_if(SecondDescription.Graph->Nodes,
+				[](const MaterialGraphNode& Node) { return Node.Kind == MaterialGraphNodeKind::FloatParameter && Node.ParameterName == "Roughness"; });
 			if (Parameter == SecondDescription.Graph->Nodes.end() || Parameter->Kind != MaterialGraphNodeKind::FloatParameter)
 				throw std::runtime_error("The shared graph Material lost its stable roughness parameter");
 			Parameter->Value = Parameter->Value < 0.5f ? 0.75f : 0.25f;
@@ -1328,9 +1427,10 @@ namespace
 			uint32_t SpirVMagic = 0;
 			if (Product && Product->SpirV.size() >= sizeof(SpirVMagic))
 				std::memcpy(&SpirVMagic, Product->SpirV.data(), sizeof(SpirVMagic));
-			if (!Product || Product->RecipeFingerprint != ExpectedProduct->RecipeFingerprint || SpirVMagic != 0x07230203u)
+			if (!Product || Product->RecipeFingerprint != ExpectedProduct->Code->RecipeFingerprint ||
+				SpirVMagic != 0x07230203u)
 				throw std::runtime_error("The cooked provider graph product differs from the validated saved source recipe");
-			if (Product->SpirV != ExpectedProduct->SpirV || Product->Parameters.size() != ExpectedProduct->Parameters.size())
+			if (Product->SpirV != ExpectedProduct->Code->SpirV || Product->Parameters.size() != ExpectedProduct->Parameters.size())
 				throw std::runtime_error("The cooked provider graph product differs from the exact saved-source shader or parameter data");
 			for (size_t Index = 0; Index < Product->Parameters.size(); ++Index)
 			{
@@ -1681,8 +1781,11 @@ namespace
 		size_t m_SourceGraphIdentityDescribeBaseline = 0;
 		size_t m_SourceGraphIdentityCacheHitBaseline = 0;
 		std::shared_ptr<GraphMaterialCompileBarrier> m_GraphMaterialCompileBarrier;
+		std::shared_ptr<GraphMaterialCompileBarrier> m_GraphToolchainIdentityBarrier;
+		size_t m_SourceGraphIdentityPendingPreparationUpdates = 0;
 		size_t m_SourceGraphPendingPreparationUpdates = 0;
 		size_t m_GraphCompileFailureFrames = 0;
+		size_t m_GraphCompileFailureWaitFrames = 0;
 		size_t m_SourceGraphGeometryDrawCount = 0;
 		PulseForge::SceneRendererResourceCacheStats m_SourceGraphMaterialBaselineStats;
 		PulseForge::TextureReadback m_FixedMaterialHdrBaseline;

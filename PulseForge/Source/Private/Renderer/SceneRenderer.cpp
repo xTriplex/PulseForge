@@ -21,6 +21,7 @@
 #include "Assets/AssetPreparationService.h"
 #include "Assets/DerivedDataArtifactStore.h"
 #include "Assets/MaterialGraphCompiler.h"
+#include "Assets/MaterialGraphCompiledCodeCache.h"
 #include "Assets/Project.h"
 #endif
 #include "Renderer/AssetCache/MeshAssetCache.h"
@@ -44,6 +45,7 @@
 #include <limits>
 #include <span>
 #include <exception>
+#include <unordered_set>
 #include <glm/gtc/matrix_inverse.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -131,7 +133,7 @@ namespace PulseForge
 		std::string RequestKey;
 		std::string RecipeFingerprint;
 		std::optional<AssetPreparationService::Subscription> Subscription;
-		std::shared_ptr<const MaterialGraphCompiledArtifact> Compiled;
+		std::shared_ptr<const MaterialGraphCompiledCode> CompiledCode;
 		std::string Failure;
 		bool Failed = false;
 		bool FailureLogged = false;
@@ -247,6 +249,11 @@ namespace PulseForge
 			return Bytes;
 		}
 
+		size_t GetMaterialGraphCompiledArtifactRetainedCapacityBytes(const MaterialGraphCompiledArtifact& Artifact) noexcept
+		{
+			return Artifact.GetRetainedCapacityBytes();
+		}
+
 		std::expected<TextureHandle, TextureError> CreateBlackCube(RenderDevice& Runtime, std::string DebugName)
 		{
 			const std::array<float, 4> Black{ 0.0f, 0.0f, 0.0f, 1.0f };
@@ -297,6 +304,8 @@ namespace PulseForge
 		std::shared_ptr<std::atomic_uint64_t> GraphMaterialDxcProcessLaunches =
 			std::make_shared<std::atomic_uint64_t>(0);
 		AssetPreparationService Preparation;
+		MaterialGraphCompilerToolchainService ToolchainIdentity;
+		MaterialGraphCompiledCodeCache GraphMaterialCodeCache;
 #endif
 		AssetUploadBudget UploadBudget;
 #if !defined(PF_COOKED_RUNTIME_ONLY)
@@ -313,9 +322,11 @@ namespace PulseForge
 #if !defined(PF_COOKED_RUNTIME_ONLY)
 		std::unordered_map<AssetID,
 			std::expected<MaterialGraphCompileIdentity, MaterialGraphCompileError>, UUIDHash> GraphMaterialIdentities;
+		std::unordered_map<AssetID, uint64_t, UUIDHash> GraphMaterialIdentityGenerations;
 		std::unordered_map<std::string, uint64_t> GraphMaterialRetryEpochs;
 		size_t GraphMaterialIdentityDescribeCalls = 0;
 		size_t GraphMaterialIdentityCacheHits = 0;
+		uint64_t GraphMaterialToolchainFailureLoggedGeneration = 0;
 #endif
 
 #if !defined(PF_COOKED_RUNTIME_ONLY)
@@ -328,6 +339,7 @@ namespace PulseForge
 
 		ProjectAssetCaches(RenderDevice& Runtime, const Project& SourceProject)
 			: Artifacts(DerivedDataArtifactStoreOptions{ SourceProject.GetRootPath() / ".pulseforge" / "DerivedData" }),
+			  ToolchainIdentity(Preparation),
 			  SessionKey(MakeSessionKey(SourceProject.GetRootPath())),
 			  Registry(std::make_shared<const AssetRegistry>(SourceProject.GetAssetRegistry())),
 			  ProjectID(SourceProject.GetDescription().ID), Generation(AllocateGeneration()),
@@ -344,8 +356,14 @@ namespace PulseForge
 			GenerationGuard->store(Generation, std::memory_order_release);
 		}
 
+		void SetGraphMaterialToolchainFingerprintGateForValidation(std::function<void(std::stop_token)> Gate)
+		{
+			ToolchainIdentity.SetFingerprintGateForValidation(std::move(Gate));
+		}
+
 		ProjectAssetCaches(RenderDevice& Runtime, std::shared_ptr<const CookedContentProvider> Content)
 			: Artifacts(DerivedDataArtifactStoreOptions{ .Enabled = false }),
+			  ToolchainIdentity(Preparation),
 			  SessionKey(Content ? Content->GetProjectID().ToString() : std::string{}),
 			  Registry(std::make_shared<const AssetRegistry>()), CookedContent(std::move(Content)),
 			  ProjectID(CookedContent ? CookedContent->GetProjectID() : UUID{}), Generation(AllocateGeneration()),
@@ -361,6 +379,8 @@ namespace PulseForge
 		void Clear(const AssetRegistry& CurrentRegistry) noexcept
 		{
 			GraphMaterialIdentities.clear();
+			GraphMaterialIdentityGenerations.clear();
+			GraphMaterialRetryEpochs.clear();
 			try
 			{
 				Registry = std::make_shared<const AssetRegistry>(CurrentRegistry);
@@ -454,6 +474,58 @@ namespace PulseForge
 		Stats.GraphMaterialResources = m_GraphMaterialResources.size();
 		Stats.GraphMaterialIdentityDescribeCalls = m_ProjectAssetCaches->GraphMaterialIdentityDescribeCalls;
 		Stats.GraphMaterialIdentityCacheHits = m_ProjectAssetCaches->GraphMaterialIdentityCacheHits;
+		const MaterialGraphToolchainIdentityStats ToolchainStats = m_ProjectAssetCaches->ToolchainIdentity.GetStats();
+		Stats.GraphMaterialToolchainFingerprintJobs = ToolchainStats.FingerprintJobs;
+		Stats.GraphMaterialToolchainFilesHashed = ToolchainStats.FilesHashed;
+		Stats.GraphMaterialToolchainBytesHashed = ToolchainStats.BytesHashed;
+		Stats.GraphMaterialToolchainGeneration = ToolchainStats.Generation;
+		const auto AddCapacity = [](size_t& Total, size_t Amount)
+		{
+			if (Amount > (std::numeric_limits<size_t>::max)() - Total)
+				Total = (std::numeric_limits<size_t>::max)();
+			else Total += Amount;
+		};
+		for (const auto& [Material, Identity] : m_ProjectAssetCaches->GraphMaterialIdentities)
+		{
+			(void)Material;
+			++Stats.GraphMaterialCompileIdentityEntries;
+			if (Identity)
+				AddCapacity(Stats.GraphMaterialCompileIdentityRetainedCapacityBytes,
+					Identity->GetRetainedCapacityBytes());
+			else
+			{
+				const MaterialGraphCompileError& Error = Identity.error();
+				AddCapacity(Stats.GraphMaterialCompileIdentityRetainedCapacityBytes, sizeof(MaterialGraphCompileError));
+				AddCapacity(Stats.GraphMaterialCompileIdentityRetainedCapacityBytes,
+					Error.Message.capacity() == (std::numeric_limits<size_t>::max)()
+						? Error.Message.capacity() : Error.Message.capacity() + 1);
+				if (Error.Diagnostics.capacity() > (std::numeric_limits<size_t>::max)() / sizeof(MaterialGraphDiagnostic))
+					Stats.GraphMaterialCompileIdentityRetainedCapacityBytes = (std::numeric_limits<size_t>::max)();
+				else AddCapacity(Stats.GraphMaterialCompileIdentityRetainedCapacityBytes,
+					Error.Diagnostics.capacity() * sizeof(MaterialGraphDiagnostic));
+				for (const MaterialGraphDiagnostic& Diagnostic : Error.Diagnostics)
+					AddCapacity(Stats.GraphMaterialCompileIdentityRetainedCapacityBytes,
+						Diagnostic.Message.capacity() == (std::numeric_limits<size_t>::max)()
+							? Diagnostic.Message.capacity() : Diagnostic.Message.capacity() + 1);
+			}
+		}
+		for (const auto& [Material, State] : m_GraphMaterialCompileStates)
+		{
+			(void)Material;
+			if (!State) continue;
+			++Stats.GraphMaterialCompileStateEntries;
+			AddCapacity(Stats.GraphMaterialCompileStateRetainedCapacityBytes, sizeof(GraphMaterialCompileState));
+			for (const std::string* Value : { &State->RequestKey, &State->RecipeFingerprint, &State->Failure })
+				AddCapacity(Stats.GraphMaterialCompileStateRetainedCapacityBytes,
+					Value->capacity() == (std::numeric_limits<size_t>::max)()
+						? Value->capacity() : Value->capacity() + 1);
+		}
+		const MaterialGraphCompiledCodeCacheStats CodeStats = m_ProjectAssetCaches->GraphMaterialCodeCache.GetStats();
+		Stats.GraphMaterialCompiledCodeEntries = CodeStats.Entries;
+		Stats.GraphMaterialCompiledCodeRetainedCapacityBytes = CodeStats.RetainedCapacityBytes;
+		Stats.GraphMaterialCompiledCodeActiveLeaseEntries = CodeStats.ActiveLeaseEntries;
+		Stats.GraphMaterialCompiledCodeHighWaterEntries = CodeStats.HighWaterEntries;
+		Stats.GraphMaterialCompiledCodeHighWaterCapacityBytes = CodeStats.HighWaterRetainedCapacityBytes;
 		Stats.GraphMaterialCompileRequests = m_GraphMaterialCompileRequests;
 		Stats.GraphMaterialCompileFailures = m_GraphMaterialCompileFailures;
 #if !defined(PF_COOKED_RUNTIME_ONLY)
@@ -1191,6 +1263,26 @@ namespace PulseForge
 		std::optional<VertexLayoutDesc> SceneVertexLayout;
 		std::vector<SceneMeshInstance> ReadyMeshes;
 		ReadyMeshes.reserve(Snapshot->Meshes.size());
+		std::unordered_set<AssetID, UUIDHash> ActiveMaterialAssets;
+		std::unordered_set<std::string> ActiveGraphRecipes;
+		for (const SceneMeshInstance& Instance : Snapshot->Meshes)
+			if (Instance.MaterialAsset) ActiveMaterialAssets.insert(*Instance.MaterialAsset);
+#if !defined(PF_COOKED_RUNTIME_ONLY)
+		std::erase_if(m_GraphMaterialCompileStates, [&ActiveMaterialAssets](auto& Entry)
+		{
+			if (ActiveMaterialAssets.contains(Entry.first)) return false;
+			if (Entry.second && Entry.second->Subscription) Entry.second->Subscription->Cancel();
+			return true;
+		});
+		std::erase_if(m_ProjectAssetCaches->GraphMaterialIdentities, [&ActiveMaterialAssets](const auto& Entry)
+		{
+			return !ActiveMaterialAssets.contains(Entry.first);
+		});
+		std::erase_if(m_ProjectAssetCaches->GraphMaterialIdentityGenerations, [&ActiveMaterialAssets](const auto& Entry)
+		{
+			return !ActiveMaterialAssets.contains(Entry.first);
+		});
+#endif
 		for (SceneMeshInstance& Instance : Snapshot->Meshes)
 		{
 			if (Instance.MaterialAsset && !m_ProjectAssetCaches->Materials.IsRegistered(*Instance.MaterialAsset))
@@ -1364,18 +1456,57 @@ namespace PulseForge
 				GraphMaterialRuntime* GraphMaterial = nullptr;
 				auto Existing = m_GraphMaterialResources.find(*Instance.MaterialAsset);
 				std::optional<MaterialGraphCompileIdentity> SourceIdentity;
+	#if !defined(PF_COOKED_RUNTIME_ONLY)
+				std::shared_ptr<const MaterialGraphCompilerToolchainIdentity> ToolchainIdentity;
+	#endif
 				if (HasSourceGraph)
 				{
 #if !defined(PF_COOKED_RUNTIME_ONLY)
+					MaterialGraphCompilerToolchainConfiguration ToolchainConfiguration =
+						GetMaterialGraphCompilerToolchainConfiguration();
+#if defined(PF_G11_GPU_VALIDATION_TESTS)
+					if (!m_GraphMaterialCompilerExecutableForValidation.empty())
+						ToolchainConfiguration = GetMaterialGraphCompilerToolchainConfiguration(m_GraphMaterialCompilerExecutableForValidation);
+#endif
+					m_ProjectAssetCaches->ToolchainIdentity.SetConfiguration(std::move(ToolchainConfiguration));
+					const MaterialGraphToolchainIdentitySnapshot Toolchain = m_ProjectAssetCaches->ToolchainIdentity.Request();
+					if (Toolchain.Status == MaterialGraphToolchainIdentityStatus::Pending)
+					{
+						m_AssetPreparationPending = true;
+					}
+					else if (Toolchain.Status == MaterialGraphToolchainIdentityStatus::Failed)
+					{
+						if (m_ProjectAssetCaches->GraphMaterialToolchainFailureLoggedGeneration != Toolchain.Generation)
+						{
+							PF_CORE_ERROR("Could not identify the configured material compiler for project generation {}: {}",
+								m_ProjectAssetCaches->Generation, Toolchain.Error);
+							m_ProjectAssetCaches->GraphMaterialToolchainFailureLoggedGeneration = Toolchain.Generation;
+						}
+					}
+					else ToolchainIdentity = Toolchain.Identity;
+
+					if (ToolchainIdentity)
+					{
 					bool IdentityWasDescribed = false;
 					auto Identity = m_ProjectAssetCaches->GraphMaterialIdentities.find(*Instance.MaterialAsset);
+					auto IdentityGeneration = m_ProjectAssetCaches->GraphMaterialIdentityGenerations.find(*Instance.MaterialAsset);
+					if (Identity != m_ProjectAssetCaches->GraphMaterialIdentities.end() &&
+						(IdentityGeneration == m_ProjectAssetCaches->GraphMaterialIdentityGenerations.end() ||
+							IdentityGeneration->second != Toolchain.Generation))
+					{
+						m_ProjectAssetCaches->GraphMaterialIdentities.erase(Identity);
+						m_ProjectAssetCaches->GraphMaterialIdentityGenerations.erase(*Instance.MaterialAsset);
+						Identity = m_ProjectAssetCaches->GraphMaterialIdentities.end();
+					}
 					if (Identity == m_ProjectAssetCaches->GraphMaterialIdentities.end())
 					{
 						++m_ProjectAssetCaches->GraphMaterialIdentityDescribeCalls;
 						auto Described = MaterialGraphCompiler::Describe(
-							*SourceDescription->Graph, GetMaterialGraphCompilerToolchainFingerprint());
+							*SourceDescription->Graph, ToolchainIdentity->Fingerprint);
 						Identity = m_ProjectAssetCaches->GraphMaterialIdentities.emplace(
 							*Instance.MaterialAsset, std::move(Described)).first;
+						m_ProjectAssetCaches->GraphMaterialIdentityGenerations.insert_or_assign(
+							*Instance.MaterialAsset, Toolchain.Generation);
 						IdentityWasDescribed = true;
 					}
 					else ++m_ProjectAssetCaches->GraphMaterialIdentityCacheHits;
@@ -1386,6 +1517,8 @@ namespace PulseForge
 								Instance.MaterialAsset->ToString(), Identity->second.error().Message);
 					}
 					else SourceIdentity.emplace(Identity->second.value());
+					if (SourceIdentity) ActiveGraphRecipes.insert(SourceIdentity->RecipeFingerprint);
+					}
 #endif
 				}
 			if (Existing != m_GraphMaterialResources.end() && (!SourceIdentity ||
@@ -1435,14 +1568,16 @@ namespace PulseForge
 								State->RequestKey = RequestKey;
 								State->RecipeFingerprint = SourceIdentity->RecipeFingerprint;
 							}
-							if (!State->Compiled && !State->Failed && !State->Subscription)
+							if (!State->CompiledCode)
+								State->CompiledCode = m_ProjectAssetCaches->GraphMaterialCodeCache.Find(SourceIdentity->RecipeFingerprint);
+							if (!State->CompiledCode && !State->Failed && !State->Subscription)
 							{
 								ProjectAssetCaches* const Caches = m_ProjectAssetCaches.get();
 								const uint64_t Generation = Caches->Generation;
 								const auto GenerationGuard = Caches->GenerationGuard;
 								DerivedDataArtifactStore* const ArtifactStore = &Caches->Artifacts;
 								const MaterialGraphSource Source = *SourceDescription->Graph;
-								const std::string ToolchainFingerprint = GetMaterialGraphCompilerToolchainFingerprint();
+								const auto CapturedToolchainIdentity = ToolchainIdentity;
 								const auto LaunchCounter = Caches->GraphMaterialDxcProcessLaunches;
 								std::function<void(std::stop_token)> CompileGate;
 								std::filesystem::path CompilerExecutable;
@@ -1450,16 +1585,17 @@ namespace PulseForge
 								CompileGate = m_GraphMaterialCompileGateForValidation;
 								CompilerExecutable = m_GraphMaterialCompilerExecutableForValidation;
 #endif
-								auto Processor = [GenerationGuard, ArtifactStore, Generation, Source,
-									ToolchainFingerprint, LaunchCounter, CompileGate, CompilerExecutable](
+					auto Processor = [GenerationGuard, ArtifactStore, Generation, Source,
+									CapturedToolchainIdentity, LaunchCounter, CompileGate, CompilerExecutable](
 									std::stop_token StopToken) mutable
 									-> std::expected<AssetPreparationService::CpuPayload, AssetPreparationError>
 								{
 									if (CompileGate) CompileGate(StopToken);
 									MaterialGraphCompileRequest CompileRequest;
 									CompileRequest.Source = std::move(Source);
-									CompileRequest.CompilerExecutable = CompilerExecutable;
-									CompileRequest.ToolchainFingerprint = ToolchainFingerprint;
+									CompileRequest.CompilerExecutable = CompilerExecutable.empty()
+										? CapturedToolchainIdentity->Configuration.CompilerExecutable : CompilerExecutable;
+									CompileRequest.ToolchainFingerprint = CapturedToolchainIdentity->Fingerprint;
 									CompileRequest.ArtifactStore = ArtifactStore;
 									CompileRequest.Generation = Generation;
 									CompileRequest.CancellationToken = StopToken;
@@ -1471,8 +1607,7 @@ namespace PulseForge
 									if (!Compiled)
 									return std::unexpected(AssetPreparationError{ AssetPreparationErrorCode::ProcessingFailed,
 										"Material graph compile failed: " + Compiled.error().Message });
-									const size_t RetainedBytes = Compiled->SpirV.size() + Compiled->SemanticRecipe.size() +
-										Compiled->RecipeFingerprint.size() + Compiled->Diagnostics.size();
+									const size_t RetainedBytes = GetMaterialGraphCompiledArtifactRetainedCapacityBytes(*Compiled);
 									auto Payload = MakeAssetPreparationValue(std::move(*Compiled), RetainedBytes);
 									return AssetPreparationService::CpuPayload(std::move(Payload));
 								};
@@ -1498,11 +1633,20 @@ namespace PulseForge
 								{
 									auto Payload = std::dynamic_pointer_cast<const AssetPreparationValue<MaterialGraphCompiledArtifact>>(
 										Prepared.CpuPayload);
-									if (Payload) State->Compiled = std::make_shared<const MaterialGraphCompiledArtifact>(Payload->Get());
+									if (Payload && Payload->Get().Code)
+									{
+										auto Adopted = m_ProjectAssetCaches->GraphMaterialCodeCache.Adopt(Payload->Get().Code);
+										if (Adopted) State->CompiledCode = std::move(*Adopted);
+										else
+										{
+											State->Failed = true;
+											State->Failure = Adopted.error();
+										}
+									}
 									else
 									{
 										State->Failed = true;
-										State->Failure = "Material graph preparation returned an unexpected payload type";
+										State->Failure = "Material graph preparation returned an unexpected payload or missing code block";
 									}
 									State->Subscription->Cancel();
 									State->Subscription.reset();
@@ -1523,14 +1667,16 @@ namespace PulseForge
 								}
 							}
 
-							if (State->Compiled && State->Compiled->RecipeFingerprint == SourceIdentity->RecipeFingerprint)
+							if (!State->CompiledCode)
+								State->CompiledCode = m_ProjectAssetCaches->GraphMaterialCodeCache.Find(SourceIdentity->RecipeFingerprint);
+							if (State->CompiledCode && State->CompiledCode->RecipeFingerprint == SourceIdentity->RecipeFingerprint)
 								{
 									CookedGraphMaterialProduct SourceProduct;
-									SourceProduct.RecipeFingerprint = State->Compiled->RecipeFingerprint;
+									SourceProduct.RecipeFingerprint = State->CompiledCode->RecipeFingerprint;
 									SourceProduct.Parameters.reserve(SourceIdentity->Parameters.size());
 									for (const auto& Parameter : SourceIdentity->Parameters)
 										SourceProduct.Parameters.push_back({ Parameter.ID, Parameter.Name, Parameter.DefaultValue });
-									SourceProduct.SpirV = State->Compiled->SpirV;
+									SourceProduct.SpirV = State->CompiledCode->SpirV;
 									SourceProduct.Material = MakeCookedMaterialProduct(*SourceDescription);
 									LoadedProduct.emplace(std::move(SourceProduct));
 									Product = &*LoadedProduct;
@@ -1612,8 +1758,15 @@ namespace PulseForge
 					RuntimeMaterial->ParameterBuffer = std::move(*ParameterBuffer);
 					RuntimeMaterial->ParameterBytes = std::move(ParameterBytes);
 					GraphMaterial = RuntimeMaterial.get();
-					if (Existing != m_GraphMaterialResources.end()) m_GraphMaterialResources.erase(Existing);
-					m_GraphMaterialResources.emplace(*Instance.MaterialAsset, std::move(RuntimeMaterial));
+					// Keep the last-good runtime resource while compilation is pending, then replace it atomically
+					// after the new shader and per-material bindings are fully prepared.
+					m_GraphMaterialResources.insert_or_assign(*Instance.MaterialAsset, std::move(RuntimeMaterial));
+									#if !defined(PF_COOKED_RUNTIME_ONLY)
+									if (const auto State = m_GraphMaterialCompileStates.find(*Instance.MaterialAsset);
+										State != m_GraphMaterialCompileStates.end() && State->second && State->second->CompiledCode &&
+										State->second->RecipeFingerprint == Product->RecipeFingerprint)
+										State->second->CompiledCode.reset();
+									#endif
 					}
 				}
 				m_PreparedGraphMaterials.insert_or_assign(Instance.Entity, GraphMaterial);
@@ -1622,6 +1775,15 @@ namespace PulseForge
 		}
 		Snapshot->Meshes = std::move(ReadyMeshes);
 #if !defined(PF_COOKED_RUNTIME_ONLY)
+		for (const auto& [Material, Identity] : m_ProjectAssetCaches->GraphMaterialIdentities)
+		{
+			(void)Material;
+			if (Identity) ActiveGraphRecipes.insert(Identity->RecipeFingerprint);
+		}
+		std::erase_if(m_ProjectAssetCaches->GraphMaterialRetryEpochs, [&ActiveGraphRecipes](const auto& Entry)
+		{
+			return !ActiveGraphRecipes.contains(Entry.first);
+		});
 		const AssetPreparationServiceStats PreparationStats = m_ProjectAssetCaches->Preparation.GetStats();
 		m_AssetPreparationPending |= PreparationStats.QueuedJobs > 0 || PreparationStats.ActiveJobs > 0 ||
 			PreparationStats.CpuReadyJobs > 0 || m_ProjectAssetCaches->Meshes.HasPendingWork() ||
@@ -1804,6 +1966,7 @@ namespace PulseForge
 		}
 		m_GraphMaterialCompileStates.clear();
 		m_ProjectAssetCaches->GraphMaterialIdentities.clear();
+		m_ProjectAssetCaches->GraphMaterialIdentityGenerations.clear();
 #endif
 		m_MaterialBindingCache->RefreshMaterialAssets();
 	}
@@ -1821,9 +1984,34 @@ namespace PulseForge
 				Epoch != m_ProjectAssetCaches->GraphMaterialRetryEpochs.end()) ++Epoch->second;
 		m_GraphMaterialCompileStates.erase(Material);
 		m_ProjectAssetCaches->GraphMaterialIdentities.erase(Material);
+		m_ProjectAssetCaches->GraphMaterialIdentityGenerations.erase(Material);
 #endif
 		m_MaterialBindingCache->RefreshMaterialAsset(Material);
 	}
+
+	void SceneRenderer::RefreshMaterialCompilerToolchain() noexcept
+	{
+#if !defined(PF_COOKED_RUNTIME_ONLY)
+		m_ProjectAssetCaches->ToolchainIdentity.Refresh();
+		m_ProjectAssetCaches->GraphMaterialToolchainFailureLoggedGeneration = 0;
+		for (const auto& [Material, State] : m_GraphMaterialCompileStates)
+		{
+			(void)Material;
+			if (State && !State->RecipeFingerprint.empty())
+				if (const auto Epoch = m_ProjectAssetCaches->GraphMaterialRetryEpochs.find(State->RecipeFingerprint);
+					Epoch != m_ProjectAssetCaches->GraphMaterialRetryEpochs.end()) ++Epoch->second;
+		}
+		m_ProjectAssetCaches->GraphMaterialIdentities.clear();
+		m_ProjectAssetCaches->GraphMaterialIdentityGenerations.clear();
+#endif
+	}
+
+#if defined(PF_G11_GPU_VALIDATION_TESTS)
+	void SceneRenderer::SetGraphMaterialToolchainFingerprintGateForValidation(std::function<void(std::stop_token)> Gate)
+	{
+		m_ProjectAssetCaches->SetGraphMaterialToolchainFingerprintGateForValidation(std::move(Gate));
+	}
+#endif
 
 	std::expected<void, SceneRendererError> SceneRenderer::SetTransientMaterialOverride(
 		const AssetID& Material, const MaterialAssetDesc& Description, uint64_t Revision)
@@ -1931,6 +2119,7 @@ namespace PulseForge
 #if !defined(PF_COOKED_RUNTIME_ONLY)
 		m_GraphMaterialCompileStates.clear();
 		m_ProjectAssetCaches->GraphMaterialIdentities.clear();
+		m_ProjectAssetCaches->GraphMaterialIdentityGenerations.clear();
 #endif
 		m_PreparedCascades.reset();
 		m_PreparedEnvironmentTextures = &m_FallbackEnvironmentTextures;

@@ -1,5 +1,6 @@
 #include "Assets/MaterialGraphCompiler.h"
 
+#include "Assets/AssetPreparationService.h"
 #include "Assets/AssetImportProvenance.h"
 #include "Assets/DerivedDataArtifactStore.h"
 
@@ -11,7 +12,9 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -32,38 +35,94 @@ extern char** environ;
 
 namespace PulseForge
 {
-	std::string GetMaterialGraphCompilerToolchainFingerprint()
+	size_t MaterialGraphCompileIdentity::GetRetainedCapacityBytes() const noexcept
 	{
-#if defined(PF_HOST_DXC_EXECUTABLE) && defined(PF_HOST_DXC_VERSION)
-		const auto FingerprintFile = [](const std::filesystem::path& Path) -> std::optional<AssetContentFingerprint>
+		constexpr size_t Maximum = (std::numeric_limits<size_t>::max)();
+		size_t Bytes = sizeof(MaterialGraphCompileIdentity);
+		const auto Add = [&Bytes](size_t Amount)
 		{
-			std::error_code Error;
-			const uintmax_t Size = std::filesystem::file_size(Path, Error);
-			if (Error || Size == 0 || Size > 256ull * 1024ull * 1024ull) return std::nullopt;
-			std::ifstream Stream(Path, std::ios::binary);
-			if (!Stream) return std::nullopt;
-			AssetFingerprintBuilder Builder("PulseForge.AssetInputBytes.v1");
-			std::array<char, 32> LengthBuffer{};
-			const auto [LengthEnd, LengthError] = std::to_chars(
-				LengthBuffer.data(), LengthBuffer.data() + LengthBuffer.size(), Size);
-			if (LengthError != std::errc{}) return std::nullopt;
-			Builder.UpdateText("byteLength", std::string_view(LengthBuffer.data(),
-				static_cast<size_t>(LengthEnd - LengthBuffer.data())));
-			std::array<std::byte, 64 * 1024> Buffer{};
-			uintmax_t Remaining = Size;
-			while (Remaining != 0)
-			{
-				const auto Chunk = static_cast<std::streamsize>((std::min)(Remaining, static_cast<uintmax_t>(Buffer.size())));
-				Stream.read(reinterpret_cast<char*>(Buffer.data()), Chunk);
-				if (Stream.gcount() != Chunk) return std::nullopt;
-				Builder.UpdateBytes("chunk", std::span<const std::byte>(Buffer.data(), static_cast<size_t>(Chunk)));
-				Remaining -= static_cast<uintmax_t>(Chunk);
-			}
-			return Builder.Finish();
+			if (Amount > (std::numeric_limits<size_t>::max)() - Bytes)
+				Bytes = (std::numeric_limits<size_t>::max)();
+			else Bytes += Amount;
 		};
-		const std::filesystem::path Executable = PF_HOST_DXC_EXECUTABLE;
-		AssetFingerprintBuilder Toolchain("PulseForge.DXC.Toolchain.v1");
-		std::vector<std::filesystem::path> ToolFiles{ Executable };
+		if (RecipeFingerprint.capacity() == Maximum) return Maximum;
+		Add(RecipeFingerprint.capacity() + 1);
+		if (Parameters.capacity() > Maximum / sizeof(MaterialGraphCompiledArtifact::Parameter)) return Maximum;
+		Add(Parameters.capacity() * sizeof(MaterialGraphCompiledArtifact::Parameter));
+		if (SourceNodes.capacity() > Maximum / sizeof(UUID)) return Maximum;
+		Add(SourceNodes.capacity() * sizeof(UUID));
+		for (const MaterialGraphCompiledArtifact::Parameter& Parameter : Parameters)
+		{
+			if (Parameter.Name.capacity() == Maximum) return Maximum;
+			Add(Parameter.Name.capacity() + 1);
+		}
+		return Bytes;
+	}
+
+	std::string MaterialGraphCompilerToolchainConfiguration::GetRequestKey() const
+	{
+		std::string Key;
+		const auto Append = [&Key](std::string_view Value)
+		{
+			Key += std::to_string(Value.size());
+			Key += ':';
+			Key.append(Value);
+		};
+		const std::string Executable = CompilerExecutable.lexically_normal().generic_string();
+		Append(Executable);
+		Append(CompilerVersion);
+		Append(TargetABI);
+		return Key;
+	}
+
+	namespace
+	{
+		std::expected<MaterialGraphCompilerToolchainIdentity, std::string> FingerprintToolchain(
+			const MaterialGraphCompilerToolchainConfiguration& Configuration,
+			uint64_t Generation,
+			std::stop_token CancellationToken)
+		{
+			if (Configuration.CompilerExecutable.empty() || Configuration.CompilerVersion.empty())
+				return std::unexpected("No host DXC executable/version is configured for this build");
+			MaterialGraphCompilerToolchainIdentity Identity;
+			Identity.Configuration = Configuration;
+			Identity.Generation = Generation;
+			std::error_code Error;
+
+			const auto FingerprintFile = [&](const std::filesystem::path& Path) -> std::optional<AssetContentFingerprint>
+			{
+				if (CancellationToken.stop_requested()) return std::nullopt;
+				std::error_code FileError;
+				const uintmax_t Size = std::filesystem::file_size(Path, FileError);
+				if (FileError || Size == 0 || Size > 256ull * 1024ull * 1024ull) return std::nullopt;
+				std::ifstream Stream(Path, std::ios::binary);
+				if (!Stream) return std::nullopt;
+				AssetFingerprintBuilder Builder("PulseForge.AssetInputBytes.v1");
+				std::array<char, 32> LengthBuffer{};
+				const auto [LengthEnd, LengthError] = std::to_chars(
+					LengthBuffer.data(), LengthBuffer.data() + LengthBuffer.size(), Size);
+				if (LengthError != std::errc{}) return std::nullopt;
+				Builder.UpdateText("byteLength", std::string_view(LengthBuffer.data(),
+					static_cast<size_t>(LengthEnd - LengthBuffer.data())));
+				std::array<std::byte, 64 * 1024> Buffer{};
+				uintmax_t Remaining = Size;
+				while (Remaining != 0)
+				{
+					if (CancellationToken.stop_requested()) return std::nullopt;
+					const auto Chunk = static_cast<std::streamsize>((std::min)(Remaining, static_cast<uintmax_t>(Buffer.size())));
+					Stream.read(reinterpret_cast<char*>(Buffer.data()), Chunk);
+					if (Stream.gcount() != Chunk) return std::nullopt;
+					Builder.UpdateBytes("chunk", std::span<const std::byte>(Buffer.data(), static_cast<size_t>(Chunk)));
+					Remaining -= static_cast<uintmax_t>(Chunk);
+					Identity.BytesHashed += static_cast<size_t>(Chunk);
+				}
+				++Identity.FilesHashed;
+				return Builder.Finish();
+			};
+
+			const std::filesystem::path Executable = Configuration.CompilerExecutable;
+			AssetFingerprintBuilder Toolchain("PulseForge.DXC.Toolchain.v1");
+			std::vector<std::filesystem::path> ToolFiles{ Executable };
 #if defined(_WIN32)
 		ToolFiles.emplace_back(Executable.parent_path() / "dxcompiler.dll");
 		ToolFiles.emplace_back(Executable.parent_path() / "dxil.dll");
@@ -76,20 +135,199 @@ namespace PulseForge
 #endif
 		for (const auto& Path : ToolFiles)
 		{
+			if (CancellationToken.stop_requested())
+				return std::unexpected("Compiler identity acquisition was cancelled");
 			const auto Fingerprint = FingerprintFile(Path);
 			if (!Fingerprint)
 			{
-				if (Path == Executable || std::filesystem::exists(Path)) return {};
+				if (CancellationToken.stop_requested())
+					return std::unexpected("Compiler identity acquisition was cancelled");
+				std::error_code ExistsError;
+				if (Path == Executable || std::filesystem::exists(Path, ExistsError))
+					return std::unexpected("Could not read configured compiler toolchain file '" + Path.string() + "'");
 				continue;
 			}
 			Toolchain.UpdateText(Path.filename().string(), Fingerprint->Algorithm + ":" + Fingerprint->DigestHex);
 		}
+		Toolchain.UpdateText("targetABI", Configuration.TargetABI);
 		const auto Fingerprint = Toolchain.Finish();
-		return std::string("dxc-") + PF_HOST_DXC_VERSION + ";" + Fingerprint.Algorithm + ":" + Fingerprint.DigestHex +
-			";target=vulkan1.3;abi=spirv";
-#else
-		return {};
+		Identity.Fingerprint = "dxc-" + Configuration.CompilerVersion + ";" + Fingerprint.Algorithm + ":" +
+			Fingerprint.DigestHex + ";targetABI=" + Configuration.TargetABI;
+		return Identity;
+	}
+	}
+
+	MaterialGraphCompilerToolchainConfiguration GetMaterialGraphCompilerToolchainConfiguration(
+		std::filesystem::path CompilerOverride)
+	{
+		MaterialGraphCompilerToolchainConfiguration Configuration;
+#if defined(PF_HOST_DXC_EXECUTABLE) && defined(PF_HOST_DXC_VERSION)
+		Configuration.CompilerExecutable = PF_HOST_DXC_EXECUTABLE;
+		Configuration.CompilerVersion = PF_HOST_DXC_VERSION;
 #endif
+		if (!CompilerOverride.empty()) Configuration.CompilerExecutable = std::move(CompilerOverride);
+		return Configuration;
+	}
+
+	std::string GetMaterialGraphCompilerToolchainFingerprint()
+	{
+		const auto Identity = FingerprintToolchain(GetMaterialGraphCompilerToolchainConfiguration(), 1, {});
+		return Identity ? Identity->Fingerprint : std::string{};
+	}
+
+	struct MaterialGraphCompilerToolchainService::Impl final
+	{
+		explicit Impl(AssetPreparationService& InPreparation, MaterialGraphCompilerToolchainConfiguration InConfiguration)
+			: Preparation(InPreparation), Configuration(std::move(InConfiguration))
+		{
+		}
+
+		AssetPreparationService& Preparation;
+		mutable std::mutex Mutex;
+		MaterialGraphCompilerToolchainConfiguration Configuration;
+		uint64_t Generation = 1;
+		AssetPreparationService::Subscription Subscription;
+		std::shared_ptr<const MaterialGraphCompilerToolchainIdentity> Identity;
+		std::string Error;
+		std::function<void(std::stop_token)> FingerprintGate;
+		MaterialGraphToolchainIdentityStats Stats{ .Generation = 1 };
+		bool Requested = false;
+
+		void SupersedeLocked() noexcept
+		{
+			Subscription.Cancel();
+			Subscription = {};
+			Identity.reset();
+			Error.clear();
+			Requested = false;
+			if (Generation != (std::numeric_limits<uint64_t>::max)()) ++Generation;
+			Stats.Generation = Generation;
+		}
+	};
+
+	MaterialGraphCompilerToolchainService::MaterialGraphCompilerToolchainService(AssetPreparationService& Preparation)
+		: MaterialGraphCompilerToolchainService(Preparation, GetMaterialGraphCompilerToolchainConfiguration())
+	{
+	}
+
+	MaterialGraphCompilerToolchainService::MaterialGraphCompilerToolchainService(
+		AssetPreparationService& Preparation, MaterialGraphCompilerToolchainConfiguration Configuration)
+		: m_Impl(std::make_unique<Impl>(Preparation, std::move(Configuration)))
+	{
+	}
+
+	MaterialGraphCompilerToolchainService::~MaterialGraphCompilerToolchainService() = default;
+
+	MaterialGraphToolchainIdentitySnapshot MaterialGraphCompilerToolchainService::Request()
+	{
+		std::scoped_lock Lock(m_Impl->Mutex);
+		++m_Impl->Stats.Requests;
+		if (!m_Impl->Requested)
+		{
+			const uint64_t Generation = m_Impl->Generation;
+			const auto Configuration = m_Impl->Configuration;
+			auto Gate = m_Impl->FingerprintGate;
+			const std::string RequestKey = Configuration.GetRequestKey() + "#generation=" + std::to_string(Generation);
+			auto Processor = [Configuration, Generation, Gate = std::move(Gate)](std::stop_token StopToken)
+				-> std::expected<AssetPreparationService::CpuPayload, AssetPreparationError>
+			{
+				if (Gate) Gate(StopToken);
+				if (StopToken.stop_requested())
+					return std::unexpected(AssetPreparationError{ AssetPreparationErrorCode::ProcessingFailed,
+						"Compiler identity acquisition was cancelled" });
+				auto Identity = FingerprintToolchain(Configuration, Generation, StopToken);
+				if (!Identity)
+					return std::unexpected(AssetPreparationError{ AssetPreparationErrorCode::ProcessingFailed, Identity.error() });
+				const size_t RetainedBytes = Identity->Fingerprint.capacity() + Identity->Configuration.CompilerVersion.capacity() +
+					Identity->Configuration.TargetABI.capacity() + Identity->Configuration.CompilerExecutable.native().capacity();
+				return AssetPreparationService::CpuPayload(MakeAssetPreparationValue(std::move(*Identity), RetainedBytes));
+			};
+			auto Requested = m_Impl->Preparation.Request(
+				{ "material-graph-host-toolchain", RequestKey }, AssetPreparationPriority::Background, 1024 * 1024,
+				std::move(Processor));
+			m_Impl->Requested = true;
+			++m_Impl->Stats.FingerprintJobs;
+			if (!Requested)
+			{
+				m_Impl->Error = Requested.error().Message;
+				return { MaterialGraphToolchainIdentityStatus::Failed, {}, m_Impl->Error, m_Impl->Generation };
+			}
+			m_Impl->Subscription = std::move(*Requested);
+		}
+		if (!m_Impl->Error.empty())
+			return { MaterialGraphToolchainIdentityStatus::Failed, {}, m_Impl->Error, m_Impl->Generation };
+		if (m_Impl->Identity)
+			return { MaterialGraphToolchainIdentityStatus::Ready, m_Impl->Identity, {}, m_Impl->Generation };
+
+		const AssetPreparationSnapshot Prepared = m_Impl->Subscription.Poll();
+		if (Prepared.Status == AssetPreparationStatus::CpuReady)
+		{
+			auto Payload = std::dynamic_pointer_cast<const AssetPreparationValue<MaterialGraphCompilerToolchainIdentity>>(
+				Prepared.CpuPayload);
+			if (!Payload || Payload->Get().Generation != m_Impl->Generation ||
+				Payload->Get().Configuration != m_Impl->Configuration)
+			{
+				m_Impl->Error = "Compiler identity result belongs to a superseded toolchain generation";
+				m_Impl->Subscription.Cancel();
+				m_Impl->Subscription = {};
+				return { MaterialGraphToolchainIdentityStatus::Failed, {}, m_Impl->Error, m_Impl->Generation };
+			}
+			if (!m_Impl->Identity)
+			{
+				try
+				{
+					m_Impl->Identity = std::make_shared<const MaterialGraphCompilerToolchainIdentity>(Payload->Get());
+					m_Impl->Stats.FilesHashed += m_Impl->Identity->FilesHashed;
+					m_Impl->Stats.BytesHashed += m_Impl->Identity->BytesHashed;
+				}
+				catch (const std::exception& Exception)
+				{
+					m_Impl->Error = std::string("Could not retain compiler toolchain identity: ") + Exception.what();
+				}
+			}
+			// The immutable identity is now owned by this host service. Release the completed job
+			// payload so the shared executor does not report terminal identity work as scene preparation.
+			m_Impl->Subscription.Cancel();
+			m_Impl->Subscription = {};
+			if (!m_Impl->Error.empty())
+				return { MaterialGraphToolchainIdentityStatus::Failed, {}, m_Impl->Error, m_Impl->Generation };
+			return { MaterialGraphToolchainIdentityStatus::Ready, m_Impl->Identity, {}, m_Impl->Generation };
+		}
+		if (Prepared.Status == AssetPreparationStatus::Failed || Prepared.Status == AssetPreparationStatus::Cancelled)
+		{
+			m_Impl->Error = Prepared.Error ? Prepared.Error->Message : "Compiler identity acquisition was cancelled";
+			m_Impl->Subscription.Cancel();
+			m_Impl->Subscription = {};
+			return { MaterialGraphToolchainIdentityStatus::Failed, {}, m_Impl->Error, m_Impl->Generation };
+		}
+		return { MaterialGraphToolchainIdentityStatus::Pending, {}, {}, m_Impl->Generation };
+	}
+
+	void MaterialGraphCompilerToolchainService::SetConfiguration(MaterialGraphCompilerToolchainConfiguration Configuration)
+	{
+		std::scoped_lock Lock(m_Impl->Mutex);
+		if (m_Impl->Configuration == Configuration) return;
+		m_Impl->Configuration = std::move(Configuration);
+		m_Impl->SupersedeLocked();
+	}
+
+	void MaterialGraphCompilerToolchainService::Refresh()
+	{
+		std::scoped_lock Lock(m_Impl->Mutex);
+		m_Impl->SupersedeLocked();
+	}
+
+	MaterialGraphToolchainIdentityStats MaterialGraphCompilerToolchainService::GetStats() const noexcept
+	{
+		std::scoped_lock Lock(m_Impl->Mutex);
+		return m_Impl->Stats;
+	}
+
+	void MaterialGraphCompilerToolchainService::SetFingerprintGateForValidation(
+		std::function<void(std::stop_token)> Gate)
+	{
+		std::scoped_lock Lock(m_Impl->Mutex);
+		m_Impl->FingerprintGate = std::move(Gate);
 	}
 
 	namespace
@@ -406,7 +644,10 @@ namespace PulseForge
 		const AssetContentFingerprint TemplateFingerprint = TemplateFingerprintBuilder.Finish();
 		const AssetContentFingerprint Recipe = SemanticRecipe(Source, Generated->Hlsl,
 			TemplateFingerprint.Algorithm + ":" + TemplateFingerprint.DigestHex, ToolchainFingerprint);
-		return MaterialGraphCompileIdentity{ Recipe.DigestHex, std::move(Generated->Parameters) };
+		std::vector<UUID> SourceNodes;
+		SourceNodes.reserve(Generated->IR.Expressions.size());
+		for (const auto& Expression : Generated->IR.Expressions) SourceNodes.push_back(Expression.SourceNode);
+		return MaterialGraphCompileIdentity{ Recipe.DigestHex, std::move(Generated->Parameters), std::move(SourceNodes) };
 #else
 		return std::unexpected(Failure(MaterialGraphCompileErrorCode::InvalidRequest,
 			"Graph material compilation requires the configured PBR shader template"));
@@ -481,8 +722,10 @@ namespace PulseForge
 				if (Request.IsGenerationCurrent && !Request.IsGenerationCurrent(Request.Generation))
 					return std::unexpected(Failure(MaterialGraphCompileErrorCode::StaleGeneration,
 						"Cached material artifact belongs to a stale generation"));
-				return MaterialGraphCompiledArtifact{ std::move(CachedArtifact.Payload), Generated->Hlsl, Recipe.DigestHex, {},
-					std::move(SourceNodes), std::move(Generated->Parameters), Request.Generation };
+				auto Code = std::make_shared<const MaterialGraphCompiledCode>(MaterialGraphCompiledCode{
+					std::move(CachedArtifact.Payload), Generated->Hlsl, Recipe.DigestHex });
+				return MaterialGraphCompiledArtifact{ std::move(Code), {}, std::move(SourceNodes),
+					std::move(Generated->Parameters), Request.Generation };
 			}
 		}
 		const auto Executable = std::filesystem::weakly_canonical(ConfiguredExecutable, PathError);
@@ -702,7 +945,9 @@ namespace PulseForge
 				Diagnostics += "Material graph artifact cache write failed: " + Stored.Message;
 			}
 		}
-		return MaterialGraphCompiledArtifact{ std::move(*SpirV), Generated->Hlsl, Recipe.DigestHex, std::move(Diagnostics),
+		auto Code = std::make_shared<const MaterialGraphCompiledCode>(MaterialGraphCompiledCode{
+			std::move(*SpirV), Generated->Hlsl, Recipe.DigestHex });
+		return MaterialGraphCompiledArtifact{ std::move(Code), std::move(Diagnostics),
 			std::move(SourceNodes), std::move(Generated->Parameters), Request.Generation };
 	}
 }

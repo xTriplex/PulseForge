@@ -120,7 +120,10 @@ target_include_directories(PulseForgeMaterialGraph
 )
 target_link_libraries(PulseForgeMaterialGraph PUBLIC PulseForgeScene)
 set_property(TARGET PulseForgeMaterialGraph PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
-add_library(PulseForgeMaterialGraphCompiler STATIC PulseForge/Source/Private/Assets/MaterialGraphCompiler.cpp)
+add_library(PulseForgeMaterialGraphCompiler STATIC
+	PulseForge/Source/Private/Assets/MaterialGraphCompiler.cpp
+	PulseForge/Source/Private/Assets/MaterialGraphCompiledCodeCache.cpp
+)
 target_include_directories(PulseForgeMaterialGraphCompiler PUBLIC PulseForge/Source/Public)
 target_link_libraries(PulseForgeMaterialGraphCompiler PUBLIC PulseForgeMaterialGraph PRIVATE PulseForgeAssetCatalog)
 set_property(TARGET PulseForgeMaterialGraphCompiler PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
@@ -310,6 +313,7 @@ target_precompile_headers(PulseForgeAssetDependencyCatalog PRIVATE "${PULSEFORGE
 add_library(PulseForgeAssetPreparation STATIC PulseForge/Source/Private/Assets/AssetPreparationService.cpp)
 target_include_directories(PulseForgeAssetPreparation PUBLIC PulseForge/Source/Public)
 target_link_libraries(PulseForgeAssetPreparation PUBLIC PulseForgeCore)
+target_link_libraries(PulseForgeMaterialGraphCompiler PUBLIC PulseForgeAssetPreparation)
 add_library(PulseForgeDerivedData STATIC PulseForge/Source/Private/Assets/DerivedDataArtifactStore.cpp)
 target_include_directories(PulseForgeDerivedData PUBLIC PulseForge/Source/Public)
 target_link_libraries(PulseForgeDerivedData PUBLIC PulseForgeAssetCatalog)

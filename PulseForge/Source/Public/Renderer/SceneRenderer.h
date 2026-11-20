@@ -224,6 +224,8 @@ namespace PulseForge
 		// Clears cached material descriptions and binding sets after an explicit material-asset save.
 		void RefreshMaterialAssets() noexcept;
 		void RefreshMaterialAsset(const AssetID& Material) noexcept;
+		// Explicitly reacquires the host compiler identity after DXC or its companion files are repaired/replaced.
+		void RefreshMaterialCompilerToolchain() noexcept;
 		// Invalidates project asset data and dependent bindings at an update boundary before command recording.
 		void RefreshProjectAssets() noexcept;
 		[[nodiscard]] bool IsEnvironmentLightingPending() const noexcept { return m_EnvironmentLightingPending; }
@@ -242,6 +244,7 @@ namespace PulseForge
 		{
 			m_GraphMaterialCompilerExecutableForValidation = std::move(Executable);
 		}
+		void SetGraphMaterialToolchainFingerprintGateForValidation(std::function<void(std::stop_token)> Gate);
 		[[nodiscard]] std::optional<bool> GetPreparedCameraVisibilityForValidation(UUID Entity) const noexcept
 		{
 			if (!m_PreparedSnapshot) return std::nullopt;
