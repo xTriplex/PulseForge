@@ -501,6 +501,12 @@ namespace
 						!FirstRecipe || !SecondRecipe || !ThirdRecipe || *FirstRecipe != m_SnapshotOriginalRecipe ||
 						*SecondRecipe != m_SnapshotOriginalRecipe || *ThirdRecipe != m_SnapshotOriginalRecipe ||
 						m_SnapshotInterleaveEntity != m_ExpectedReverseFirstEntity || m_PreReplacementRuntime.expired() || ChangedPixels > 4 ||
+						m_SceneRenderer->GetPreparedGraphMaterialPointShadowGenerationForValidation(*m_GraphValidationEntity) !=
+							std::optional<uint64_t>{ m_SceneRenderer->GetPointShadowResourceGenerationForValidation() } ||
+						m_SceneRenderer->GetPreparedGraphMaterialPointShadowGenerationForValidation(m_SameGraphMaterialEntity->GetUUID()) !=
+							std::optional<uint64_t>{ m_SceneRenderer->GetPointShadowResourceGenerationForValidation() } ||
+						m_SceneRenderer->GetPreparedGraphMaterialPointShadowGenerationForValidation(m_ThirdSameGraphMaterialEntity->GetUUID()) !=
+							std::optional<uint64_t>{ m_SceneRenderer->GetPointShadowResourceGenerationForValidation() } ||
 						FirstOwners < 5 || SecondOwners < 5 || ThirdOwners < 5 || !AllVisible)
 					{
 						Fail("The prepared snapshot mixed graph-material versions or released its last-good runtime after R1 became ready "
@@ -509,7 +515,10 @@ namespace
 							std::to_string(m_SnapshotInterleaveEntity == m_ExpectedReverseFirstEntity) + ", old_runtime_alive=" +
 							std::to_string(!m_PreReplacementRuntime.expired()) + ", owners=" + std::to_string(FirstOwners) + "/" +
 							std::to_string(SecondOwners) + "/" + std::to_string(ThirdOwners) + ", all_visible=" +
-							std::to_string(AllVisible) + ", changed_pixels=" + std::to_string(ChangedPixels) + ")");
+							std::to_string(AllVisible) + ", pinned_bindings_current=" +
+							std::to_string(m_SceneRenderer->GetPreparedGraphMaterialPointShadowGenerationForValidation(*m_GraphValidationEntity) ==
+								std::optional<uint64_t>{ m_SceneRenderer->GetPointShadowResourceGenerationForValidation() }) +
+							", changed_pixels=" + std::to_string(ChangedPixels) + ")");
 						return;
 					}
 					PF_INFO("MACOS_GRAPH_MATERIAL_SNAPSHOT_FREEZE=PASS; same_asset_entities=3; reverse_order=true; completion_between_visits=true; "
@@ -1422,6 +1431,8 @@ namespace
 			m_SnapshotOriginalRecipe = *OldRecipe;
 			m_PreReplacementRuntime = m_SceneRenderer->GetGraphMaterialRuntimeWeakForValidation(*m_GraphValidationMaterial);
 			if (m_PreReplacementRuntime.expired()) throw std::runtime_error("The last-good graph runtime was unavailable before replacement");
+			if (!m_SceneRenderer->MarkGraphMaterialBindingsStaleForValidation(*m_GraphValidationMaterial))
+				throw std::runtime_error("Could not mark the last-good graph bindings stale for the replacement regression");
 
 			auto Changed = MaterialAssetService::Load(
 				*m_GraphValidationMaterial, m_Project->GetRootPath(), m_Project->GetAssetRegistry());

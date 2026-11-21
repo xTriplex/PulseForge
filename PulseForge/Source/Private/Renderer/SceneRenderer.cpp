@@ -1911,16 +1911,29 @@ namespace PulseForge
 	std::expected<void, SceneRendererError> SceneRenderer::PrepareGraphMaterialBindings()
 	{
 		const uint64_t PointShadowGeneration = m_ShadowTargetCache->PointLightResourceGeneration();
-		for (auto& [Material, Graph] : m_GraphMaterialResources)
+		const auto PrepareBindings = [this, PointShadowGeneration](const std::shared_ptr<GraphMaterialRuntime>& Graph)
+			-> std::expected<void, SceneRendererError>
 		{
-			(void)Material;
-			if (Graph->MaterialBindings && Graph->PointShadowResourceGeneration == PointShadowGeneration) continue;
+			if (Graph->MaterialBindings && Graph->PointShadowResourceGeneration == PointShadowGeneration) return {};
 			auto Bindings = m_ShadowTargetCache->CreateGraphMaterialBindings(Graph->ShaderResources->MaterialLayout,
 				*Graph->ParameterBuffer);
 			if (!Bindings) return std::unexpected(std::move(Bindings.error()));
 			++m_GraphMaterialBindingSetCreations;
 			Graph->MaterialBindings = std::move(*Bindings);
 			Graph->PointShadowResourceGeneration = PointShadowGeneration;
+			return {};
+		};
+		for (auto& [Material, Graph] : m_GraphMaterialResources)
+		{
+			(void)Material;
+			if (auto Prepared = PrepareBindings(Graph); !Prepared) return std::unexpected(std::move(Prepared.error()));
+		}
+		for (const auto& [Material, Graph] : m_PreparedGraphMaterialResolutions)
+		{
+			if (!Graph) continue;
+			const auto Current = m_GraphMaterialResources.find(Material);
+			if (Current != m_GraphMaterialResources.end() && Current->second == Graph) continue;
+			if (auto Prepared = PrepareBindings(Graph); !Prepared) return std::unexpected(std::move(Prepared.error()));
 		}
 		return {};
 	}
@@ -2043,6 +2056,26 @@ namespace PulseForge
 	bool SceneRenderer::HasPreparedGraphMaterialResolutionForValidation(UUID Entity) const noexcept
 	{
 		return m_PreparedGraphMaterials.contains(Entity);
+	}
+
+	bool SceneRenderer::MarkGraphMaterialBindingsStaleForValidation(const AssetID& Material) noexcept
+	{
+		const auto Runtime = m_GraphMaterialResources.find(Material);
+		if (Runtime == m_GraphMaterialResources.end() || !Runtime->second) return false;
+		Runtime->second->PointShadowResourceGeneration = (std::numeric_limits<uint64_t>::max)();
+		return true;
+	}
+
+	std::optional<uint64_t> SceneRenderer::GetPreparedGraphMaterialPointShadowGenerationForValidation(UUID Entity) const noexcept
+	{
+		const auto Runtime = m_PreparedGraphMaterials.find(Entity);
+		return Runtime == m_PreparedGraphMaterials.end() || !Runtime->second ? std::nullopt :
+			std::optional<uint64_t>(Runtime->second->PointShadowResourceGeneration);
+	}
+
+	uint64_t SceneRenderer::GetPointShadowResourceGenerationForValidation() const noexcept
+	{
+		return m_ShadowTargetCache->PointLightResourceGeneration();
 	}
 
 	size_t SceneRenderer::GetPreparedGraphMaterialStrongOwnerCountForValidation(UUID Entity) const noexcept

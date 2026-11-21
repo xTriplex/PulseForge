@@ -248,6 +248,9 @@ namespace PulseForge
 		}
 		[[nodiscard]] bool HasPreparedGraphMaterialResolutionForValidation(UUID Entity) const noexcept;
 		[[nodiscard]] size_t GetPreparedGraphMaterialStrongOwnerCountForValidation(UUID Entity) const noexcept;
+		[[nodiscard]] bool MarkGraphMaterialBindingsStaleForValidation(const AssetID& Material) noexcept;
+		[[nodiscard]] std::optional<uint64_t> GetPreparedGraphMaterialPointShadowGenerationForValidation(UUID Entity) const noexcept;
+		[[nodiscard]] uint64_t GetPointShadowResourceGenerationForValidation() const noexcept;
 #if !defined(PF_COOKED_RUNTIME_ONLY)
 		[[nodiscard]] bool WaitForGraphMaterialCompileReadyForValidation(
 			const AssetID& Material, std::chrono::milliseconds Timeout);
