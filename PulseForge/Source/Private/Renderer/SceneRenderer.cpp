@@ -45,6 +45,7 @@
 #include <limits>
 #include <span>
 #include <exception>
+#include <thread>
 #include <unordered_set>
 #include <glm/gtc/matrix_inverse.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -1062,6 +1063,7 @@ namespace PulseForge
 		m_PreparedRuntimeUITextures.clear();
 		m_PreparedMaterialBindings.clear();
 		m_PreparedGraphMaterials.clear();
+		m_PreparedGraphMaterialResolutions.clear();
 		m_PreparedEnvironmentTextures = &m_FallbackEnvironmentTextures;
 		m_PreparedEnvironmentBinding = nullptr;
 		m_PreparedEnvironmentRevision = 0;
@@ -1263,6 +1265,8 @@ namespace PulseForge
 		std::optional<VertexLayoutDesc> SceneVertexLayout;
 		std::vector<SceneMeshInstance> ReadyMeshes;
 		ReadyMeshes.reserve(Snapshot->Meshes.size());
+		std::unordered_map<UUID, std::shared_ptr<GraphMaterialRuntime>, UUIDHash> PreparedGraphMaterials;
+		std::unordered_map<AssetID, std::shared_ptr<GraphMaterialRuntime>, UUIDHash> PreparedGraphMaterialResolutions;
 		std::unordered_set<AssetID, UUIDHash> ActiveMaterialAssets;
 		std::unordered_set<std::string> ActiveGraphRecipes;
 		for (const SceneMeshInstance& Instance : Snapshot->Meshes)
@@ -1434,6 +1438,16 @@ namespace PulseForge
 				return std::unexpected(std::move(MaterialBinding.error()));
 			}
 			m_PreparedMaterialBindings.insert_or_assign(Instance.Entity, *MaterialBinding);
+			if (Instance.MaterialAsset)
+			{
+				if (const auto Resolved = PreparedGraphMaterialResolutions.find(*Instance.MaterialAsset);
+					Resolved != PreparedGraphMaterialResolutions.end())
+				{
+					PreparedGraphMaterials.insert_or_assign(Instance.Entity, Resolved->second);
+					ReadyMeshes.push_back(Instance);
+					continue;
+				}
+			}
 			const bool HasTransientMaterial = Instance.MaterialAsset && m_TransientMaterialOverride &&
 				m_TransientMaterialOverride->Material == *Instance.MaterialAsset;
 			const bool HasTransientGraph = Instance.MaterialAsset && m_TransientMaterialOverride &&
@@ -1451,9 +1465,9 @@ namespace PulseForge
 #endif
 			const bool HasCookedGraph = Instance.MaterialAsset && !HasTransientMaterial && m_ProjectAssetCaches->CookedContent &&
 				m_ProjectAssetCaches->CookedContent->FindGraphMaterial(*Instance.MaterialAsset);
+			std::shared_ptr<GraphMaterialRuntime> GraphMaterial;
 			if (Instance.MaterialAsset && (HasTransientGraph || HasCookedGraph || HasSourceGraph))
 			{
-				GraphMaterialRuntime* GraphMaterial = nullptr;
 				auto Existing = m_GraphMaterialResources.find(*Instance.MaterialAsset);
 				std::optional<MaterialGraphCompileIdentity> SourceIdentity;
 	#if !defined(PF_COOKED_RUNTIME_ONLY)
@@ -1524,7 +1538,7 @@ namespace PulseForge
 			if (Existing != m_GraphMaterialResources.end() && (!SourceIdentity ||
 				Existing->second->RecipeFingerprint == SourceIdentity->RecipeFingerprint))
 			{
-				GraphMaterial = Existing->second.get();
+				GraphMaterial = Existing->second;
 				if (SourceIdentity)
 				{
 					auto Parameters = SourceIdentity->Parameters;
@@ -1683,7 +1697,7 @@ namespace PulseForge
 								}
 							else
 							{
-								if (Existing != m_GraphMaterialResources.end()) GraphMaterial = Existing->second.get();
+								if (Existing != m_GraphMaterialResources.end()) GraphMaterial = Existing->second;
 								if (State->Failed && !State->FailureLogged)
 								{
 									++m_GraphMaterialCompileFailures;
@@ -1752,12 +1766,12 @@ namespace PulseForge
 						return std::unexpected(MakeResourceError("Could not create graph-material parameter data: " +
 							ParameterBuffer.error().Message));
 					++m_GraphMaterialParameterBufferCreations;
-					auto RuntimeMaterial = std::make_unique<GraphMaterialRuntime>();
+					auto RuntimeMaterial = std::make_shared<GraphMaterialRuntime>();
 					RuntimeMaterial->RecipeFingerprint = Product->RecipeFingerprint;
 					RuntimeMaterial->ShaderResources = std::move(ShaderResources);
 					RuntimeMaterial->ParameterBuffer = std::move(*ParameterBuffer);
 					RuntimeMaterial->ParameterBytes = std::move(ParameterBytes);
-					GraphMaterial = RuntimeMaterial.get();
+					GraphMaterial = RuntimeMaterial;
 					// Keep the last-good runtime resource while compilation is pending, then replace it atomically
 					// after the new shader and per-material bindings are fully prepared.
 					m_GraphMaterialResources.insert_or_assign(*Instance.MaterialAsset, std::move(RuntimeMaterial));
@@ -1769,8 +1783,16 @@ namespace PulseForge
 									#endif
 					}
 				}
-				m_PreparedGraphMaterials.insert_or_assign(Instance.Entity, GraphMaterial);
 			}
+			if (Instance.MaterialAsset)
+			{
+				PreparedGraphMaterialResolutions.emplace(*Instance.MaterialAsset, GraphMaterial);
+#if defined(PF_G11_GPU_VALIDATION_TESTS)
+				if (m_GraphMaterialResolutionInterleaveForValidation)
+					m_GraphMaterialResolutionInterleaveForValidation(*Instance.MaterialAsset, Instance.Entity);
+#endif
+			}
+			PreparedGraphMaterials.insert_or_assign(Instance.Entity, std::move(GraphMaterial));
 			ReadyMeshes.push_back(Instance);
 		}
 		Snapshot->Meshes = std::move(ReadyMeshes);
@@ -1813,6 +1835,8 @@ namespace PulseForge
 				return std::unexpected(MakeDrawError("Could not build directional shadow cascades: " + Cascades.error().Message));
 			m_PreparedCascades = std::move(*Cascades);
 		}
+		m_PreparedGraphMaterials = std::move(PreparedGraphMaterials);
+		m_PreparedGraphMaterialResolutions = std::move(PreparedGraphMaterialResolutions);
 		m_PreparedSnapshot = std::move(*Snapshot);
 		m_PreparedEnvironmentTextures = EnvironmentTextures;
 		return {};
@@ -1845,6 +1869,8 @@ namespace PulseForge
 		m_PreparedSnapshot.reset();
 		m_PreparedMeshResources.clear();
 		m_PreparedMaterialBindings.clear();
+		m_PreparedGraphMaterials.clear();
+		m_PreparedGraphMaterialResolutions.clear();
 	}
 
 	std::expected<const BindingSet*, SceneRendererError> SceneRenderer::ResolveMaterialBinding(const SceneMeshInstance& Instance)
@@ -1954,6 +1980,7 @@ namespace PulseForge
 		m_PreparedSnapshot.reset();
 		m_PreparedMaterialBindings.clear();
 		m_PreparedGraphMaterials.clear();
+		m_PreparedGraphMaterialResolutions.clear();
 		m_GraphMaterialResources.clear();
 		m_GraphMaterialShaderResources.clear();
 #if !defined(PF_COOKED_RUNTIME_ONLY)
@@ -1976,6 +2003,7 @@ namespace PulseForge
 		m_PreparedSnapshot.reset();
 		m_PreparedMaterialBindings.clear();
 		m_PreparedGraphMaterials.clear();
+		m_PreparedGraphMaterialResolutions.clear();
 #if !defined(PF_COOKED_RUNTIME_ONLY)
 		if (const auto CompileState = m_GraphMaterialCompileStates.find(Material);
 			CompileState != m_GraphMaterialCompileStates.end() && CompileState->second &&
@@ -2011,6 +2039,49 @@ namespace PulseForge
 	{
 		m_ProjectAssetCaches->SetGraphMaterialToolchainFingerprintGateForValidation(std::move(Gate));
 	}
+
+	bool SceneRenderer::HasPreparedGraphMaterialResolutionForValidation(UUID Entity) const noexcept
+	{
+		return m_PreparedGraphMaterials.contains(Entity);
+	}
+
+	size_t SceneRenderer::GetPreparedGraphMaterialStrongOwnerCountForValidation(UUID Entity) const noexcept
+	{
+		const auto Prepared = m_PreparedGraphMaterials.find(Entity);
+		return Prepared == m_PreparedGraphMaterials.end() || !Prepared->second ? 0 : Prepared->second.use_count();
+	}
+
+	std::optional<std::string> SceneRenderer::GetPreparedGraphMaterialRecipeForValidation(UUID Entity) const
+	{
+		const auto Prepared = m_PreparedGraphMaterials.find(Entity);
+		if (Prepared == m_PreparedGraphMaterials.end() || !Prepared->second) return std::nullopt;
+		return Prepared->second->RecipeFingerprint;
+	}
+
+	std::weak_ptr<const void> SceneRenderer::GetGraphMaterialRuntimeWeakForValidation(const AssetID& Material) const noexcept
+	{
+		const auto Runtime = m_GraphMaterialResources.find(Material);
+		if (Runtime == m_GraphMaterialResources.end()) return {};
+		return std::weak_ptr<const void>(Runtime->second);
+	}
+
+#if !defined(PF_COOKED_RUNTIME_ONLY)
+	bool SceneRenderer::WaitForGraphMaterialCompileReadyForValidation(
+		const AssetID& Material, std::chrono::milliseconds Timeout)
+	{
+		const auto Compile = m_GraphMaterialCompileStates.find(Material);
+		if (Compile == m_GraphMaterialCompileStates.end() || !Compile->second || !Compile->second->Subscription) return false;
+		const auto Deadline = std::chrono::steady_clock::now() + Timeout;
+		do
+		{
+			const AssetPreparationSnapshot Snapshot = Compile->second->Subscription->Poll();
+			if (Snapshot.Status == AssetPreparationStatus::CpuReady) return true;
+			if (Snapshot.Status == AssetPreparationStatus::Failed || Snapshot.Status == AssetPreparationStatus::Cancelled) return false;
+			std::this_thread::yield();
+		} while (std::chrono::steady_clock::now() < Deadline);
+		return false;
+	}
+#endif
 #endif
 
 	std::expected<void, SceneRendererError> SceneRenderer::SetTransientMaterialOverride(
@@ -2029,6 +2100,7 @@ namespace PulseForge
 			m_PreparedSnapshot.reset();
 			m_PreparedMaterialBindings.clear();
 			m_PreparedGraphMaterials.clear();
+			m_PreparedGraphMaterialResolutions.clear();
 			m_GraphMaterialResources.erase(Material);
 			m_MaterialBindingCache->RefreshMaterialAssets();
 			return {};
@@ -2069,6 +2141,7 @@ namespace PulseForge
 			m_PreparedSnapshot.reset();
 			m_PreparedMaterialBindings.clear();
 			m_PreparedGraphMaterials.clear();
+			m_PreparedGraphMaterialResolutions.clear();
 			m_MaterialBindingCache->RefreshMaterialAsset(Material);
 			return {};
 		}
@@ -2087,6 +2160,7 @@ namespace PulseForge
 		m_PreparedSnapshot.reset();
 		m_PreparedMaterialBindings.clear();
 		m_PreparedGraphMaterials.clear();
+		m_PreparedGraphMaterialResolutions.clear();
 		m_GraphMaterialResources.erase(Material);
 		m_MaterialBindingCache->RefreshMaterialAssets();
 	}
@@ -2099,6 +2173,7 @@ namespace PulseForge
 		m_PreparedSnapshot.reset();
 		m_PreparedMaterialBindings.clear();
 		m_PreparedGraphMaterials.clear();
+		m_PreparedGraphMaterialResolutions.clear();
 		m_GraphMaterialResources.erase(Material);
 		m_MaterialBindingCache->RefreshMaterialAssets();
 	}
@@ -2114,6 +2189,7 @@ namespace PulseForge
 		m_PreparedRuntimeUITextures.clear();
 		m_PreparedMaterialBindings.clear();
 		m_PreparedGraphMaterials.clear();
+		m_PreparedGraphMaterialResolutions.clear();
 		m_GraphMaterialResources.clear();
 		m_GraphMaterialShaderResources.clear();
 #if !defined(PF_COOKED_RUNTIME_ONLY)
@@ -2483,7 +2559,7 @@ namespace PulseForge
 		{
 			const bool AlphaBlend = Material.AlphaMode == MaterialAlphaMode::Blend;
 			const auto GraphMaterial = m_PreparedGraphMaterials.find(Instance.Entity);
-			const GraphMaterialRuntime* Graph = GraphMaterial != m_PreparedGraphMaterials.end() ? GraphMaterial->second : nullptr;
+			const GraphMaterialRuntime* Graph = GraphMaterial != m_PreparedGraphMaterials.end() ? GraphMaterial->second.get() : nullptr;
 			if (Graph)
 			{
 				if (auto PipelineResult = m_PipelineCache->EnsureGraphScenePipeline(ColorFormat, Graph->RecipeFingerprint,

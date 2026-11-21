@@ -145,6 +145,8 @@ namespace
 		InitialFrame,
 		SourceGraphIdentityPendingFrame,
 		SourceGraphMaterialFrame,
+		GraphMaterialSnapshotFreezeFrame,
+		GraphMaterialSnapshotAdoptFrame,
 		GraphMaterialParameterFrame,
 		GraphMaterialPresentationFrame,
 		GraphMaterialCompileFailureBaselineFrame,
@@ -464,14 +466,84 @@ namespace
 						GraphMaterialStats.GraphMaterialIdentityDescribeCalls, GraphMaterialStats.GraphMaterialIdentityCacheHits);
 					try
 					{
-						m_GraphParameterEditCount = 0;
-						UpdateSavedGraphParameterForReuse();
-						m_Phase = ValidationPhase::GraphMaterialParameterFrame;
+						BeginGraphMaterialSnapshotLifetimeTest();
+						m_Phase = ValidationPhase::GraphMaterialSnapshotFreezeFrame;
 					}
 					catch (const std::exception& Exception)
 					{
-						Fail(std::string("Could not prepare the saved graph parameter-reuse phase: ") + Exception.what());
+						Fail(std::string("Could not prepare the same-asset snapshot lifetime regression: ") + Exception.what());
 					}
+					return;
+				}
+				if (m_Phase == ValidationPhase::GraphMaterialSnapshotFreezeFrame)
+				{
+					if (!m_SnapshotReplacementInterleaveObserved || !m_SnapshotReplacementCpuReady ||
+						!m_GraphValidationEntity || !m_SameGraphMaterialEntity || !m_ThirdSameGraphMaterialEntity)
+					{
+						Fail("The deterministic replacement did not become ready between visits to entities sharing one Material");
+						return;
+					}
+					const auto FirstRecipe = m_SceneRenderer->GetPreparedGraphMaterialRecipeForValidation(*m_GraphValidationEntity);
+					const auto SecondRecipe = m_SceneRenderer->GetPreparedGraphMaterialRecipeForValidation(m_SameGraphMaterialEntity->GetUUID());
+					const auto ThirdRecipe = m_SceneRenderer->GetPreparedGraphMaterialRecipeForValidation(m_ThirdSameGraphMaterialEntity->GetUUID());
+					const size_t ChangedPixels = PulseForge::GpuValidation::MacOSRenderer::CountChangedPixels(
+						m_SourceGraphReadback, m_CapturedColor);
+					const size_t FirstOwners = m_SceneRenderer->GetPreparedGraphMaterialStrongOwnerCountForValidation(*m_GraphValidationEntity);
+					const size_t SecondOwners = m_SceneRenderer->GetPreparedGraphMaterialStrongOwnerCountForValidation(m_SameGraphMaterialEntity->GetUUID());
+					const size_t ThirdOwners = m_SceneRenderer->GetPreparedGraphMaterialStrongOwnerCountForValidation(m_ThirdSameGraphMaterialEntity->GetUUID());
+					const bool AllVisible =
+						m_SceneRenderer->GetPreparedCameraVisibilityForValidation(*m_GraphValidationEntity) == std::optional<bool>{ true } &&
+						m_SceneRenderer->GetPreparedCameraVisibilityForValidation(m_SameGraphMaterialEntity->GetUUID()) == std::optional<bool>{ true } &&
+						m_SceneRenderer->GetPreparedCameraVisibilityForValidation(m_ThirdSameGraphMaterialEntity->GetUUID()) == std::optional<bool>{ true };
+					if (!m_SceneRenderer->HasPreparedGraphMaterialResolutionForValidation(*m_GraphValidationEntity) ||
+						!m_SceneRenderer->HasPreparedGraphMaterialResolutionForValidation(m_SameGraphMaterialEntity->GetUUID()) ||
+						!m_SceneRenderer->HasPreparedGraphMaterialResolutionForValidation(m_ThirdSameGraphMaterialEntity->GetUUID()) ||
+						!FirstRecipe || !SecondRecipe || !ThirdRecipe || *FirstRecipe != m_SnapshotOriginalRecipe ||
+						*SecondRecipe != m_SnapshotOriginalRecipe || *ThirdRecipe != m_SnapshotOriginalRecipe ||
+						m_SnapshotInterleaveEntity != m_ExpectedReverseFirstEntity || m_PreReplacementRuntime.expired() || ChangedPixels > 4 ||
+						FirstOwners < 5 || SecondOwners < 5 || ThirdOwners < 5 || !AllVisible)
+					{
+						Fail("The prepared snapshot mixed graph-material versions or released its last-good runtime after R1 became ready "
+							"(recipes_match=" + std::to_string(FirstRecipe == m_SnapshotOriginalRecipe && SecondRecipe == m_SnapshotOriginalRecipe &&
+								ThirdRecipe == m_SnapshotOriginalRecipe) + ", expected_first=" +
+							std::to_string(m_SnapshotInterleaveEntity == m_ExpectedReverseFirstEntity) + ", old_runtime_alive=" +
+							std::to_string(!m_PreReplacementRuntime.expired()) + ", owners=" + std::to_string(FirstOwners) + "/" +
+							std::to_string(SecondOwners) + "/" + std::to_string(ThirdOwners) + ", all_visible=" +
+							std::to_string(AllVisible) + ", changed_pixels=" + std::to_string(ChangedPixels) + ")");
+						return;
+					}
+					PF_INFO("MACOS_GRAPH_MATERIAL_SNAPSHOT_FREEZE=PASS; same_asset_entities=3; reverse_order=true; completion_between_visits=true; "
+						"recipe={}; last_good_alive=true; changed_pixels={}", *FirstRecipe, ChangedPixels);
+					m_SceneRenderer->SetGraphMaterialResolutionInterleaveForValidation({});
+					m_GraphMaterialCompileBarrier.reset();
+					m_SourceGraphReadback = m_CapturedColor;
+					m_Phase = ValidationPhase::GraphMaterialSnapshotAdoptFrame;
+					return;
+				}
+				if (m_Phase == ValidationPhase::GraphMaterialSnapshotAdoptFrame)
+				{
+					const auto FirstRecipe = m_SceneRenderer->GetPreparedGraphMaterialRecipeForValidation(*m_GraphValidationEntity);
+					const auto SecondRecipe = m_SceneRenderer->GetPreparedGraphMaterialRecipeForValidation(m_SameGraphMaterialEntity->GetUUID());
+					const auto ThirdRecipe = m_SceneRenderer->GetPreparedGraphMaterialRecipeForValidation(m_ThirdSameGraphMaterialEntity->GetUUID());
+					const size_t ChangedPixels = PulseForge::GpuValidation::MacOSRenderer::CountChangedPixels(
+						m_SourceGraphReadback, m_CapturedColor);
+					if (!FirstRecipe || !SecondRecipe || !ThirdRecipe || *FirstRecipe != m_SnapshotReplacementRecipe ||
+						*SecondRecipe != m_SnapshotReplacementRecipe || *ThirdRecipe != m_SnapshotReplacementRecipe ||
+						!m_PreReplacementRuntime.expired() || ChangedPixels < 16 ||
+						m_SceneRenderer->GetPreparedGraphMaterialStrongOwnerCountForValidation(*m_GraphValidationEntity) < 5 ||
+						m_SceneRenderer->GetPreparedGraphMaterialStrongOwnerCountForValidation(m_SameGraphMaterialEntity->GetUUID()) < 5 ||
+						m_SceneRenderer->GetPreparedGraphMaterialStrongOwnerCountForValidation(m_ThirdSameGraphMaterialEntity->GetUUID()) < 5)
+					{
+						Fail("The next prepared snapshot did not adopt R1 coherently and release R0 "
+							"(changed_pixels=" + std::to_string(ChangedPixels) + ")");
+						return;
+					}
+					PF_INFO("MACOS_GRAPH_MATERIAL_SNAPSHOT_PUBLICATION=PASS; asset_id={}; entities=3; old_recipe={}; "
+						"new_recipe={}; old_runtime_released=true; changed_pixels={}", m_GraphValidationMaterial->ToString(),
+						m_SnapshotOriginalRecipe, *FirstRecipe, ChangedPixels);
+					m_GraphParameterEditCount = 0;
+					UpdateSavedGraphParameterForReuse();
+					m_Phase = ValidationPhase::GraphMaterialParameterFrame;
 					return;
 				}
 				if (m_Phase == ValidationPhase::GraphMaterialParameterFrame)
@@ -561,6 +633,16 @@ namespace
 						if (auto Removed = m_Scene->DestroyEntity(*m_SharedGraphMaterialEntity); !Removed)
 							throw std::runtime_error("Could not remove the runtime-only shared Material probe entity: " + Removed.error().Message);
 						m_SharedGraphMaterialEntity.reset();
+						if (!m_SameGraphMaterialEntity)
+							throw std::runtime_error("The same-asset snapshot lifetime entity was not retained");
+						if (auto Removed = m_Scene->DestroyEntity(*m_SameGraphMaterialEntity); !Removed)
+							throw std::runtime_error("Could not remove the runtime-only same-asset graph probe entity: " + Removed.error().Message);
+						m_SameGraphMaterialEntity.reset();
+						if (!m_ThirdSameGraphMaterialEntity)
+							throw std::runtime_error("The third same-asset snapshot lifetime entity was not retained");
+						if (auto Removed = m_Scene->DestroyEntity(*m_ThirdSameGraphMaterialEntity); !Removed)
+							throw std::runtime_error("Could not remove the third runtime-only same-asset graph probe entity: " + Removed.error().Message);
+						m_ThirdSameGraphMaterialEntity.reset();
 						// Compare failure retention against the scene after removing this probe entity.
 						// Otherwise the image delta also counts the intentional entity removal.
 						m_Phase = ValidationPhase::GraphMaterialCompileFailureBaselineFrame;
@@ -862,6 +944,8 @@ namespace
 
 			if (m_Phase == ValidationPhase::InitialFrame || m_Phase == ValidationPhase::SourceGraphIdentityPendingFrame ||
 				m_Phase == ValidationPhase::SourceGraphMaterialFrame ||
+				m_Phase == ValidationPhase::GraphMaterialSnapshotFreezeFrame ||
+				m_Phase == ValidationPhase::GraphMaterialSnapshotAdoptFrame ||
 				m_Phase == ValidationPhase::GraphMaterialParameterFrame ||
 				m_Phase == ValidationPhase::GraphMaterialPresentationFrame ||
 				m_Phase == ValidationPhase::GraphMaterialCompileFailureBaselineFrame ||
@@ -875,8 +959,37 @@ namespace
 			{
 				const auto Extent = App.GetWindow().GetFramebufferSize();
 				if (Extent.first == 0 || Extent.second == 0) return;
-				const auto Prepared = m_SceneRenderer->PrepareScene(
-					*m_Scene, static_cast<float>(Extent.first) / static_cast<float>(Extent.second));
+				std::expected<void, PulseForge::SceneRendererError> Prepared;
+				if (m_Phase == ValidationPhase::GraphMaterialSnapshotFreezeFrame ||
+					m_Phase == ValidationPhase::SourceGraphMaterialFrame)
+				{
+					auto Snapshot = PulseForge::SceneRenderSnapshotBuilder::Build(
+						*m_Scene, static_cast<float>(Extent.first) / static_cast<float>(Extent.second));
+					if (!Snapshot)
+					{
+						Fail("Could not build the reverse-order same-material snapshot: " + Snapshot.error().Message);
+						return;
+					}
+					if (m_Phase == ValidationPhase::GraphMaterialSnapshotFreezeFrame)
+					{
+						const auto FirstSameMaterial = std::find_if(Snapshot->Meshes.rbegin(), Snapshot->Meshes.rend(),
+							[this](const PulseForge::SceneMeshInstance& Instance)
+							{
+								return Instance.MaterialAsset && *Instance.MaterialAsset == *m_GraphValidationMaterial;
+							});
+						if (FirstSameMaterial == Snapshot->Meshes.rend())
+						{
+							Fail("The reverse-order snapshot contained no entity using the graph Material under test");
+							return;
+						}
+						m_ExpectedReverseFirstEntity = FirstSameMaterial->Entity;
+					}
+					std::ranges::reverse(Snapshot->Meshes);
+					Prepared = m_SceneRenderer->PrepareSnapshotForValidation(std::move(Snapshot));
+				}
+				else
+					Prepared = m_SceneRenderer->PrepareScene(
+						*m_Scene, static_cast<float>(Extent.first) / static_cast<float>(Extent.second));
 				if (!Prepared)
 				{
 					Fail("Could not prepare the PBR scene: " + Prepared.error().Message);
@@ -905,6 +1018,18 @@ namespace
 								"fingerprint_jobs={}; files_hashed_before_release=0; bytes_hashed_before_release=0",
 								m_SourceGraphIdentityPendingPreparationUpdates,
 								IdentityStats.GraphMaterialToolchainFingerprintJobs);
+							if (!m_GraphValidationEntity || !m_SameGraphMaterialEntity || !m_ThirdSameGraphMaterialEntity ||
+								!m_SceneRenderer->HasPreparedGraphMaterialResolutionForValidation(*m_GraphValidationEntity) ||
+								!m_SceneRenderer->HasPreparedGraphMaterialResolutionForValidation(m_SameGraphMaterialEntity->GetUUID()) ||
+								!m_SceneRenderer->HasPreparedGraphMaterialResolutionForValidation(m_ThirdSameGraphMaterialEntity->GetUUID()) ||
+								m_SceneRenderer->GetPreparedGraphMaterialRecipeForValidation(*m_GraphValidationEntity) ||
+								m_SceneRenderer->GetPreparedGraphMaterialRecipeForValidation(m_SameGraphMaterialEntity->GetUUID()) ||
+								m_SceneRenderer->GetPreparedGraphMaterialRecipeForValidation(m_ThirdSameGraphMaterialEntity->GetUUID()))
+							{
+								Fail("Cold same-asset preparation did not freeze its null fallback while compiler identity was pending");
+								return;
+							}
+							PF_INFO("MACOS_GRAPH_MATERIAL_COLD_FALLBACK_FROZEN=PASS; same_asset_entities=3; identity_pending=true");
 							m_GraphToolchainIdentityBarrier->Release();
 							m_Phase = ValidationPhase::SourceGraphMaterialFrame;
 						}
@@ -922,7 +1047,12 @@ namespace
 							m_GraphMaterialCompileBarrier->Release();
 						}
 					}
-					return;
+					if (m_Phase == ValidationPhase::GraphMaterialSnapshotFreezeFrame &&
+						m_SnapshotReplacementInterleaveObserved && m_SnapshotReplacementCpuReady)
+					{
+						// The CPU result is ready, but this frame intentionally keeps the already frozen R0 resolution.
+					}
+					else return;
 				}
 				if (!m_SceneRenderer->HasPreparedEnvironmentLighting())
 				{
@@ -973,6 +1103,8 @@ namespace
 				}
 #if defined(PF_G22_MATERIAL_DOCUMENT_COOKED_RENDER_VALIDATION)
 				if (m_Phase == ValidationPhase::SourceGraphMaterialFrame ||
+					m_Phase == ValidationPhase::GraphMaterialSnapshotFreezeFrame ||
+					m_Phase == ValidationPhase::GraphMaterialSnapshotAdoptFrame ||
 					m_Phase == ValidationPhase::GraphMaterialParameterFrame ||
 				m_Phase == ValidationPhase::GraphMaterialPresentationFrame ||
 				m_Phase == ValidationPhase::GraphMaterialCompileFailureBaselineFrame ||
@@ -1132,6 +1264,7 @@ namespace
 				if (Description->BaseColorTexture.IsNil()) continue;
 				m_GraphValidationMaterial = MaterialID;
 				m_GraphValidationSourceMesh = (**MeshRenderer).MeshAsset;
+				m_GraphValidationEntity = Entity.GetUUID();
 				m_GraphValidationDescription = std::move(*Description);
 				break;
 			}
@@ -1279,6 +1412,53 @@ namespace
 			m_GraphValidationDescription = std::move(*ChangedDescription);
 		}
 
+		void BeginGraphMaterialSnapshotLifetimeTest()
+		{
+			using namespace PulseForge;
+			if (!m_GraphValidationMaterial || !m_GraphValidationEntity || !m_SameGraphMaterialEntity || !m_ThirdSameGraphMaterialEntity)
+				throw std::runtime_error("The source fixture does not contain three entities using one Material asset");
+			const auto OldRecipe = m_SceneRenderer->GetPreparedGraphMaterialRecipeForValidation(*m_GraphValidationEntity);
+			if (!OldRecipe) throw std::runtime_error("The first graph-material snapshot did not retain its resolved recipe");
+			m_SnapshotOriginalRecipe = *OldRecipe;
+			m_PreReplacementRuntime = m_SceneRenderer->GetGraphMaterialRuntimeWeakForValidation(*m_GraphValidationMaterial);
+			if (m_PreReplacementRuntime.expired()) throw std::runtime_error("The last-good graph runtime was unavailable before replacement");
+
+			auto Changed = MaterialAssetService::Load(
+				*m_GraphValidationMaterial, m_Project->GetRootPath(), m_Project->GetAssetRegistry());
+			if (!Changed || !Changed->Graph)
+				throw std::runtime_error("Could not load the graph before starting the controlled semantic replacement");
+			auto Color = std::ranges::find(Changed->Graph->Nodes, UUID(0x475055, 3), &MaterialGraphNode::ID);
+			if (Color == Changed->Graph->Nodes.end() || Color->Kind != MaterialGraphNodeKind::ColorConstant)
+				throw std::runtime_error("The graph lost its stable color node before the semantic replacement");
+			Color->Color = { 0.02f, 0.06f, 0.94f };
+			if (auto Saved = MaterialAssetService::Save(*m_GraphValidationMaterial, m_Project->GetRootPath(),
+					m_Project->GetAssetRegistry(), *Changed); !Saved)
+				throw std::runtime_error("Could not save the semantic graph replacement: " + Saved.error().Message);
+			const std::string ToolchainFingerprint = GetMaterialGraphCompilerToolchainFingerprint();
+			auto NewIdentity = MaterialGraphCompiler::Describe(*Changed->Graph, ToolchainFingerprint);
+			if (!NewIdentity || NewIdentity->RecipeFingerprint == m_SnapshotOriginalRecipe)
+				throw std::runtime_error("The replacement graph did not produce a distinct semantic recipe");
+			m_SnapshotReplacementRecipe = NewIdentity->RecipeFingerprint;
+			m_GraphValidationDescription = std::move(*Changed);
+
+			m_GraphMaterialCompileBarrier = std::make_shared<GraphMaterialCompileBarrier>();
+			const auto CompileBarrier = m_GraphMaterialCompileBarrier;
+			m_SceneRenderer->SetGraphMaterialCompileGateForValidation(
+				[CompileBarrier](std::stop_token StopToken) { CompileBarrier->Hold(StopToken); });
+			m_SceneRenderer->RefreshMaterialAsset(*m_GraphValidationMaterial);
+			m_SceneRenderer->SetGraphMaterialResolutionInterleaveForValidation(
+				[this, CompileBarrier](const AssetID& Material, UUID Entity)
+				{
+					if (Material != *m_GraphValidationMaterial || m_SnapshotReplacementInterleaveObserved) return;
+					m_SnapshotInterleaveEntity = Entity;
+					CompileBarrier->Release();
+					m_SnapshotReplacementInterleaveObserved = true;
+					m_SnapshotReplacementCpuReady = m_SceneRenderer->WaitForGraphMaterialCompileReadyForValidation(
+						Material, std::chrono::seconds(30));
+				});
+			m_SourceGraphReadback = m_CapturedColor;
+		}
+
 		void CreateSecondCompatibleGraphMaterial()
 		{
 			using namespace PulseForge;
@@ -1343,6 +1523,33 @@ namespace
 				break;
 			}
 			if (!Assigned) throw std::runtime_error("The saved PBR fixture has no source mesh to instance with independent Material values");
+			bool SameMaterialAssigned = false;
+			for (const Entity& Candidate : m_Scene->GetEntities())
+			{
+				auto MeshRenderer = Candidate.GetMeshRenderer();
+				if (!MeshRenderer || !MeshRenderer->has_value() || (**MeshRenderer).MeshAsset != m_GraphValidationSourceMesh ||
+					Candidate.GetUUID() != *m_GraphValidationEntity) continue;
+				auto Transform = Candidate.GetTransform();
+				if (!Transform) throw std::runtime_error("Could not read the original graph Material entity transform");
+				const auto OriginalTransform = *Transform;
+				auto SameMaterialInstance = m_Scene->CreateEntity("Second instance of the same graph Material");
+				if (!SameMaterialInstance) throw std::runtime_error("Could not create the same-material renderer probe entity");
+				auto SameMaterialTransform = OriginalTransform;
+				SameMaterialTransform.Translation.x -= 2.0f;
+				if (!SameMaterialInstance->SetTransform(SameMaterialTransform) || !SameMaterialInstance->SetMeshRenderer(**MeshRenderer))
+					throw std::runtime_error("Could not assign the same saved Material asset to its second mesh entity");
+				m_SameGraphMaterialEntity = *SameMaterialInstance;
+				auto ThirdMaterialInstance = m_Scene->CreateEntity("Third instance of the same graph Material");
+				if (!ThirdMaterialInstance) throw std::runtime_error("Could not create the third same-material renderer probe entity");
+				auto ThirdMaterialTransform = OriginalTransform;
+				ThirdMaterialTransform.Translation.x += 1.0f;
+				if (!ThirdMaterialInstance->SetTransform(ThirdMaterialTransform) || !ThirdMaterialInstance->SetMeshRenderer(**MeshRenderer))
+					throw std::runtime_error("Could not assign the same saved Material asset to its third mesh entity");
+				m_ThirdSameGraphMaterialEntity = *ThirdMaterialInstance;
+				SameMaterialAssigned = true;
+				break;
+			}
+			if (!SameMaterialAssigned) throw std::runtime_error("Could not find the source entity for the same-material snapshot regression");
 			m_SceneRenderer->RefreshMaterialAsset(*m_SharedGraphMaterial);
 		}
 
@@ -1765,6 +1972,9 @@ namespace
 		std::optional<PulseForge::AssetID> m_GraphValidationMaterial;
 		std::optional<PulseForge::AssetID> m_SharedGraphMaterial;
 		std::optional<PulseForge::Entity> m_SharedGraphMaterialEntity;
+		std::optional<PulseForge::UUID> m_GraphValidationEntity;
+		std::optional<PulseForge::Entity> m_SameGraphMaterialEntity;
+		std::optional<PulseForge::Entity> m_ThirdSameGraphMaterialEntity;
 		std::optional<PulseForge::AssetID> m_GraphValidationSourceMesh;
 		std::optional<PulseForge::Entity> m_SkinnedValidationEntity;
 		PulseForge::MaterialAssetDesc m_GraphValidationDescription;
@@ -1782,6 +1992,13 @@ namespace
 		size_t m_SourceGraphIdentityCacheHitBaseline = 0;
 		std::shared_ptr<GraphMaterialCompileBarrier> m_GraphMaterialCompileBarrier;
 		std::shared_ptr<GraphMaterialCompileBarrier> m_GraphToolchainIdentityBarrier;
+		std::weak_ptr<const void> m_PreReplacementRuntime;
+		std::string m_SnapshotOriginalRecipe;
+		std::string m_SnapshotReplacementRecipe;
+		std::optional<PulseForge::UUID> m_ExpectedReverseFirstEntity;
+		std::optional<PulseForge::UUID> m_SnapshotInterleaveEntity;
+		bool m_SnapshotReplacementInterleaveObserved = false;
+		bool m_SnapshotReplacementCpuReady = false;
 		size_t m_SourceGraphIdentityPendingPreparationUpdates = 0;
 		size_t m_SourceGraphPendingPreparationUpdates = 0;
 		size_t m_GraphCompileFailureFrames = 0;

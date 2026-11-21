@@ -21,6 +21,7 @@
 
 #include <expected>
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -240,6 +241,19 @@ namespace PulseForge
 		{
 			m_GraphMaterialCompileGateForValidation = std::move(Gate);
 		}
+		void SetGraphMaterialResolutionInterleaveForValidation(
+			std::function<void(const AssetID&, UUID)> Interleave)
+		{
+			m_GraphMaterialResolutionInterleaveForValidation = std::move(Interleave);
+		}
+		[[nodiscard]] bool HasPreparedGraphMaterialResolutionForValidation(UUID Entity) const noexcept;
+		[[nodiscard]] size_t GetPreparedGraphMaterialStrongOwnerCountForValidation(UUID Entity) const noexcept;
+#if !defined(PF_COOKED_RUNTIME_ONLY)
+		[[nodiscard]] bool WaitForGraphMaterialCompileReadyForValidation(
+			const AssetID& Material, std::chrono::milliseconds Timeout);
+#endif
+		[[nodiscard]] std::optional<std::string> GetPreparedGraphMaterialRecipeForValidation(UUID Entity) const;
+		[[nodiscard]] std::weak_ptr<const void> GetGraphMaterialRuntimeWeakForValidation(const AssetID& Material) const noexcept;
 		void SetGraphMaterialCompilerExecutableForValidation(std::filesystem::path Executable)
 		{
 			m_GraphMaterialCompilerExecutableForValidation = std::move(Executable);
@@ -375,7 +389,7 @@ namespace PulseForge
 		TextureHandle m_FallbackPointShadowTexture;
 		EnvironmentLightingTextures m_FallbackEnvironmentTextures;
 		std::optional<SceneRenderSnapshot> m_PreparedSnapshot;
-		// Non-owning frame pins. The next PrepareSnapshot clears them before cache publication advances any resource.
+		// Strong per-entity and per-asset snapshot pins. They are released at the next preparation boundary or invalidation.
 		PreparedMeshResourceMap m_PreparedMeshResources;
 		struct PreparedSkeletalMeshResource;
 		std::unordered_map<UUID, std::unique_ptr<PreparedSkeletalMeshResource>, UUIDHash> m_SkeletalMeshResources;
@@ -383,8 +397,10 @@ namespace PulseForge
 			std::pair<std::shared_ptr<const ImportedGltfSkeletalMesh>, size_t>> m_SkeletalProducts;
 		size_t m_SkeletalProductBytes = 0;
 		PreparedMaterialBindingMap m_PreparedMaterialBindings;
-		std::unordered_map<UUID, const GraphMaterialRuntime*, UUIDHash> m_PreparedGraphMaterials;
-		std::unordered_map<AssetID, std::unique_ptr<GraphMaterialRuntime>, UUIDHash> m_GraphMaterialResources;
+		std::unordered_map<UUID, std::shared_ptr<GraphMaterialRuntime>, UUIDHash> m_PreparedGraphMaterials;
+		// Presence distinguishes a frozen fallback (null) from an unresolved material identity.
+		std::unordered_map<AssetID, std::shared_ptr<GraphMaterialRuntime>, UUIDHash> m_PreparedGraphMaterialResolutions;
+		std::unordered_map<AssetID, std::shared_ptr<GraphMaterialRuntime>, UUIDHash> m_GraphMaterialResources;
 		std::unordered_map<std::string, std::weak_ptr<GraphMaterialShaderRuntime>> m_GraphMaterialShaderResources;
 #if !defined(PF_COOKED_RUNTIME_ONLY)
 		std::unordered_map<AssetID, std::unique_ptr<GraphMaterialCompileState>, UUIDHash> m_GraphMaterialCompileStates;
@@ -410,6 +426,7 @@ namespace PulseForge
 #if defined(PF_G11_GPU_VALIDATION_TESTS)
 		uint64_t m_ValidationPreparationRequest = 0;
 		std::function<void(std::stop_token)> m_GraphMaterialCompileGateForValidation;
+		std::function<void(const AssetID&, UUID)> m_GraphMaterialResolutionInterleaveForValidation;
 		std::filesystem::path m_GraphMaterialCompilerExecutableForValidation;
 #endif
 		std::unique_ptr<SceneRendererMaterialBindingCache> m_MaterialBindingCache;
