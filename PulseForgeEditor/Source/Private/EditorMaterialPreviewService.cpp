@@ -26,9 +26,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/constants.hpp>
 #include <limits>
-#include <mutex>
 #include <span>
-#include <thread>
 #include <vector>
 
 namespace PulseForgeEditor
@@ -113,28 +111,20 @@ namespace PulseForgeEditor
 		uint64_t PreparedDraftContentRevision = 0;
 		EditorMaterialPreviewPublication Publication;
 		EditorMaterialPreviewCompileState GraphCompileState;
+		PulseForge::AssetPreparationService::Subscription GraphCompileSubscription;
 		uint64_t LastTouchedFrame = 0;
 		bool Prepared = false;
 		bool RetryRequested = false;
 		std::string Error;
-		std::jthread GraphCompileWorker;
-		std::mutex GraphCompileMutex;
-		std::optional<std::expected<PulseForge::MaterialGraphCompiledArtifact, PulseForge::MaterialGraphCompileError>>
-			GraphCompileResult;
 		uint64_t GraphCompileFingerprint = 0;
 		std::optional<PulseForge::MaterialGraphCompileIdentity> GraphCompileIdentity;
 		uint64_t GraphCompileIdentityDraftContentRevision = 0;
 		uint64_t GraphCompileToolchainGeneration = 0;
 		std::string GraphCompileIdentityError;
-		std::optional<PulseForge::CookedGraphMaterialProduct> GraphProduct;
+		std::shared_ptr<const PulseForge::MaterialGraphCompiledCode> GraphCompiledCode;
 
 		~Entry()
 		{
-			if (GraphCompileWorker.joinable())
-			{
-				GraphCompileWorker.request_stop();
-				GraphCompileWorker.join();
-			}
 			if (Textures)
 				for (const uint64_t TextureID : TextureIDs)
 					if (TextureID != 0) Textures->UnregisterTexture(TextureID);
@@ -169,15 +159,8 @@ namespace PulseForgeEditor
 		for (auto& [Generation, Preview] : m_Entries)
 		{
 			(void)Generation;
-			if (Preview->GraphCompileWorker.joinable())
-			{
-				Preview->GraphCompileWorker.request_stop();
-				Preview->GraphCompileWorker.join();
-			}
-			{
-				std::scoped_lock Lock(Preview->GraphCompileMutex);
-				Preview->GraphCompileResult.reset();
-			}
+			Preview->GraphCompileSubscription.Cancel();
+			Preview->GraphCompiledCode.reset();
 			Preview->GraphCompileFingerprint = 0;
 			Preview->GraphCompileState.Reset();
 			Preview->GraphCompileIdentity.reset();
@@ -195,6 +178,14 @@ namespace PulseForgeEditor
 		{
 			(void)Generation;
 			if (Preview->Renderer) Preview->Renderer->RefreshProjectAssets();
+			Preview->GraphCompileSubscription.Cancel();
+			Preview->GraphCompiledCode.reset();
+			Preview->GraphCompileFingerprint = 0;
+			Preview->GraphCompileState.Reset();
+			Preview->GraphCompileIdentity.reset();
+			Preview->GraphCompileIdentityDraftContentRevision = 0;
+			Preview->GraphCompileToolchainGeneration = 0;
+			Preview->GraphCompileIdentityError.clear();
 			Preview->AssetRevision = m_AssetRevision;
 			Preview->Prepared = false;
 			Preview->Publication.Invalidate(Preview->AssetRevision);
@@ -237,7 +228,7 @@ namespace PulseForgeEditor
 		New->Textures = &Textures;
 		New->AssetRevision = m_AssetRevision;
 		if (!m_GraphArtifacts)
-			m_GraphArtifacts = std::make_unique<PulseForge::DerivedDataArtifactStore>(
+			m_GraphArtifacts = std::make_shared<PulseForge::DerivedDataArtifactStore>(
 				PulseForge::DerivedDataArtifactStoreOptions{ Project.GetRootPath() / ".pulseforge" / "DerivedData" });
 		auto Renderer = PulseForge::SceneRenderer::Create(Runtime, Project, CompiledShaderDirectory);
 		if (!Renderer)
@@ -324,17 +315,10 @@ namespace PulseForgeEditor
 		auto Serialized = PulseForge::MaterialAssetSerializer::Serialize(Draft);
 		if (!Serialized)
 		{
-			if (Preview->GraphCompileWorker.joinable())
-			{
-				Preview->GraphCompileWorker.request_stop();
-				Preview->GraphCompileWorker.join();
-			}
+			Preview->GraphCompileSubscription.Cancel();
+			Preview->GraphCompiledCode.reset();
 			Preview->GraphCompileFingerprint = 0;
 			Preview->GraphCompileState.Reset();
-			{
-				std::scoped_lock Lock(Preview->GraphCompileMutex);
-				Preview->GraphCompileResult.reset();
-			}
 			Preview->Error = "Draft preview is invalid: " + Serialized.error().Message;
 			return;
 		}
@@ -397,39 +381,26 @@ namespace PulseForgeEditor
 			CompileFingerprint = Fingerprint;
 		}
 		Preview->RequestedFingerprint = Fingerprint;
-		std::optional<std::expected<PulseForge::MaterialGraphCompiledArtifact, PulseForge::MaterialGraphCompileError>> CompletedCompile;
+		if (Preview->GraphCompileSubscription && Preview->GraphCompileFingerprint == CompileFingerprint)
 		{
-			std::scoped_lock Lock(Preview->GraphCompileMutex);
-			if (Preview->GraphCompileResult)
+			const PulseForge::AssetPreparationSnapshot Completion = Preview->GraphCompileSubscription.Poll();
+			if (Completion.Status == PulseForge::AssetPreparationStatus::CpuReady)
 			{
-				CompletedCompile = std::move(Preview->GraphCompileResult);
-				Preview->GraphCompileResult.reset();
+				using CodePayload = PulseForge::AssetPreparationValue<std::shared_ptr<const PulseForge::MaterialGraphCompiledCode>>;
+				const auto Payload = std::dynamic_pointer_cast<const CodePayload>(Completion.CpuPayload);
+				const bool HasCode = Payload && Payload->Get() && Preview->GraphCompileIdentity &&
+					Payload->Get()->RecipeFingerprint == Preview->GraphCompileIdentity->RecipeFingerprint;
+				if (Preview->GraphCompileState.Complete(CompileFingerprint, HasCode) && HasCode)
+					Preview->GraphCompiledCode = Payload->Get();
+				else if (!HasCode)
+					Preview->Error = "Material graph preparation returned no code for the requested recipe.";
 			}
-		}
-		if (CompletedCompile && Preview->GraphCompileFingerprint == CompileFingerprint)
-		{
-			const bool AcceptedCompletion = Preview->GraphCompileState.Complete(
-				Preview->GraphCompileFingerprint, static_cast<bool>(*CompletedCompile));
-			if (!AcceptedCompletion) CompletedCompile.reset();
-		}
-		if (CompletedCompile && Preview->GraphCompileFingerprint == CompileFingerprint)
-		{
-			if (*CompletedCompile)
+
+			else if (Completion.Status == PulseForge::AssetPreparationStatus::Failed)
 			{
-				PulseForge::CookedGraphMaterialProduct Product;
-				Product.RecipeFingerprint = CompletedCompile->value().Code->RecipeFingerprint;
-				Product.SpirV = CompletedCompile->value().Code->SpirV;
-				const auto& Parameters = Preview->GraphCompileIdentity
-					? Preview->GraphCompileIdentity->Parameters : CompletedCompile->value().Parameters;
-				for (const auto& Parameter : Parameters)
-					Product.Parameters.push_back({ Parameter.ID, Parameter.Name, Parameter.DefaultValue });
-				Preview->GraphProduct = std::move(Product);
-			}
-			else
-			{
-				const auto& Error = CompletedCompile->error();
-				Preview->Error = Error.Message;
-				if (!Error.Diagnostics.empty()) Preview->Error += " (" + Error.Diagnostics.front().Message + ")";
+				const bool Accepted = Preview->GraphCompileState.Complete(CompileFingerprint, false);
+				if (Accepted && Completion.Error)
+					Preview->Error = Completion.Error->Message;
 			}
 		}
 		if (Preview->Publication.IsCurrent(Fingerprint, Preview->AssetRevision))
@@ -442,27 +413,24 @@ namespace PulseForgeEditor
 		{
 			if (CompileFingerprint != Preview->GraphCompileFingerprint)
 			{
-				if (Preview->GraphCompileWorker.joinable())
-				{
-					Preview->GraphCompileWorker.request_stop();
-					Preview->GraphCompileWorker.join();
-				}
-				{
-					std::scoped_lock Lock(Preview->GraphCompileMutex);
-					Preview->GraphCompileResult.reset();
-				}
+				Preview->GraphCompileSubscription.Cancel();
+				Preview->GraphCompiledCode.reset();
 				Preview->GraphCompileFingerprint = CompileFingerprint;
 				(void)Preview->GraphCompileState.Request(CompileFingerprint);
 				Preview->Error = "Compiling the current material graph; the last complete preview is retained.";
 				auto Graph = *Draft.Graph;
 				const auto CapturedToolchainIdentity = ActiveToolchainIdentity;
-				PulseForge::DerivedDataArtifactStore* const ArtifactStore = m_GraphArtifacts.get();
-				Preview->GraphCompileWorker = std::jthread(
-					[Preview, Graph = std::move(Graph), CompileFingerprint, CapturedToolchainIdentity, ArtifactStore](std::stop_token Stop)
+				auto ArtifactStore = m_GraphArtifacts;
+				const std::string RequestRecipe = Preview->GraphCompileIdentity->RecipeFingerprint;
+				PulseForge::AssetPreparationRequestIdentity RequestIdentity;
+				RequestIdentity.SessionKey = Preview->Project.ToString() + ":" + std::to_string(m_AssetRevision);
+				RequestIdentity.RecipeKey = RequestRecipe;
+				auto Requested = m_ToolchainPreparation.Request(std::move(RequestIdentity),
+					PulseForge::AssetPreparationPriority::Interactive, 96ull * 1024ull * 1024ull,
+					[Graph = std::move(Graph), CompileFingerprint, CapturedToolchainIdentity, ArtifactStore]
+					(std::stop_token Stop) -> std::expected<PulseForge::AssetPreparationService::CpuPayload,
+						PulseForge::AssetPreparationError>
 				{
-					std::expected<PulseForge::MaterialGraphCompiledArtifact, PulseForge::MaterialGraphCompileError> Result =
-						std::unexpected(PulseForge::MaterialGraphCompileError{
-							PulseForge::MaterialGraphCompileErrorCode::CompilerFailed, {}, "Host shader compilation failed." });
 					try
 					{
 						PulseForge::MaterialGraphCompileRequest Request;
@@ -473,31 +441,47 @@ namespace PulseForgeEditor
 						Request.MaximumOutputBytes = 64 * 1024 * 1024;
 						Request.Generation = CompileFingerprint;
 						Request.CancellationToken = Stop;
-						Request.ArtifactStore = ArtifactStore;
-						Result = PulseForge::MaterialGraphCompiler::Compile(Request);
+						Request.ArtifactStore = ArtifactStore.get();
+						auto Result = PulseForge::MaterialGraphCompiler::Compile(Request);
+						if (!Result)
+						{
+							std::string Message = Result.error().Message;
+						if (!Result.error().Diagnostics.empty()) Message += " (" + Result.error().Diagnostics.front().Message + ")";
+						return std::unexpected(PulseForge::AssetPreparationError{
+							PulseForge::AssetPreparationErrorCode::ProcessingFailed, std::move(Message) });
+						}
+						if (!Result->Code)
+							return std::unexpected(PulseForge::AssetPreparationError{
+								PulseForge::AssetPreparationErrorCode::ProcessingFailed,
+								"Material graph compiler returned no immutable code payload." });
+						const size_t RetainedBytes = Result->Code->GetRetainedCapacityBytes();
+						return PulseForge::MakeAssetPreparationValue(std::move(Result->Code), RetainedBytes);
 					}
 					catch (const std::exception& Exception)
 					{
-						Result = std::unexpected(PulseForge::MaterialGraphCompileError{
-							PulseForge::MaterialGraphCompileErrorCode::CompilerFailed, {}, Exception.what() });
+						return std::unexpected(PulseForge::AssetPreparationError{
+							PulseForge::AssetPreparationErrorCode::ProcessingFailed, Exception.what() });
 					}
-					std::scoped_lock Lock(Preview->GraphCompileMutex);
-					if (!Stop.stop_requested()) Preview->GraphCompileResult.emplace(std::move(Result));
 					});
+				if (Requested)
+					Preview->GraphCompileSubscription = std::move(*Requested);
+				else
+				{
+					(void)Preview->GraphCompileState.Complete(CompileFingerprint, false);
+					Preview->Error = "Could not queue material graph compilation: " + Requested.error().Message;
+				}
 			}
 			else if (Preview->GraphCompileState.IsPending(CompileFingerprint))
 				Preview->Error = "Compiling the current material graph; the last complete preview is retained.";
 			if (Preview->GraphCompileState.IsPending(CompileFingerprint) || Preview->GraphCompileState.HasFailed(CompileFingerprint) ||
-				!Preview->GraphCompileState.IsCurrent(CompileFingerprint) || !Preview->GraphProduct) return;
+				!Preview->GraphCompileState.IsCurrent(CompileFingerprint) || !Preview->GraphCompiledCode) return;
 			if (Preview->DraftFingerprint != Fingerprint)
 			{
-				PulseForge::CookedGraphMaterialProduct Product = *Preview->GraphProduct;
-				if (Preview->GraphCompileIdentity)
-				{
-					Product.Parameters.clear();
-					for (const auto& Parameter : Preview->GraphCompileIdentity->Parameters)
-						Product.Parameters.push_back({ Parameter.ID, Parameter.Name, Parameter.DefaultValue });
-				}
+				PulseForge::CookedGraphMaterialProduct Product;
+				Product.RecipeFingerprint = Preview->GraphCompiledCode->RecipeFingerprint;
+				Product.SpirV = Preview->GraphCompiledCode->SpirV;
+				for (const auto& Parameter : Preview->GraphCompileIdentity->Parameters)
+					Product.Parameters.push_back({ Parameter.ID, Parameter.Name, Parameter.DefaultValue });
 				const uint64_t Revision = (DraftRevision ^ Fingerprint) ? (DraftRevision ^ Fingerprint) : 1;
 				if (auto Updated = Preview->Renderer->SetTransientGraphMaterialOverride(Material, Draft, Product, Revision); !Updated)
 				{
@@ -507,13 +491,12 @@ namespace PulseForgeEditor
 				Preview->DraftFingerprint = Fingerprint;
 			}
 		}
-		else if (Preview->GraphCompileWorker.joinable())
+		else if (Preview->GraphCompileFingerprint != 0 || Preview->GraphCompileSubscription)
 		{
-			Preview->GraphCompileWorker.request_stop();
-			Preview->GraphCompileWorker.join();
+			Preview->GraphCompileSubscription.Cancel();
 			Preview->GraphCompileFingerprint = 0;
 			Preview->GraphCompileState.Reset();
-			Preview->GraphCompileResult.reset();
+			Preview->GraphCompiledCode.reset();
 			Preview->Renderer->ClearTransientGraphMaterialOverride();
 		}
 		if (Fingerprint != Preview->DraftFingerprint)
@@ -570,14 +553,10 @@ namespace PulseForgeEditor
 		}
 		if (!Preview.Renderer) return false;
 		Preview.Renderer->RefreshProjectAssets();
-		if (Preview.GraphCompileWorker.joinable())
-		{
-			Preview.GraphCompileWorker.request_stop();
-			Preview.GraphCompileWorker.join();
-		}
+		Preview.GraphCompileSubscription.Cancel();
+		Preview.GraphCompiledCode.reset();
 		Preview.GraphCompileFingerprint = 0;
 		Preview.GraphCompileState.Reset();
-		Preview.GraphCompileResult.reset();
 		if (m_AssetRevision != (std::numeric_limits<uint64_t>::max)()) ++m_AssetRevision;
 		Preview.AssetRevision = m_AssetRevision;
 		Preview.Publication.Invalidate(Preview.AssetRevision);

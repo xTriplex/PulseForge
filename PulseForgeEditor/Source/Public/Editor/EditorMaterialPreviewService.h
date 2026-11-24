@@ -50,7 +50,7 @@ namespace PulseForgeEditor
 			const std::filesystem::path& CompiledShaderDirectory);
 
 		std::unordered_map<uint64_t, std::unique_ptr<Entry>> m_Entries;
-		std::unique_ptr<PulseForge::DerivedDataArtifactStore> m_GraphArtifacts;
+		std::shared_ptr<PulseForge::DerivedDataArtifactStore> m_GraphArtifacts;
 		PulseForge::AssetPreparationService m_ToolchainPreparation;
 		PulseForge::MaterialGraphCompilerToolchainService m_ToolchainIdentity;
 		uint64_t m_Frame = 0;
