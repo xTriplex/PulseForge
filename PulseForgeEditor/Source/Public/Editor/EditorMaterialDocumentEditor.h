@@ -5,6 +5,7 @@
 
 #include <array>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -18,6 +19,7 @@ namespace PulseForgeEditor
 	class EditorAssetSelector;
 	class EditorMaterialDetailsActionSink;
 	class EditorMaterialDetailsPanel;
+	class EditorGraphDocumentEditor;
 	class EditorMaterialDraftController;
 	class EditorStyle;
 	struct EditorMaterialDocumentEditorTestAccess;
@@ -32,6 +34,7 @@ namespace PulseForgeEditor
 			EditorMaterialDraftController& Drafts, EditorMaterialDetailsPanel& Panel, EditorAssetSelector& AssetSelector,
 			EditorStyle& Style, EditorMaterialDetailsActionSink& Actions, ProjectProvider Project,
 			AssetListProvider Assets);
+		~EditorMaterialDocumentEditor();
 
 		[[nodiscard]] std::expected<void, std::string> Register();
 		[[nodiscard]] bool Open(EditorDocumentSession& Session, const EditorDocumentEditorContext& Context) const;
@@ -53,6 +56,7 @@ namespace PulseForgeEditor
 
 		EditorDocumentManager& m_Documents;
 		EditorDocumentEditorRegistry& m_Editors;
+		std::unique_ptr<EditorGraphDocumentEditor> m_GraphCanvas;
 		EditorMaterialDraftController& m_Drafts;
 		EditorMaterialDetailsPanel& m_Panel;
 		EditorAssetSelector& m_AssetSelector;
@@ -69,5 +73,9 @@ namespace PulseForgeEditor
 		[[nodiscard]] static uint64_t GraphCanvasDrawCount(const EditorDocumentSession& Session);
 		[[nodiscard]] static std::optional<std::array<float, 2>> PinScreenPosition(
 			const EditorDocumentSession& Session, const PulseForge::UUID& Node, bool Output, uint8_t Slot = 0);
+		[[nodiscard]] static std::optional<size_t> EmbeddedConnectionCount(const EditorDocumentSession& Session);
+		[[nodiscard]] static std::string GetEmbeddedError(const EditorDocumentSession& Session);
+		[[nodiscard]] static std::string GetEmbeddedLinkProbe(const EditorDocumentSession& Session);
+		[[nodiscard]] static PulseForge::UUID GetEmbeddedHoveredPin(EditorDocumentSession& Session);
 	};
 }

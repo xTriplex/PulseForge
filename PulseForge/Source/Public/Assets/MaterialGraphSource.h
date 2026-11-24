@@ -57,11 +57,18 @@ namespace PulseForge
 		friend bool operator==(const MaterialGraphSource&, const MaterialGraphSource&) = default;
 	};
 
+	enum class MaterialGraphDiagnosticKind : uint8_t
+	{
+		InvalidSource,
+		IncompleteAuthoring
+	};
+
 	struct MaterialGraphDiagnostic final
 	{
 		UUID Node;
 		UUID Pin;
 		std::string Message;
+		MaterialGraphDiagnosticKind Kind = MaterialGraphDiagnosticKind::InvalidSource;
 	};
 
 	[[nodiscard]] PULSEFORGE_API UUID GetMaterialGraphPinID(UUID Node, bool Output, uint8_t Slot) noexcept;

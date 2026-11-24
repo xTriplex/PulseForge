@@ -1,5 +1,6 @@
 #include "Editor/EditorGraphModel.h"
 #include "Editor/EditorGraphLayout.h"
+#include "Core/Utf8.h"
 
 #include <nlohmann/json.hpp>
 
@@ -17,6 +18,7 @@
 namespace
 {
 	using namespace PulseForgeEditor;
+	using PulseForge::IsValidUtf8;
 	using Json = nlohmann::ordered_json;
 	constexpr size_t MaximumSourceBytes = EditorGraphMaximumSourceBytes;
 	constexpr size_t MaximumClipboardBytes = 512 * 1024;
@@ -64,6 +66,8 @@ namespace
 		case EditorGraphPinType::Boolean: return "pulseforge.reroute.boolean";
 		case EditorGraphPinType::String: return "pulseforge.reroute.string";
 		case EditorGraphPinType::Execution: return "pulseforge.reroute.execution";
+		case EditorGraphPinType::Color: return "pulseforge.reroute.color";
+		case EditorGraphPinType::UV: return "pulseforge.reroute.uv";
 		}
 		return {};
 	}
@@ -71,13 +75,14 @@ namespace
 	EditorGraphPinDefinition Pin(std::string Key, std::string Label, EditorGraphPinDirection Direction,
 		EditorGraphPinType Type, EditorGraphValue Default = {});
 
-	const std::array<EditorGraphNodeDefinition, 5>& GraphRerouteDefinitions()
+	const std::array<EditorGraphNodeDefinition, 7>& GraphRerouteDefinitions()
 	{
-		static const std::array<EditorGraphNodeDefinition, 5> Definitions = []
+		static const std::array<EditorGraphNodeDefinition, 7> Definitions = []
 		{
-			std::array<EditorGraphNodeDefinition, 5> Result;
+			std::array<EditorGraphNodeDefinition, 7> Result;
 			const std::array Types = { EditorGraphPinType::Float, EditorGraphPinType::Vector3,
-				EditorGraphPinType::Boolean, EditorGraphPinType::String, EditorGraphPinType::Execution };
+				EditorGraphPinType::Boolean, EditorGraphPinType::String, EditorGraphPinType::Execution,
+				EditorGraphPinType::Color, EditorGraphPinType::UV };
 			for (size_t Index = 0; Index < Types.size(); ++Index)
 			{
 				const auto Type = Types[Index];
@@ -118,53 +123,13 @@ namespace
 		return std::isfinite(Value) && std::abs(Value) <= MaximumCoordinate;
 	}
 
-	bool IsValidUtf8(std::string_view Text)
-	{
-		const auto Continuation = [&Text](size_t Index)
-		{
-			return Index < Text.size() && (static_cast<unsigned char>(Text[Index]) & 0xC0) == 0x80;
-		};
-		for (size_t Index = 0; Index < Text.size();)
-		{
-			const auto First = static_cast<unsigned char>(Text[Index]);
-			if (First <= 0x7F) { ++Index; continue; }
-			if (First >= 0xC2 && First <= 0xDF)
-			{
-				if (!Continuation(Index + 1)) return false;
-				Index += 2;
-				continue;
-			}
-			if (First >= 0xE0 && First <= 0xEF)
-			{
-				if (Index + 2 >= Text.size() || !Continuation(Index + 2)) return false;
-				const auto Second = static_cast<unsigned char>(Text[Index + 1]);
-				if ((First == 0xE0 && (Second < 0xA0 || Second > 0xBF)) ||
-					(First == 0xED && (Second < 0x80 || Second > 0x9F)) ||
-					((First != 0xE0 && First != 0xED) && (Second < 0x80 || Second > 0xBF))) return false;
-				Index += 3;
-				continue;
-			}
-			if (First >= 0xF0 && First <= 0xF4)
-			{
-				if (Index + 3 >= Text.size() || !Continuation(Index + 2) || !Continuation(Index + 3)) return false;
-				const auto Second = static_cast<unsigned char>(Text[Index + 1]);
-				if ((First == 0xF0 && (Second < 0x90 || Second > 0xBF)) ||
-					(First == 0xF4 && (Second < 0x80 || Second > 0x8F)) ||
-					((First != 0xF0 && First != 0xF4) && (Second < 0x80 || Second > 0xBF))) return false;
-				Index += 4;
-				continue;
-			}
-			return false;
-		}
-		return true;
-	}
-
 	bool IsValidPersistedSchemaText(const EditorGraphSchema& Schema)
 	{
 		if (!IsValidUtf8(Schema.Key)) return false;
 		for (const auto& Definition : Schema.Nodes)
 		{
-			if (!IsValidUtf8(Definition.TypeKey) || !IsValidUtf8(Definition.Label)) return false;
+			if (!IsValidUtf8(Definition.TypeKey) || !IsValidUtf8(Definition.Label) ||
+				!IsValidUtf8(Definition.CustomDataLabel) || !IsValidUtf8(Definition.DefaultCustomData)) return false;
 			for (const auto& PinDefinition : Definition.Pins)
 				if (!IsValidUtf8(PinDefinition.Key) || !IsValidUtf8(PinDefinition.Label)) return false;
 		}
@@ -188,8 +153,21 @@ namespace
 			return std::holds_alternative<std::string>(Value) && std::get<std::string>(Value).size() <= 4096 &&
 				IsValidUtf8(std::get<std::string>(Value));
 		case EditorGraphPinType::Execution: return std::holds_alternative<std::monostate>(Value);
+		case EditorGraphPinType::Color:
+			if (!std::holds_alternative<EditorGraphVector3>(Value)) return false;
+			{
+				const auto& Color = std::get<EditorGraphVector3>(Value);
+				return std::isfinite(Color.X) && std::isfinite(Color.Y) && std::isfinite(Color.Z);
+			}
+		case EditorGraphPinType::UV: return std::holds_alternative<std::monostate>(Value);
 		}
 		return false;
+	}
+
+	bool ArePinTypesCompatible(const EditorGraphSchema& Schema, EditorGraphPinType Output, EditorGraphPinType Input)
+	{
+		return Schema.PinTypeCompatibilityPolicy
+			? Schema.PinTypeCompatibilityPolicy(Output, Input) : Output == Input;
 	}
 
 	Json WriteValue(const EditorGraphValue& Value)
@@ -240,6 +218,8 @@ namespace
 		case EditorGraphPinType::Boolean: return "bool";
 		case EditorGraphPinType::String: return "string";
 		case EditorGraphPinType::Execution: return "execution";
+		case EditorGraphPinType::Color: return "color";
+		case EditorGraphPinType::UV: return "uv";
 		}
 		return "invalid";
 	}
@@ -262,6 +242,8 @@ namespace
 		if (Name == "bool") return EditorGraphPinType::Boolean;
 		if (Name == "string") return EditorGraphPinType::String;
 		if (Name == "execution") return EditorGraphPinType::Execution;
+		if (Name == "color") return EditorGraphPinType::Color;
+		if (Name == "uv") return EditorGraphPinType::UV;
 		return std::unexpected("Graph pin type is unknown; the graph was not loaded");
 	}
 
@@ -276,8 +258,10 @@ namespace
 			PinRecords.push_back(Json{ { "id", IdText(Pin->ID) }, { "key", Pin->Key }, { "direction", DirectionName(Pin->Direction) },
 				{ "type", TypeName(Pin->Type) }, { "cardinality", Pin->Cardinality == EditorGraphPinCardinality::Single ? "single" : "multiple" },
 				{ "default", WriteValue(Pin->DefaultValue) } });
-		return Json{ { "id", IdText(Node.ID) }, { "type", Node.TypeKey }, { "position", Json::array({ Node.X, Node.Y }) },
+		Json Result{ { "id", IdText(Node.ID) }, { "type", Node.TypeKey }, { "position", Json::array({ Node.X, Node.Y }) },
 			{ "pins", std::move(PinRecords) } };
+		if (!Node.CustomData.empty()) Result["customData"] = Node.CustomData;
+		return Result;
 	}
 
 	std::expected<EditorGraphNode, std::string> ParseNode(const Json& Record, const EditorGraphSchema& Schema)
@@ -298,6 +282,14 @@ namespace
 		if (!IsFiniteCoordinate(X) || !IsFiniteCoordinate(Y)) return std::unexpected("Graph node position is non-finite or outside the supported range");
 
 		EditorGraphNode Node{ *ID, TypeKey, X, Y, {} };
+		if (Record.contains("customData"))
+		{
+			if (!Record["customData"].is_string()) return std::unexpected("Graph node custom data must be text");
+			Node.CustomData = Record["customData"].get<std::string>();
+			if (Node.CustomData.size() > 4096 || !IsValidUtf8(Node.CustomData))
+				return std::unexpected("Graph node custom data is invalid or exceeds its size limit");
+		}
+		else Node.CustomData = Definition->DefaultCustomData;
 		std::unordered_set<std::string> Keys;
 		for (const Json& PinRecord : Record["pins"])
 		{
@@ -356,7 +348,8 @@ namespace
 
 	GraphIndex BuildGraphIndex(const EditorGraph& Graph, EditorGraphWorkStats* Stats = nullptr,
 		std::optional<PulseForge::UUID> OmitConnection = std::nullopt,
-		std::optional<PulseForge::UUID> ReplacedInput = std::nullopt)
+		std::optional<PulseForge::UUID> ReplacedInput = std::nullopt,
+		const EditorGraphSchema* Schema = nullptr)
 	{
 		GraphIndex Index;
 		for (const auto& Node : Graph.Nodes)
@@ -382,7 +375,8 @@ namespace
 			if (Output == Index.Pins.end() || Input == Index.Pins.end()) continue;
 			if (Output->second.Pin->Direction != EditorGraphPinDirection::Output ||
 				Input->second.Pin->Direction != EditorGraphPinDirection::Input ||
-				Output->second.Pin->Type != Input->second.Pin->Type) continue;
+				!(Schema ? ArePinTypesCompatible(*Schema, Output->second.Pin->Type, Input->second.Pin->Type) :
+					Output->second.Pin->Type == Input->second.Pin->Type)) continue;
 			Index.Outgoing[Output->second.Node->ID].push_back(
 				{ Connection.ID, Connection.InputPin, Input->second.Node->ID, Output->second.Pin->Type });
 		}
@@ -618,6 +612,8 @@ namespace
 			case EditorGraphPinType::Boolean: Default = false; break;
 			case EditorGraphPinType::String: Default = std::string{}; break;
 			case EditorGraphPinType::Execution: break;
+			case EditorGraphPinType::Color: Default = EditorGraphVector3{}; break;
+			case EditorGraphPinType::UV: break;
 			}
 		}
 		return { std::move(Key), std::move(Label), Direction, Type,
@@ -631,7 +627,7 @@ namespace
 			Graph.Connections.size() * sizeof(EditorGraphConnection);
 		for (const auto& Node : Graph.Nodes)
 		{
-			Bytes += Node.TypeKey.size() + Node.Pins.size() * sizeof(EditorGraphPin);
+			Bytes += Node.TypeKey.size() + Node.CustomData.size() + Node.Pins.size() * sizeof(EditorGraphPin);
 			for (const auto& PinValue : Node.Pins) Bytes += PinValue.Key.size();
 			for (const auto& PinValue : Node.Pins)
 				if (std::holds_alternative<std::string>(PinValue.DefaultValue))
@@ -711,6 +707,9 @@ namespace PulseForgeEditor
 		{
 			if (Node.TypeKey.empty() || !NodeKeys.insert(Node.TypeKey).second)
 				return std::unexpected("A graph schema contains an empty or duplicate node type key");
+			if (Node.CustomDataLabel.size() > 128 || Node.DefaultCustomData.size() > 4096 ||
+				!IsValidUtf8(Node.CustomDataLabel) || !IsValidUtf8(Node.DefaultCustomData))
+				return std::unexpected("A graph schema contains invalid or oversized node custom data metadata");
 			if (std::any_of(GraphRerouteDefinitions().begin(), GraphRerouteDefinitions().end(), [&Node](const auto& Definition)
 				{ return Definition.TypeKey == Node.TypeKey; }))
 				return std::unexpected("Graph node keys cannot reuse reserved typed-reroute identities");
@@ -1140,19 +1139,19 @@ namespace PulseForgeEditor
 	std::string EditorGraphPropertyEditCoordinator::FinishActive(EditorGraphCommandHistory& History,
 		const EditorGraphSchema& Schema)
 	{
-		if (!m_ActivePin) return {};
-		m_ActivePin.reset();
+		if (!m_ActiveTarget) return {};
+		m_ActiveTarget.reset();
 		if (!History.HasOpenTransaction()) return {};
 		std::string Error;
 		if (!History.CommitTransaction(Schema, Error)) return Error;
 		return {};
 	}
 
-	bool EditorGraphPropertyEditCoordinator::Begin(EditorGraphCommandHistory& History, PulseForge::UUID PinID,
+	bool EditorGraphPropertyEditCoordinator::Begin(EditorGraphCommandHistory& History, Target EditTarget,
 		std::string& Error)
 	{
-		if (m_ActivePin == PinID && History.HasOpenTransaction()) return true;
-		if (m_ActivePin)
+		if (m_ActiveTarget == EditTarget && History.HasOpenTransaction()) return true;
+		if (m_ActiveTarget)
 		{
 			Error = "A previous graph property edit could not be finished";
 			return false;
@@ -1167,7 +1166,7 @@ namespace PulseForgeEditor
 			Error = "Could not begin the graph property edit";
 			return false;
 		}
-		m_ActivePin = PinID;
+		m_ActiveTarget = EditTarget;
 		return true;
 	}
 
@@ -1177,39 +1176,44 @@ namespace PulseForgeEditor
 		const EditorGraph Before = History.Graph();
 		if (CancelEdit) return Cancel(History);
 
-		if (m_ActivePin && std::none_of(Events.begin(), Events.end(), [this](const auto& Event)
-			{ return Event.PinID == *m_ActivePin; }))
+		const auto EventTarget = [](const EditorGraphPropertyEditEvent& Event)
+			{ return Target{ Event.EditsNodeCustomData ? Event.NodeID : Event.PinID, Event.EditsNodeCustomData }; };
+		if (m_ActiveTarget && std::none_of(Events.begin(), Events.end(), [this, &EventTarget](const auto& Event)
+			{ return EventTarget(Event) == *m_ActiveTarget; }))
 		{
 			if (History.HasOpenTransaction()) History.CancelTransaction();
-			m_ActivePin.reset();
+			m_ActiveTarget.reset();
 			return { History.Graph() != Before, {}, false, History.HasOpenTransaction() };
 		}
 
 		std::string Error;
 		for (const auto& Event : Events)
 		{
-			if (Event.Activated && m_ActivePin != Event.PinID)
+			const Target EditTarget = EventTarget(Event);
+			if (Event.Activated && m_ActiveTarget != EditTarget)
 			{
 				if (const auto FinishError = FinishActive(History, Schema); !FinishError.empty() && Error.empty())
 					Error = FinishError;
-				if (!Begin(History, Event.PinID, Error)) continue;
+				if (!Begin(History, EditTarget, Error)) continue;
 			}
 			if (Event.Changed)
 			{
-				if (m_ActivePin != Event.PinID)
+				if (m_ActiveTarget != EditTarget)
 				{
 					if (const auto FinishError = FinishActive(History, Schema); !FinishError.empty() && Error.empty())
 						Error = FinishError;
-					if (!Begin(History, Event.PinID, Error)) continue;
+					if (!Begin(History, EditTarget, Error)) continue;
 				}
-				auto Changed = SetEditorGraphPinDefaultValue(History, Schema, Event.PinID, Event.Value);
+				auto Changed = Event.EditsNodeCustomData
+					? SetEditorGraphNodeCustomData(History, Schema, Event.NodeID, Event.CustomData)
+					: SetEditorGraphPinDefaultValue(History, Schema, Event.PinID, Event.Value);
 				if (!Changed && Error.empty()) Error = Changed.error();
 			}
-			if (Event.Deactivated && m_ActivePin == Event.PinID)
+			if (Event.Deactivated && m_ActiveTarget == EditTarget)
 				if (const auto FinishError = FinishActive(History, Schema); !FinishError.empty() && Error.empty())
 					Error = FinishError;
 		}
-		return { History.Graph() != Before, std::move(Error), m_ActivePin.has_value(), History.HasOpenTransaction() };
+		return { History.Graph() != Before, std::move(Error), m_ActiveTarget.has_value(), History.HasOpenTransaction() };
 	}
 
 	EditorGraphPropertyEditResult EditorGraphPropertyEditCoordinator::Finish(EditorGraphCommandHistory& History,
@@ -1217,15 +1221,15 @@ namespace PulseForgeEditor
 	{
 		const EditorGraph Before = History.Graph();
 		auto Error = FinishActive(History, Schema);
-		return { Before != History.Graph(), std::move(Error), m_ActivePin.has_value(), History.HasOpenTransaction() };
+		return { Before != History.Graph(), std::move(Error), m_ActiveTarget.has_value(), History.HasOpenTransaction() };
 	}
 
 	EditorGraphPropertyEditResult EditorGraphPropertyEditCoordinator::Cancel(EditorGraphCommandHistory& History)
 	{
 		const EditorGraph Before = History.Graph();
-		if (m_ActivePin && History.HasOpenTransaction()) History.CancelTransaction();
-		m_ActivePin.reset();
-		return { History.Graph() != Before, {}, m_ActivePin.has_value(), History.HasOpenTransaction() };
+		if (m_ActiveTarget && History.HasOpenTransaction()) History.CancelTransaction();
+		m_ActiveTarget.reset();
+		return { History.Graph() != Before, {}, m_ActiveTarget.has_value(), History.HasOpenTransaction() };
 	}
 
 	EditorGraphSchema MakeMaterialExpressionFixtureSchema()
@@ -1284,6 +1288,7 @@ namespace PulseForgeEditor
 		auto NodeID = NewID();
 		if (!NodeID) return std::unexpected(NodeID.error());
 		EditorGraphNode Node{ *NodeID, std::string(TypeKey), X, Y, {} };
+		Node.CustomData = Definition->DefaultCustomData;
 		Node.Pins.reserve(Definition->Pins.size());
 		for (const auto& PinDefinition : Definition->Pins)
 		{
@@ -1299,7 +1304,7 @@ namespace PulseForgeEditor
 		EditorGraphWorkStats* Stats)
 	{
 		if (Stats) *Stats = {};
-		const GraphIndex Index = BuildGraphIndex(Graph, Stats);
+		const GraphIndex Index = BuildGraphIndex(Graph, Stats, std::nullopt, std::nullopt, &Schema);
 		std::vector<EditorGraphDiagnostic> Diagnostics;
 		const auto Add = [&Diagnostics](std::string Code, std::string Message, PulseForge::UUID Element = {})
 			{ Diagnostics.push_back({ std::move(Code), std::move(Message), Element }); };
@@ -1318,6 +1323,8 @@ namespace PulseForgeEditor
 		{
 			if (Node.ID.IsNil() || !IDs.insert(Node.ID).second) Add("identity.node", "Duplicate or nil graph node identity", Node.ID);
 			if (!IsValidUtf8(Node.TypeKey)) Add("text.utf8", "Graph node type key must contain valid UTF-8", Node.ID);
+			if (Node.CustomData.size() > 4096 || !IsValidUtf8(Node.CustomData))
+				Add("text.utf8", "Graph node custom data is invalid or exceeds its size limit", Node.ID);
 			Nodes.emplace(Node.ID, &Node);
 			if (!IsFiniteCoordinate(Node.X) || !IsFiniteCoordinate(Node.Y)) Add("layout.position", "Node position is invalid", Node.ID);
 			const auto* Definition = FindDefinition(Schema, Node.TypeKey);
@@ -1362,7 +1369,7 @@ namespace PulseForgeEditor
 			const auto& Output = *OutputIt->second;
 			const auto& Input = *InputIt->second;
 			if (Output.Direction != EditorGraphPinDirection::Output || Input.Direction != EditorGraphPinDirection::Input ||
-				Output.Type != Input.Type || OutputOwner == Index.Pins.end() || InputOwner == Index.Pins.end())
+				!ArePinTypesCompatible(Schema, Output.Type, Input.Type) || OutputOwner == Index.Pins.end() || InputOwner == Index.Pins.end())
 				Add("connection.type", "Connection has incompatible direction or pin types", Connection.ID);
 			const auto CyclePolicy = Output.Type == EditorGraphPinType::Execution ? Schema.ExecutionCyclePolicy : Schema.DataCyclePolicy;
 			if (OutputOwner != Index.Pins.end() && InputOwner != Index.Pins.end() &&
@@ -1379,7 +1386,7 @@ namespace PulseForgeEditor
 			if (!EndpointPairs.insert(PairKey).second)
 				Add("connection.duplicate", "Duplicate connections between the same endpoint pins are unsupported", Connection.ID);
 			if (Schema.ConnectionPolicy && Output.Direction == EditorGraphPinDirection::Output &&
-				Input.Direction == EditorGraphPinDirection::Input && Output.Type == Input.Type &&
+				Input.Direction == EditorGraphPinDirection::Input && ArePinTypesCompatible(Schema, Output.Type, Input.Type) &&
 				OutputOwner != Index.Pins.end() && InputOwner != Index.Pins.end())
 			{
 				const std::array Removed{ Connection.ID };
@@ -1415,7 +1422,7 @@ namespace PulseForgeEditor
 		EditorGraphWorkStats* Stats)
 	{
 		if (Stats) *Stats = {};
-		const GraphIndex Index = BuildGraphIndex(Graph, Stats, ReplacingConnection);
+		const GraphIndex Index = BuildGraphIndex(Graph, Stats, ReplacingConnection, std::nullopt, &Schema);
 		const auto AIt = Index.Pins.find(FirstPin);
 		const auto BIt = Index.Pins.find(SecondPin);
 		const auto* NodeA = AIt == Index.Pins.end() ? nullptr : AIt->second.Node;
@@ -1431,7 +1438,8 @@ namespace PulseForgeEditor
 		const auto* Input = AIsOutput ? B : A;
 		const auto* OutputNode = AIsOutput ? NodeA : NodeB;
 		const auto* InputNode = AIsOutput ? NodeB : NodeA;
-		if (Output->Type != Input->Type) return { false, "Pin types must match exactly; implicit conversions are not supported", OutputID, InputID };
+		if (!ArePinTypesCompatible(Schema, Output->Type, Input->Type))
+			return { false, "Pin types are not compatible with the active graph schema", OutputID, InputID };
 		if (ReplacingConnection && std::none_of(Graph.Connections.begin(), Graph.Connections.end(),
 			[ReplacingConnection](const auto& Existing) { return Existing.ID == *ReplacingConnection; }))
 			return { false, "The connection being replaced no longer exists", OutputID, InputID };
@@ -1498,7 +1506,7 @@ namespace PulseForgeEditor
 		const EditorGraphNode* SourceNode = nullptr;
 		if (SourcePinID)
 		{
-			Index = BuildGraphIndex(Graph, Stats);
+			Index = BuildGraphIndex(Graph, Stats, std::nullopt, std::nullopt, &Schema);
 			const auto Source = Index.Pins.find(*SourcePinID);
 			if (Source == Index.Pins.end()) return Actions;
 			SourcePin = Source->second.Pin;
@@ -1531,7 +1539,10 @@ namespace PulseForgeEditor
 
 			for (const auto& Pin : Definition.Pins)
 			{
-				if (Pin.Direction == SourcePin->Direction || Pin.Type != SourcePin->Type) continue;
+				if (Pin.Direction == SourcePin->Direction) continue;
+				const auto OutputType = Pin.Direction == EditorGraphPinDirection::Output ? Pin.Type : SourcePin->Type;
+				const auto InputType = Pin.Direction == EditorGraphPinDirection::Input ? Pin.Type : SourcePin->Type;
+				if (!ArePinTypesCompatible(Schema, OutputType, InputType)) continue;
 				const auto* SourceNodeDefinition = FindDefinition(Schema, SourceNode->TypeKey);
 				const auto* SourceDefinition = SourceNodeDefinition
 					? FindPinDefinition(*SourceNodeDefinition, SourcePin->Key) : nullptr;
@@ -2015,7 +2026,7 @@ namespace PulseForgeEditor
 		if (Stats) *Stats = {};
 		if (Graph.SchemaKey != Schema.Key || Graph.SchemaVersion != Schema.Version)
 			return { false, false, "The active graph schema changed", {}, {} };
-		const GraphIndex Index = BuildGraphIndex(Graph, Stats);
+		const GraphIndex Index = BuildGraphIndex(Graph, Stats, std::nullopt, std::nullopt, &Schema);
 		const auto Source = Index.Pins.find(SourcePin);
 		const auto Target = Index.Pins.find(TargetPin);
 		if (Source == Index.Pins.end() || Target == Index.Pins.end())
@@ -2086,7 +2097,7 @@ namespace PulseForgeEditor
 			if (Output->second.Pin->Direction != EditorGraphPinDirection::Output ||
 				Input->second.Pin->Direction != EditorGraphPinDirection::Input)
 				return { false, false, "Move a pin to another pin with the same direction", {}, {} };
-			if (Output->second.Pin->Type != Input->second.Pin->Type)
+			if (!ArePinTypesCompatible(Schema, Output->second.Pin->Type, Input->second.Pin->Type))
 				return { false, false, "Pin types must match exactly; implicit conversions are not supported", {}, {} };
 			Proposals.push_back({ Proposed.ID, MakePolicyEndpoint(Index, Proposed.OutputPin),
 				MakePolicyEndpoint(Index, Proposed.InputPin) });
@@ -2481,6 +2492,30 @@ namespace PulseForgeEditor
 					if (PinItem.ID == PinID) Target = &PinItem;
 			if (!Target) return std::unexpected("The graph pin changed before the property edit");
 			Target->DefaultValue = std::move(Value);
+			return {};
+		}, Error)) return std::unexpected(Error);
+		return {};
+	}
+
+	std::expected<void, std::string> SetEditorGraphNodeCustomData(EditorGraphCommandHistory& History,
+		const EditorGraphSchema& Schema, PulseForge::UUID NodeID, std::string Value)
+	{
+		if (Value.size() > 4096 || !IsValidUtf8(Value))
+			return std::unexpected("Node custom data must contain valid UTF-8 and remain within 4096 bytes");
+		const auto Node = std::find_if(History.Graph().Nodes.begin(), History.Graph().Nodes.end(),
+			[NodeID](const auto& Candidate) { return Candidate.ID == NodeID; });
+		if (Node == History.Graph().Nodes.end()) return std::unexpected("The graph node no longer exists");
+		const auto* Definition = FindDefinition(Schema, Node->TypeKey);
+		if (!Definition || Definition->CustomDataLabel.empty())
+			return std::unexpected("This graph node does not expose editable custom data");
+		std::string Error;
+		if (!History.Execute(Schema, [NodeID, Value = std::move(Value)](EditorGraph& Graph) mutable
+			-> std::expected<void, std::string>
+		{
+			const auto Target = std::find_if(Graph.Nodes.begin(), Graph.Nodes.end(),
+				[NodeID](const auto& Candidate) { return Candidate.ID == NodeID; });
+			if (Target == Graph.Nodes.end()) return std::unexpected("The graph node changed before its property edit");
+			Target->CustomData = std::move(Value);
 			return {};
 		}, Error)) return std::unexpected(Error);
 		return {};

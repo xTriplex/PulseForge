@@ -507,6 +507,40 @@ namespace
 		PF_CHECK(Tests, History.Graph() == BeforeRejected && ValidateEditorGraph(History.Graph(), Schema).empty());
 	}
 
+	void TestNodeCustomDataPropertyEdit(TestRunner& Tests)
+	{
+		EditorGraphSchema Schema{ "test.node-data", 1, EditorGraphCyclePolicy::Reject, EditorGraphCyclePolicy::Reject, true,
+			{ { "test.parameter", "Parameter", {}, "Parameter", "Default" } } };
+		auto Graph = FixtureGraph(Schema);
+		PF_CHECK(Tests, Graph && AppendNode(*Graph, Schema, "test.parameter", 0.0));
+		if (!Graph) return;
+		const auto NodeID = Graph->Nodes.front().ID;
+		PF_CHECK(Tests, Graph->Nodes.front().CustomData == "Default");
+		EditorGraphCommandHistory History(*Graph);
+		EditorGraphPropertyEditCoordinator Coordinator;
+		EditorGraphPropertyEditEvent Changed;
+		Changed.NodeID = NodeID;
+		Changed.CustomData = "RoughnessScale";
+		Changed.EditsNodeCustomData = true;
+		Changed.Activated = true;
+		Changed.Changed = true;
+		auto Result = Coordinator.ProcessFrame(History, Schema, { Changed }, false);
+		PF_CHECK(Tests, Result.GraphChanged && Result.PropertyInteractionActive && Result.TransactionOpen &&
+			History.Graph().Nodes.front().CustomData == "RoughnessScale");
+		Changed.Activated = false;
+		Changed.Changed = false;
+		Changed.Deactivated = true;
+		Result = Coordinator.ProcessFrame(History, Schema, { Changed }, false);
+		const EditorGraph Renamed = History.Graph();
+		PF_CHECK(Tests, Result.Error.empty() && !Result.TransactionOpen && History.Undo() &&
+			History.Graph().Nodes.front().CustomData == "Default");
+		PF_CHECK(Tests, History.Redo() && History.Graph() == Renamed);
+		const EditorGraph BeforeInvalid = History.Graph();
+		const std::string InvalidUtf8{ static_cast<char>(0xC0), static_cast<char>(0x80) };
+		PF_CHECK(Tests, !SetEditorGraphNodeCustomData(History, Schema, NodeID, InvalidUtf8) && History.Graph() == BeforeInvalid);
+		PF_CHECK(Tests, SerializeEditorGraph(History.Graph(), Schema).has_value());
+	}
+
 	void TestReusableGraphLayoutAndPinCommands(TestRunner& Tests)
 	{
 		const EditorGraphSchema Schema{ "test.named-unlike-fixtures", 1, EditorGraphCyclePolicy::Reject,
@@ -2180,6 +2214,7 @@ void RunEditorGraphModelTests(TestRunner& Tests)
 	TestMaterialSchemaAndSerialization(Tests);
 	TestGameplaySchemaAndTransactions(Tests);
 	TestPropertyEditCoordinator(Tests);
+	TestNodeCustomDataPropertyEdit(Tests);
 	TestReusableGraphLayoutAndPinCommands(Tests);
 	TestNodeActionDiscoverySearchAndAtomicAutowire(Tests);
 	TestMixedTypeCyclePolicies(Tests);

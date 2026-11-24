@@ -123,6 +123,33 @@ namespace PulseForgeEditor
 		return NewEdit;
 	}
 
+	std::expected<void, std::string> EditorMaterialDraftStore::RecordSequence(
+		std::string_view Key, std::span<const PulseForge::MaterialAssetDesc> States)
+	{
+		Entry* const Found = FindEntry(Key);
+		if (!Found || !Found->Draft) return std::unexpected("The Material draft no longer exists");
+		if (Found->EditStart) return std::unexpected("Finish the active Material property edit before changing the graph");
+		if (States.empty()) return {};
+		try
+		{
+			const PulseForge::MaterialAssetDesc FinalState = States.back();
+			EditorSnapshotHistory<PulseForge::MaterialAssetDesc> NextHistory = Found->History;
+			if (!NextHistory.RecordSequence(States))
+				return std::unexpected("The complete graph edit sequence could not be admitted to Material history");
+			Found->History = std::move(NextHistory);
+			*Found->Draft = FinalState;
+			for (size_t Index = 0; Index < States.size(); ++Index)
+				AdvanceContentRevision(Found->ContentRevision);
+			Found->Dirty = Found->History.IsDirty();
+			Found->Error.reset();
+			return {};
+		}
+		catch (const std::bad_alloc&)
+		{
+			return std::unexpected("The Material graph history sequence could not be staged; the draft was not changed");
+		}
+	}
+
 	void EditorMaterialDraftStore::FinalizePendingEdits(bool HasActiveImGuiItem)
 	{
 		if (HasActiveImGuiItem) return;

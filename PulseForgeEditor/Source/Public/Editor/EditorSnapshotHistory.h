@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <optional>
+#include <new>
+#include <span>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -49,6 +51,22 @@ namespace PulseForgeEditor
 					if (*m_SavedCursor == 0) m_SavedCursor.reset();
 					else --*m_SavedCursor;
 				}
+			}
+		}
+
+		[[nodiscard]] bool RecordSequence(std::span<const Snapshot> States, size_t MaximumStates = 129)
+		{
+			if (States.empty()) return true;
+			try
+			{
+				EditorSnapshotHistory Next = *this;
+				for (const Snapshot& State : States) Next.Record(State, MaximumStates);
+				*this = std::move(Next);
+				return true;
+			}
+			catch (const std::bad_alloc&)
+			{
+				return false;
 			}
 		}
 

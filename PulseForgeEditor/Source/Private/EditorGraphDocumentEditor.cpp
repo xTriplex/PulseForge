@@ -6,6 +6,8 @@
 #include "Assets/AssetOperations.h"
 #include "Assets/AssetPathResolver.h"
 #include "Assets/AssetTypes.h"
+#include "Core/BoundedInput.h"
+#include "Core/OwnedTemporaryFile.h"
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -14,20 +16,11 @@
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <cmath>
-#include <cstring>
 #include <fstream>
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
-
-#if defined(_WIN32)
-#include <Windows.h>
-#else
-#include <fcntl.h>
-#include <unistd.h>
-#endif
 
 namespace
 {
@@ -322,6 +315,14 @@ namespace
 		ImGuiKey GraphShortcutLatchedKey = ImGuiKey_None;
 		bool CapturePresentation = false;
 		std::vector<EditorGraphCanvasNodePresentation> Presentation;
+		bool EmbeddedTimeline = false;
+		EditorGraph EmbeddedPublishedGraph;
+		std::function<bool(std::span<const EditorGraph>, std::string&)> EmbeddedCommitHistory;
+		std::function<bool(bool)> EmbeddedApplyHistoryStep;
+		bool LastLinkRequestSaw = false;
+		bool LastLinkRequestAllowed = false;
+		bool LastLinkRequestAccepted = false;
+		std::string LastLinkRequestReason;
 	};
 
 	std::string FitGraphPresentationText(std::string_view Text, float MaximumWidth)
@@ -463,15 +464,35 @@ namespace
 		return dynamic_cast<GraphDocumentState*>(Session.EditorState.get());
 	}
 
+	const GraphDocumentState* GetState(const EditorDocumentSession& Session)
+	{
+		return dynamic_cast<const GraphDocumentState*>(Session.EditorState.get());
+	}
+
 	void ReconcileDirtyState(GraphDocumentState& State, EditorDocumentManager& Documents,
 		EditorDocumentSession& Session, bool ContentChanged = true)
 	{
+		if (State.EmbeddedTimeline) return;
 		if (State.History.IsDirty())
 		{
 			if (ContentChanged) (void)Documents.MarkEdited(Session.Identity);
 		}
 		else if (Session.IsDirty())
 			(void)Documents.MarkSaved(Session.Identity, Session.Revision);
+	}
+
+	bool ApplyHistoryStep(GraphDocumentState& State, EditorDocumentManager& Documents,
+		EditorDocumentSession& Session, bool Redo)
+	{
+		if (State.EmbeddedTimeline && State.EmbeddedApplyHistoryStep)
+			return State.EmbeddedApplyHistoryStep(Redo);
+		const bool Changed = Redo ? State.History.Redo() : State.History.Undo();
+		if (Changed)
+		{
+			State.NeedsCanvasSync = true;
+			ReconcileDirtyState(State, Documents, Session);
+		}
+		return Changed;
 	}
 
 	EditorGraphPropertyEditResult FinishPropertyEdit(GraphDocumentState& State, EditorDocumentManager& Documents,
@@ -513,66 +534,16 @@ namespace
 		if (Size > MaximumGraphFileBytes) return std::unexpected("Graph source exceeds the supported file size");
 		std::ifstream Input(Path, std::ios::binary);
 		if (!Input) return std::unexpected("Could not open graph source " + Path.string());
-		std::string Text(static_cast<size_t>(Size), '\0');
-		if (Size && !Input.read(Text.data(), static_cast<std::streamsize>(Size)))
+		auto Text = PulseForge::Detail::ReadBoundedInput(Input, MaximumGraphFileBytes);
+		if (!Text)
 			return std::unexpected("Could not read the complete graph source");
-		return Text;
-	}
-
-	std::expected<void, std::string> WriteExclusiveFile(const std::filesystem::path& Path, std::string_view Contents)
-	{
-#if defined(_WIN32)
-		HANDLE File = CreateFileW(Path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-		if (File == INVALID_HANDLE_VALUE)
-			return std::unexpected("Could not exclusively create graph source: " + std::to_string(GetLastError()));
-		size_t Offset = 0;
-		while (Offset < Contents.size())
-		{
-			const DWORD Chunk = static_cast<DWORD>(std::min<size_t>(Contents.size() - Offset, std::numeric_limits<DWORD>::max()));
-			DWORD Written = 0;
-			if (!WriteFile(File, Contents.data() + Offset, Chunk, &Written, nullptr) || Written == 0)
-			{
-				const auto Code = GetLastError();
-				CloseHandle(File);
-				DeleteFileW(Path.c_str());
-				return std::unexpected("Could not write graph source: " + std::to_string(Code));
-			}
-			Offset += Written;
-		}
-		if (!FlushFileBuffers(File))
-		{
-			const auto Code = GetLastError();
-			CloseHandle(File);
-			DeleteFileW(Path.c_str());
-			return std::unexpected("Could not flush graph source: " + std::to_string(Code));
-		}
-		CloseHandle(File);
-#else
-		const int File = ::open(Path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
-		if (File < 0) return std::unexpected("Could not exclusively create graph source: " + std::string(std::strerror(errno)));
-		size_t Offset = 0;
-		while (Offset < Contents.size())
-		{
-			const ssize_t Written = ::write(File, Contents.data() + Offset, Contents.size() - Offset);
-			if (Written <= 0)
-			{
-				const std::string Message = std::strerror(errno);
-				::close(File);
-				(void)::unlink(Path.c_str());
-				return std::unexpected("Could not write graph source: " + Message);
-			}
-			Offset += static_cast<size_t>(Written);
-		}
-		if (::fsync(File) != 0)
-		{
-			const std::string Message = std::strerror(errno);
-			::close(File);
-			(void)::unlink(Path.c_str());
-			return std::unexpected("Could not flush graph source: " + Message);
-		}
-		::close(File);
-#endif
-		return {};
+		if (Text->size() != Size)
+			return std::unexpected("Graph source changed during read; expected " + std::to_string(Size) +
+				" bytes but read " + std::to_string(Text->size()));
+		std::error_code ChangedError;
+		const auto FinalSize = std::filesystem::file_size(Path, ChangedError);
+		if (ChangedError || FinalSize != Size) return std::unexpected("Graph source changed during read");
+		return std::move(*Text);
 	}
 
 	std::expected<void, std::string> PublishGraphSource(const std::filesystem::path& Destination,
@@ -591,46 +562,21 @@ namespace
 			if (*Current != ExpectedSource)
 				return std::unexpected("Graph source changed outside this document; reload before saving");
 		}
-		auto TemporaryID = PulseForge::UUID::Generate();
-		if (!TemporaryID) return std::unexpected(TemporaryID.error().Message);
-		const auto Temporary = Destination.parent_path() /
-			(Destination.filename().string() + "." + TemporaryID->ToString() + ".tmp");
-		if (auto Written = WriteExclusiveFile(Temporary, NewSource); !Written) return std::unexpected(Written.error());
+		auto Temporary = PulseForge::OwnedTemporaryFile::CreateInDirectory(Destination.parent_path(), ".pf-graph-save-");
+		if (!Temporary) return std::unexpected(Temporary.error());
+		if (auto Written = Temporary->WriteAndFlush(NewSource); !Written) return std::unexpected(Written.error());
 		if (!CreateOnly)
 		{
 			auto Current = ReadFile(Destination);
 			if (!Current || *Current != ExpectedSource)
 			{
-				std::filesystem::remove(Temporary, Error);
 				return std::unexpected(Current ? "Graph source changed during save; the draft remains dirty" : Current.error());
 			}
 		}
-#if defined(_WIN32)
-		const DWORD Flags = MOVEFILE_WRITE_THROUGH | (CreateOnly ? 0 : MOVEFILE_REPLACE_EXISTING);
-		if (!MoveFileExW(Temporary.c_str(), Destination.c_str(), Flags))
-		{
-			const auto Code = GetLastError();
-			DeleteFileW(Temporary.c_str());
-			return std::unexpected("Could not publish graph source: " + std::to_string(Code));
-		}
-#else
-		if (CreateOnly)
-		{
-			if (::link(Temporary.c_str(), Destination.c_str()) != 0)
-			{
-				const std::string Message = std::strerror(errno);
-				(void)::unlink(Temporary.c_str());
-				return std::unexpected("Could not publish new graph source: " + Message);
-			}
-			(void)::unlink(Temporary.c_str());
-		}
-		else if (::rename(Temporary.c_str(), Destination.c_str()) != 0)
-		{
-			const std::string Message = std::strerror(errno);
-			(void)::unlink(Temporary.c_str());
-			return std::unexpected("Could not publish graph source: " + Message);
-		}
-#endif
+		const auto Mode = CreateOnly ? PulseForge::TemporaryFilePublishMode::CreateOnly :
+			PulseForge::TemporaryFilePublishMode::ReplaceExisting;
+		if (auto Published = Temporary->Publish(Destination, Mode); !Published)
+			return std::unexpected("Could not publish graph source: " + Published.error());
 		return {};
 	}
 
@@ -677,6 +623,8 @@ namespace
 		case EditorGraphPinType::Boolean: return "bool";
 		case EditorGraphPinType::String: return "string";
 		case EditorGraphPinType::Execution: return "execution";
+		case EditorGraphPinType::Color: return "color";
+		case EditorGraphPinType::UV: return "UV";
 		}
 		return "unknown";
 	}
@@ -1127,6 +1075,111 @@ namespace PulseForgeEditor
 		return true;
 	}
 
+	std::unique_ptr<EditorDocumentSession> EditorGraphDocumentEditor::CreateEmbeddedSession(
+		EditorDocumentIdentity Identity, std::filesystem::path ProjectRelativePath, std::string DisplayName,
+		std::string HostID, uint64_t SessionGeneration, EditorGraph Graph, EditorGraphSchema Schema) const
+	{
+		if (Identity.Asset.IsNil() || Identity.Project.IsNil() || Schema.Key.empty()) return {};
+		auto Session = std::make_unique<EditorDocumentSession>();
+		Session->Identity = Identity;
+		Session->ProjectRelativePath = std::move(ProjectRelativePath);
+		Session->DisplayName = std::move(DisplayName);
+		Session->HostID = std::move(HostID);
+		Session->SessionGeneration = SessionGeneration;
+		auto State = std::make_unique<GraphDocumentState>(std::move(Graph), std::move(Schema),
+			Session->ProjectRelativePath, std::string{}, std::filesystem::path{});
+		State->EmbeddedTimeline = true;
+		State->EmbeddedPublishedGraph = State->History.Graph();
+		if (!State->Canvas) return {};
+		Session->EditorState = std::move(State);
+		return Session;
+	}
+
+	void EditorGraphDocumentEditor::DrawEmbeddedWorkspace(EditorDocumentSession& Session,
+		std::function<bool(std::span<const EditorGraph>, std::string&)> CommitHistory,
+		std::function<bool(bool)> ApplyHistoryStep)
+	{
+		auto* State = GetState(Session);
+		if (!State || !State->EmbeddedTimeline) return;
+		State->EmbeddedCommitHistory = std::move(CommitHistory);
+		State->EmbeddedApplyHistoryStep = std::move(ApplyHistoryStep);
+		DrawWorkspace(Session);
+		State->EmbeddedCommitHistory = {};
+		State->EmbeddedApplyHistoryStep = {};
+	}
+
+	bool EditorGraphDocumentEditor::SetEmbeddedGraph(EditorDocumentSession& Session, EditorGraph Graph)
+	{
+		auto* State = GetState(Session);
+		if (!State || !State->EmbeddedTimeline) return false;
+		if (State->History.Graph() == Graph) return true;
+		CancelCanvasInteraction(*State);
+		State->History.Reset(std::move(Graph));
+		State->EmbeddedPublishedGraph = State->History.Graph();
+		State->NeedsCanvasSync = true;
+		State->LastHoveredPin = {};
+		State->LastPinAnchors.clear();
+		State->Error.clear();
+		return true;
+	}
+
+	EditorGraph EditorGraphDocumentEditor::GetEmbeddedGraph(const EditorDocumentSession& Session) const
+	{
+		const auto* State = GetState(Session);
+		return State && State->EmbeddedTimeline ? State->History.Graph() : EditorGraph{};
+	}
+
+	std::string EditorGraphDocumentEditor::GetEmbeddedErrorForTesting(const EditorDocumentSession& Session) const
+	{
+		const auto* State = GetState(Session);
+		return State && State->EmbeddedTimeline ? State->Error : std::string{};
+	}
+
+	std::string EditorGraphDocumentEditor::GetEmbeddedLinkProbeForTesting(const EditorDocumentSession& Session) const
+	{
+		const auto* State = GetState(Session);
+		if (!State || !State->EmbeddedTimeline) return {};
+		return std::string(State->LastLinkRequestSaw ? "saw" : "no-request") + "," +
+			(State->LastLinkRequestAllowed ? "allowed" : "rejected") + "," +
+			(State->LastLinkRequestAccepted ? "accepted" : "not-accepted") + "," + State->LastLinkRequestReason;
+	}
+
+	PulseForge::UUID EditorGraphDocumentEditor::GetEmbeddedHoveredPinForTesting(EditorDocumentSession& Session)
+	{
+		auto* State = GetState(Session);
+		return State && State->EmbeddedTimeline ? State->LastHoveredPin : PulseForge::UUID{};
+	}
+
+	bool EditorGraphDocumentEditor::HasEmbeddedGraphTransaction(const EditorDocumentSession& Session) const
+	{
+		const auto* State = GetState(Session);
+		return State && State->EmbeddedTimeline && State->History.HasOpenTransaction();
+	}
+
+	void EditorGraphDocumentEditor::CaptureEmbeddedPresentationForTesting(EditorDocumentSession& Session, bool Capture)
+	{
+		if (auto* State = GetState(Session); State && State->EmbeddedTimeline)
+			State->CapturePresentation = Capture;
+	}
+
+	std::optional<EditorGraphCanvasPoint> EditorGraphDocumentEditor::GetEmbeddedPinScreenPositionForTesting(
+		const EditorDocumentSession& Session, PulseForge::UUID PinID) const
+	{
+		const auto* State = GetState(Session);
+		if (!State || !State->EmbeddedTimeline || PinID.IsNil()) return std::nullopt;
+		for (const auto& Node : State->Presentation)
+			for (const auto& Pin : Node.Pins)
+				if (Pin.PinID == PinID)
+				{
+					NodeEditor::SetCurrentEditor(State->Canvas);
+					const ImVec2 Screen = NodeEditor::CanvasToScreen(ImVec2(
+						static_cast<float>(Pin.Marker.Anchor.X), static_cast<float>(Pin.Marker.Anchor.Y)));
+					NodeEditor::SetCurrentEditor(nullptr);
+					return EditorGraphCanvasPoint{ Screen.x, Screen.y };
+				}
+		return std::nullopt;
+	}
+
 	std::expected<PulseForge::UUID, std::string> EditorGraphDocumentEditor::AddNode(
 		EditorDocumentSession& Session, std::string_view NodeTypeKey, double CanvasX, double CanvasY) const
 	{
@@ -1517,11 +1570,10 @@ namespace PulseForgeEditor
 		if (!State) return false;
 		(void)FinishPropertyEdit(*State, m_Documents, Session);
 		if (State->History.HasOpenTransaction()) return false;
-		const bool Changed = Command == EditorDocumentCommand::Undo ? State->History.Undo() : State->History.Redo();
+		const bool Changed = ApplyHistoryStep(*State, m_Documents, Session,
+			Command == EditorDocumentCommand::Redo);
 		if (!Changed) return true;
-		State->NeedsCanvasSync = true;
 		State->Error.clear();
-		ReconcileDirtyState(*State, m_Documents, Session);
 		return true;
 	}
 
@@ -1638,7 +1690,11 @@ namespace PulseForgeEditor
 		if (CancelGesture)
 		{
 			const bool CancelledPinMove = State->PinMove.has_value();
-			if ((CancelledPinMove || CancelledWireRoute) && ImGui::IsMouseDown(ImGuiMouseButton_Left))
+			// Cancellation is terminal for the current pointer press, including a native
+			// link drag that has not yet become an editor-owned wire route. Suppress all
+			// canvas gestures until its matching release so a still-held press cannot be
+			// reinterpreted by the freshly restored canvas (or after a long Escape hold).
+			if (ImGui::IsMouseDown(ImGuiMouseButton_Left))
 				State->SuppressCanvasInputUntilRelease = true;
 			State->WireRoute.reset();
 			State->WireRouteStart.reset();
@@ -1825,21 +1881,13 @@ namespace PulseForgeEditor
 		if (ImGui::Button("Undo"))
 		{
 			(void)FinishPropertyEdit(*State, m_Documents, Session);
-			if (State->History.Undo())
-			{
-				State->NeedsCanvasSync = true;
-				ReconcileDirtyState(*State, m_Documents, Session);
-			}
+			(void)ApplyHistoryStep(*State, m_Documents, Session, false);
 		}
 		ImGui::SameLine();
 		if (ImGui::Button("Redo"))
 		{
 			(void)FinishPropertyEdit(*State, m_Documents, Session);
-			if (State->History.Redo())
-			{
-				State->NeedsCanvasSync = true;
-				ReconcileDirtyState(*State, m_Documents, Session);
-			}
+			(void)ApplyHistoryStep(*State, m_Documents, Session, true);
 		}
 		ImGui::SameLine();
 		if (ImGui::Button("Copy Selection"))
@@ -1847,7 +1895,8 @@ namespace PulseForgeEditor
 		ImGui::SameLine();
 		RequestPasteFromToolbar = ImGui::Button("Paste Subgraph") && Focused && !Input.WantTextInput &&
 			!OtherInputOwner && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup);
-		ImGui::TextDisabled("%s · authoring fixture; no compilation or execution", State->Schema.Key.c_str());
+		ImGui::TextDisabled(State->EmbeddedTimeline ? "%s · saved Material source" :
+			"%s · authoring fixture; no compilation or execution", State->Schema.Key.c_str());
 		if (!State->Error.empty()) ImGui::TextColored(ImVec4(1.0f, 0.34f, 0.25f, 1.0f), "%s", State->Error.c_str());
 
 		NodeEditor::SetCurrentEditor(State->Canvas);
@@ -2456,6 +2505,23 @@ namespace PulseForgeEditor
 				{ return std::min(ImGui::CalcTextSize(Text.data(), Text.data() + Text.size()).x, Limit); };
 			const auto* NodeDefinition = FindNodeDefinition(State->Schema, Node.TypeKey);
 			if (!NodeDefinition) continue;
+			if (!NodeDefinition->CustomDataLabel.empty())
+			{
+				std::array<char, 4097> Buffer{};
+				std::copy_n(Node.CustomData.data(), std::min(Node.CustomData.size(), Buffer.size() - 1), Buffer.data());
+				const std::string Widget = std::string(NodeDefinition->CustomDataLabel) + "##customData:" + Node.ID.ToString();
+				ImGui::SetNextItemWidth(196.0f);
+				const bool Changed = ImGui::InputText(Widget.c_str(), Buffer.data(), Buffer.size());
+				PropertyWidgetHovered |= ImGui::IsItemHovered();
+				EditorGraphPropertyEditEvent Event;
+				Event.Activated = ImGui::IsItemActivated();
+				Event.Changed = Changed;
+				Event.Deactivated = ImGui::IsItemDeactivated();
+				Event.NodeID = Node.ID;
+				Event.CustomData = Buffer.data();
+				Event.EditsNodeCustomData = true;
+				PropertyEvents.push_back(std::move(Event));
+			}
 			for (const auto& PinDefinition : NodeDefinition->Pins)
 			{
 				const auto PinIt = std::find_if(Node.Pins.begin(), Node.Pins.end(), [&PinDefinition](const auto& Candidate)
@@ -2472,8 +2538,9 @@ namespace PulseForgeEditor
 				Row.Pin = &Pin;
 				Row.Definition = Definition;
 				Row.Connected = Connected;
-				Row.ShowDefault = Pin.Direction == EditorGraphPinDirection::Input && Pin.Type != EditorGraphPinType::Execution &&
-					ShouldShowEditorGraphPinDefault(Pin, *Definition, Incidents);
+				Row.ShowDefault = Pin.Direction == EditorGraphPinDirection::Input
+					? Pin.Type != EditorGraphPinType::Execution && ShouldShowEditorGraphPinDefault(Pin, *Definition, Incidents)
+					: Definition->DefaultControl == EditorGraphPinDefaultControl::Always;
 				const std::string_view Label = Definition->Label.empty() ? std::string_view(Pin.Key) :
 					std::string_view(Definition->Label);
 				Row.Label = IsRerouteNode ? std::string(Label) :
@@ -2485,7 +2552,8 @@ namespace PulseForgeEditor
 					switch (Pin.Type)
 					{
 					case EditorGraphPinType::Float: Row.ControlWidth = 128.0f; break;
-					case EditorGraphPinType::Vector3: Row.ControlWidth = 204.0f; break;
+					case EditorGraphPinType::Vector3:
+					case EditorGraphPinType::Color: Row.ControlWidth = 204.0f; break;
 				case EditorGraphPinType::Boolean: Row.ControlWidth = ImGui::GetFrameHeight(); break;
 				case EditorGraphPinType::String: Row.ControlWidth = 168.0f; break;
 				case EditorGraphPinType::Execution: break;
@@ -2499,7 +2567,8 @@ namespace PulseForgeEditor
 			}
 			else
 			{
-				OutputContentWidth = std::max(OutputContentWidth, Row.LabelWidth + MarkerGap + MarkerSize);
+				OutputContentWidth = std::max(OutputContentWidth, Row.LabelWidth + MarkerGap + MarkerSize +
+					(Row.ShowDefault ? MarkerGap + Row.ControlWidth : 0.0f));
 				Outputs.push_back(std::move(Row));
 			}
 			}
@@ -2530,6 +2599,55 @@ namespace PulseForgeEditor
 					ImGui::SetTooltip("%s", Label.c_str());
 				return EditorGraphCanvasRect{
 					{ Minimum.x, Minimum.y }, { Minimum.x + Width, Minimum.y + ImGui::GetFrameHeight() } };
+			};
+			const auto DrawDefaultControl = [&](const PinRow& Row, float X, float Y,
+				EditorGraphCanvasPinPresentation& PinPresentation)
+			{
+				const auto& Pin = *Row.Pin;
+				ImGui::SetCursorPos(ImVec2(X, Y));
+				ImGui::SetNextItemWidth(Row.ControlWidth);
+				EditorGraphValue Value = ReadPinValue(Pin);
+				bool Changed = false;
+				const std::string Widget = "##" + Pin.ID.ToString();
+				if (Pin.Type == EditorGraphPinType::Float)
+				{
+					double Number = std::get<double>(Value);
+					Changed = ImGui::InputDouble(Widget.c_str(), &Number, 0.1, 1.0, "%.3f");
+					if (Changed) Value = Number;
+				}
+				else if (Pin.Type == EditorGraphPinType::Vector3 || Pin.Type == EditorGraphPinType::Color)
+				{
+					auto Vector = std::get<EditorGraphVector3>(Value);
+					std::array<double, 3> Components{ Vector.X, Vector.Y, Vector.Z };
+					Changed = ImGui::InputScalarN(Widget.c_str(), ImGuiDataType_Double, Components.data(),
+						static_cast<int>(Components.size()), nullptr, nullptr, "%.3f");
+					if (Changed) Value = EditorGraphVector3{ Components[0], Components[1], Components[2] };
+				}
+				else if (Pin.Type == EditorGraphPinType::Boolean)
+				{
+					bool Boolean = std::get<bool>(Value);
+					Changed = ImGui::Checkbox(Widget.c_str(), &Boolean);
+					if (Changed) Value = Boolean;
+				}
+				else if (Pin.Type == EditorGraphPinType::String)
+				{
+					std::array<char, 4097> Buffer{};
+					const std::string& Text = std::get<std::string>(Value);
+					std::copy_n(Text.data(), std::min(Text.size(), Buffer.size() - 1), Buffer.data());
+					Changed = ImGui::InputText(Widget.c_str(), Buffer.data(), Buffer.size());
+					if (Changed) Value = std::string(Buffer.data());
+				}
+				const bool Activated = ImGui::IsItemActivated();
+				const bool Deactivated = ImGui::IsItemDeactivated();
+				PropertyWidgetHovered |= ImGui::IsItemHovered();
+				if (State->CapturePresentation)
+				{
+					const ImVec2 Minimum = ImGui::GetItemRectMin();
+					const ImVec2 Maximum = ImGui::GetItemRectMax();
+					PinPresentation.PropertyControl = EditorGraphCanvasRect{
+						{ Minimum.x, Minimum.y }, { Maximum.x, Maximum.y } };
+				}
+				PropertyEvents.push_back({ Pin.ID, std::move(Value), Activated, Changed, Deactivated });
 			};
 			const auto DrawRow = [&](const PinRow& Row, size_t Index)
 			{
@@ -2568,57 +2686,17 @@ namespace PulseForgeEditor
 					if (Row.ShowDefault)
 					{
 						const float ControlX = InputLabelX + AvailableLabelWidth + MarkerGap;
-						ImGui::SetCursorPos(ImVec2(ControlX, Y));
-						ImGui::SetNextItemWidth(Row.ControlWidth);
-						EditorGraphValue Value = ReadPinValue(Pin);
-						bool Changed = false;
-						const std::string Widget = "##" + Pin.ID.ToString();
-						if (Pin.Type == EditorGraphPinType::Float)
-						{
-							double Number = std::get<double>(Value);
-							Changed = ImGui::InputDouble(Widget.c_str(), &Number, 0.1, 1.0, "%.3f");
-							if (Changed) Value = Number;
-						}
-						else if (Pin.Type == EditorGraphPinType::Vector3)
-						{
-							auto Vector = std::get<EditorGraphVector3>(Value);
-							std::array<double, 3> Components{ Vector.X, Vector.Y, Vector.Z };
-							Changed = ImGui::InputScalarN(Widget.c_str(), ImGuiDataType_Double, Components.data(),
-								static_cast<int>(Components.size()), nullptr, nullptr, "%.3f");
-							if (Changed) Value = EditorGraphVector3{ Components[0], Components[1], Components[2] };
-						}
-						else if (Pin.Type == EditorGraphPinType::Boolean)
-						{
-							bool Boolean = std::get<bool>(Value);
-							Changed = ImGui::Checkbox(Widget.c_str(), &Boolean);
-							if (Changed) Value = Boolean;
-						}
-						else if (Pin.Type == EditorGraphPinType::String)
-						{
-							std::array<char, 4097> Buffer{};
-							const std::string& Text = std::get<std::string>(Value);
-							std::copy_n(Text.data(), std::min(Text.size(), Buffer.size() - 1), Buffer.data());
-							Changed = ImGui::InputText(Widget.c_str(), Buffer.data(), Buffer.size());
-							if (Changed) Value = std::string(Buffer.data());
-						}
-						const bool Activated = ImGui::IsItemActivated();
-						const bool Deactivated = ImGui::IsItemDeactivated();
-						PropertyWidgetHovered |= ImGui::IsItemHovered();
-						if (State->CapturePresentation)
-						{
-							const ImVec2 Minimum = ImGui::GetItemRectMin();
-							const ImVec2 Maximum = ImGui::GetItemRectMax();
-							PinPresentation.PropertyControl = EditorGraphCanvasRect{
-								{ Minimum.x, Minimum.y }, { Maximum.x, Maximum.y } };
-						}
-						PropertyEvents.push_back({ Pin.ID, std::move(Value), Activated, Changed, Deactivated });
+						DrawDefaultControl(Row, ControlX, Y, PinPresentation);
 					}
 				}
 				else
 				{
-					const float LabelX = RightMarkerX - MarkerGap - Row.LabelWidth;
+					const float ControlX = RightMarkerX - MarkerGap - Row.ControlWidth;
+					const float LabelX = Row.ShowDefault ? ControlX - MarkerGap - Row.LabelWidth :
+						RightMarkerX - MarkerGap - Row.LabelWidth;
 					PinPresentation.Label = DrawLabel(Row.Label, LabelX,
 						Y + (RowHeight - ImGui::GetFrameHeight()) * 0.5f, Row.LabelWidth);
+					if (Row.ShowDefault) DrawDefaultControl(Row, ControlX, Y, PinPresentation);
 				}
 				if (State->CapturePresentation) Presentation.Pins.push_back(std::move(PinPresentation));
 			};
@@ -2806,6 +2884,13 @@ namespace PulseForgeEditor
 			},
 			[] { NodeEditor::RejectNewItem(); }, ObserveRouteRequests,
 			RouteOwnsNativeGesture || WireRouteBackgroundKeyCandidate);
+		if (State->EmbeddedTimeline && CreateRequest.SawLinkRequest)
+		{
+			State->LastLinkRequestSaw = true;
+			State->LastLinkRequestAllowed = CreateRequest.LinkDecision.Allowed;
+			State->LastLinkRequestAccepted = CreateRequest.AcceptedLink;
+			State->LastLinkRequestReason = CreateRequest.LinkDecision.Reason;
+		}
 		if (CreateRequest.SawLinkRequest) State->Error = CreateRequest.LinkDecision.Reason;
 		if (CreateRequest.AcceptedLink)
 			CreatedLink = std::pair{ CreateRequest.LinkDecision.OutputPin, CreateRequest.LinkDecision.InputPin };
@@ -4241,5 +4326,34 @@ namespace PulseForgeEditor
 		}
 		if (!State->WireRoute && !LeftDownAtFrameStart && !LeftReleasedAtFrameStart)
 			State->WireRouteOwnsNativeCreateThroughRelease = false;
+		if (State->EmbeddedTimeline && !State->History.HasOpenTransaction())
+		{
+			if (State->History.Graph() != State->EmbeddedPublishedGraph)
+			{
+				std::vector<EditorGraph> CandidateStates;
+				const auto UndoStates = State->History.UndoSnapshots();
+				if (!UndoStates.empty() && UndoStates.front() == State->EmbeddedPublishedGraph)
+					CandidateStates.insert(CandidateStates.end(), UndoStates.begin() + 1, UndoStates.end());
+				CandidateStates.push_back(State->History.Graph());
+				std::string Error;
+				const bool Committed = State->EmbeddedCommitHistory &&
+					State->EmbeddedCommitHistory(CandidateStates, Error);
+				if (Committed)
+				{
+					State->EmbeddedPublishedGraph = State->History.Graph();
+					State->History.Reset(State->EmbeddedPublishedGraph);
+					State->Error.clear();
+				}
+				else
+				{
+					State->History.Reset(State->EmbeddedPublishedGraph);
+					State->NeedsCanvasSync = true;
+					State->Error = Error.empty() ? "The Material graph edit could not be recorded in document history" :
+						std::move(Error);
+				}
+			}
+			else if (!State->History.UndoSnapshots().empty())
+				State->History.Reset(State->EmbeddedPublishedGraph);
+		}
 	}
 }

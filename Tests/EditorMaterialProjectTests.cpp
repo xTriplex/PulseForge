@@ -1,5 +1,6 @@
 #include "TestEditorSupport.h"
 #include "Editor/EditorMaterialDraftController.h"
+#include "Editor/EditorMaterialGraphAdapter.h"
 #include "Editor/EditorMaterialPreviewPublication.h"
 #include "Editor/EditorAssetSelector.h"
 #include "Editor/EditorMaterialDetailsPanel.h"
@@ -29,6 +30,88 @@
 
 namespace
 {
+	void TestSavedMaterialGraphAdapterRoundTrip(TestRunner& Tests)
+	{
+		using namespace PulseForge;
+		using namespace PulseForgeEditor;
+		using PFUUID = PulseForge::UUID;
+		MaterialGraphSource Source;
+		Source.GraphID = PFUUID(0x1234, 0x5678);
+		const auto AddNode = [&Source](uint64_t Low, MaterialGraphNodeKind Kind, double X, double Y)
+		{
+			MaterialGraphNode Node;
+			Node.ID = PFUUID(0, Low);
+			Node.Kind = Kind;
+			Node.X = X;
+			Node.Y = Y;
+			Source.Nodes.push_back(std::move(Node));
+			return Source.Nodes.back().ID;
+		};
+		const PFUUID FloatConstant = AddNode(1, MaterialGraphNodeKind::FloatConstant, 11.25, 22.5);
+		Source.Nodes.back().Value = 0.375f;
+		const PFUUID ColorConstant = AddNode(2, MaterialGraphNodeKind::ColorConstant, 33.5, 44.75);
+		Source.Nodes.back().Color = { 0.125f, 0.5f, 0.875f };
+		const PFUUID Parameter = AddNode(3, MaterialGraphNodeKind::FloatParameter, 55.0, 66.0);
+		Source.Nodes.back().Value = 0.625f;
+		Source.Nodes.back().ParameterName = "SurfaceRoughness";
+		const PFUUID Add = AddNode(4, MaterialGraphNodeKind::Add, 77.0, 88.0);
+		const PFUUID Multiply = AddNode(5, MaterialGraphNodeKind::Multiply, 99.0, 110.0);
+		const PFUUID Reroute = AddNode(6, MaterialGraphNodeKind::Reroute, 121.0, 132.0);
+		const PFUUID UV = AddNode(7, MaterialGraphNodeKind::UV0, 143.0, 154.0);
+		const PFUUID Texture = AddNode(8, MaterialGraphNodeKind::BaseColorTextureSample, 165.0, 176.0);
+		const PFUUID Output = AddNode(9, MaterialGraphNodeKind::PbrOutput, 187.0, 198.0);
+		const auto Connect = [&Source](uint64_t Low, PFUUID From, PFUUID To, uint8_t Slot)
+			{ Source.Connections.push_back({ PFUUID(1, Low), From, To, Slot }); };
+		Connect(1, FloatConstant, Add, 0);
+		Connect(2, Parameter, Add, 1);
+		Connect(3, Add, Multiply, 0);
+		Connect(4, FloatConstant, Multiply, 1);
+		Connect(5, Multiply, Reroute, 0);
+		Connect(6, Reroute, Output, 1);
+		Connect(7, Parameter, Output, 2);
+		Connect(8, UV, Texture, 0);
+		Connect(9, Texture, Output, 0);
+
+		const auto Valid = ValidateMaterialGraphSource(Source);
+		PF_CHECK(Tests, Valid.IsValid());
+		const auto Graph = ToEditorMaterialGraph(Source);
+		PF_CHECK(Tests, Graph.has_value());
+		if (!Graph) return;
+		PF_CHECK(Tests, Graph->ID == Source.GraphID && Graph->Nodes.size() == 9 && Graph->Connections.size() == 9);
+		for (const auto& Node : Source.Nodes)
+		{
+			const auto Adapted = std::find_if(Graph->Nodes.begin(), Graph->Nodes.end(),
+				[&Node](const auto& Candidate) { return Candidate.ID == Node.ID; });
+			PF_CHECK(Tests, Adapted != Graph->Nodes.end());
+			if (Adapted != Graph->Nodes.end()) PF_CHECK(Tests, Adapted->X == Node.X && Adapted->Y == Node.Y);
+		}
+		const auto AdaptedUV = std::find_if(Graph->Nodes.begin(), Graph->Nodes.end(),
+			[UV](const auto& Node) { return Node.ID == UV; });
+		PF_CHECK(Tests, AdaptedUV != Graph->Nodes.end());
+		if (AdaptedUV != Graph->Nodes.end())
+			PF_CHECK(Tests, AdaptedUV->Pins.size() == 1 && AdaptedUV->Pins[0].Type == EditorGraphPinType::UV &&
+				AdaptedUV->Pins[0].ID == GetMaterialGraphPinID(UV, true, 0));
+		const auto AdaptedOutput = std::find_if(Graph->Nodes.begin(), Graph->Nodes.end(),
+			[Output](const auto& Node) { return Node.ID == Output; });
+		PF_CHECK(Tests, AdaptedOutput != Graph->Nodes.end());
+		if (AdaptedOutput != Graph->Nodes.end())
+			PF_CHECK(Tests, AdaptedOutput->Pins.size() == 3 && AdaptedOutput->Pins[0].Key == "baseColor" &&
+				AdaptedOutput->Pins[1].Key == "metallic" && AdaptedOutput->Pins[2].Key == "roughness" &&
+				AdaptedOutput->Pins[0].ID != AdaptedOutput->Pins[1].ID &&
+				AdaptedOutput->Pins[1].ID != AdaptedOutput->Pins[2].ID);
+		const auto RoundTrip = FromEditorMaterialGraph(*Graph);
+		PF_CHECK(Tests, RoundTrip && *RoundTrip == Source);
+		if (RoundTrip)
+		{
+			const auto Bytes = SerializeMaterialGraphSource(*RoundTrip);
+			const auto Parsed = Bytes ? DeserializeMaterialGraphSource(*Bytes) : std::unexpected(std::string("serialization failed"));
+			PF_CHECK(Tests, Parsed && *Parsed == Source);
+		}
+		MaterialGraphSource Unsupported = Source;
+		Unsupported.Version = MaterialGraphSource::CurrentVersion + 1;
+		PF_CHECK(Tests, !ToEditorMaterialGraph(Unsupported));
+	}
+
 	void TestMaterialAssets(TestRunner& Tests)
 	{
 		using namespace PulseForge;
@@ -624,7 +707,7 @@ namespace
 			{ PulseForge::UUID(20, 2), PulseForge::MaterialGraphNodeKind::ColorConstant, 0.0f, {}, 80.0, 80.0 },
 			{ PulseForge::UUID(20, 5), PulseForge::MaterialGraphNodeKind::PbrOutput, 0.0f, {}, 440.0, 80.0 },
 			{ PulseForge::UUID(20, 6), PulseForge::MaterialGraphNodeKind::FloatConstant, 0.0f, {}, 80.0, 180.0 },
-			{ PulseForge::UUID(20, 7), PulseForge::MaterialGraphNodeKind::FloatConstant, 0.0f, {}, 80.0, 270.0 }
+			{ PulseForge::UUID(20, 7), PulseForge::MaterialGraphNodeKind::FloatConstant, 0.0f, {}, 80.0, 0.0 }
 		};
 		Graph.Nodes.front().Color = { 0.2f, 0.3f, 0.4f };
 		Graph.Connections = {
@@ -686,6 +769,7 @@ namespace
 					EscapeKey->Down = Escape;
 					EscapeKey->DownDuration = Escape ? 0.0f : -1.0f;
 					if (Escape) PF_CHECK(Tests, ImGui::IsKeyPressed(ImGuiKey_Escape));
+					ImGui::SetNextWindowFocus();
 					ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
 					ImGui::SetNextWindowSize(IO.DisplaySize);
 					ImGui::Begin("RegisteredMaterialCanvasHost", nullptr,
@@ -732,52 +816,110 @@ namespace
 				PF_CHECK(Tests, ConstantOutput && AddInput && AddSecondInput && ColorOutput);
 				if (ConstantOutput && AddInput && AddSecondInput && ColorOutput)
 				{
+					const auto CurrentPinScreenPosition = [&](PulseForge::UUID Node, bool Output, uint8_t Slot)
+					{
+						return PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::PinScreenPosition(*MaterialSession,
+							Node, Output, Slot);
+					};
 					DrawFrame(*AddInput);
 					DrawFrame(*AddInput);
 					const auto Drag = [&](const std::array<float, 2>& Start, const std::array<float, 2>& End,
 						bool CancelAtEnd = false)
 					{
+						DrawFrame(Start);
+						const auto StartHover = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::GetEmbeddedHoveredPin(*MaterialSession);
 						DrawFrame(Start, true);
 						DrawFrame(End, true);
+						const auto EndHover = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::GetEmbeddedHoveredPin(*MaterialSession);
 						DrawFrame(End, true);
 						if (CancelAtEnd) DrawFrame(End, std::nullopt, true);
+						if (CancelAtEnd)
+						{
+							// Keep the physical-button state held after Escape. Cancellation belongs to
+							// the gesture lifetime, not a short frame countdown.
+							for (int Frame = 0; Frame < 12; ++Frame)
+							{
+								DrawFrame(End);
+								PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == InitialCanvasGraph &&
+									Drafts.GetContentRevision(ProjectValue, Material->ID) == InitialDraftRevision &&
+									!Drafts.IsDirty(ProjectValue, Material->ID) &&
+									Drafts.CanUndo(ProjectValue, Material->ID) == InitialCanUndo);
+							}
+						}
 						DrawFrame(End, false);
+						DrawFrame();
+						DrawFrame();
+						DrawFrame();
+						DrawFrame();
+						return std::pair{ StartHover, EndHover };
+					};
+					const auto DragPins = [&](PulseForge::UUID StartNode, PulseForge::UUID EndNode,
+						bool EndOutput, uint8_t EndSlot, bool CancelAtEnd = false)
+					{
+						DrawFrame();
+						const auto Start = CurrentPinScreenPosition(StartNode, true, 0);
+						const auto End = CurrentPinScreenPosition(EndNode, EndOutput, EndSlot);
+						PF_CHECK(Tests, Start && End);
+						if (Start && End)
+						{
+							const auto [ObservedStart, ObservedEnd] = Drag(*Start, *End, CancelAtEnd);
+							if (ObservedStart != PulseForge::GetMaterialGraphPinID(StartNode, true, 0) ||
+								ObservedEnd != PulseForge::GetMaterialGraphPinID(EndNode, EndOutput, EndSlot))
+								std::cerr << "Material pin route missed " << StartNode.ToString() << " -> " << EndNode.ToString() <<
+									" expected " << PulseForge::GetMaterialGraphPinID(StartNode, true, 0).ToString() << " -> " <<
+									PulseForge::GetMaterialGraphPinID(EndNode, EndOutput, EndSlot).ToString() << " got " <<
+									ObservedStart.ToString() << " -> " << ObservedEnd.ToString() << " at " << (*Start)[0] << "," <<
+									(*Start)[1] << " -> " << (*End)[0] << "," << (*End)[1] << "\n";
+							PF_CHECK(Tests, ObservedStart == PulseForge::GetMaterialGraphPinID(StartNode, true, 0));
+							PF_CHECK(Tests, ObservedEnd == PulseForge::GetMaterialGraphPinID(EndNode, EndOutput, EndSlot));
+						}
 					};
 					// Incompatible and same-direction previews are rejected without changing the source.
 					const auto BeforeRejectedDrags = *Drafts.FindDraft(ProjectValue, Material->ID)->Graph;
-					Drag(*ColorOutput, *AddInput);
-					Drag(*ConstantOutput, *ColorOutput);
-					Drag(*ConstantOutput, *AddSecondInput);
-					Drag(*ConstantOutput, std::array<float, 2>{ 1400.0f, 900.0f });
+					DragPins(PulseForge::UUID(20, 2), PulseForge::UUID(20, 5), false, 2);
+					DragPins(PulseForge::UUID(20, 7), PulseForge::UUID(20, 2), true, 0);
+					DragPins(PulseForge::UUID(20, 7), PulseForge::UUID(20, 5), false, 1);
+					if (const auto CurrentConstantOutput = CurrentPinScreenPosition(PulseForge::UUID(20, 7), true, 0);
+						CurrentConstantOutput)
+						Drag(*CurrentConstantOutput, std::array<float, 2>{ 1400.0f, 900.0f });
 					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == BeforeRejectedDrags &&
 						Drafts.GetContentRevision(ProjectValue, Material->ID) == InitialDraftRevision &&
 						!Drafts.IsDirty(ProjectValue, Material->ID) && Drafts.CanUndo(ProjectValue, Material->ID) == InitialCanUndo);
 					DrawFrame(); DrawFrame();
 					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == BeforeRejectedDrags);
 					// Escape cancels a valid preview; the next fresh drag must remain usable.
-					Drag(*ConstantOutput, *AddInput, true);
+					DragPins(PulseForge::UUID(20, 7), PulseForge::UUID(20, 5), false, 2, true);
 					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == BeforeRejectedDrags &&
 						Drafts.GetContentRevision(ProjectValue, Material->ID) == InitialDraftRevision &&
 						!Drafts.IsDirty(ProjectValue, Material->ID) && Drafts.CanUndo(ProjectValue, Material->ID) == InitialCanUndo);
 					PF_CHECK(Tests, ReadFileBytes(Root / Material->ProjectRelativePath) == InitialSourceBytes);
 					// A compatible preview may persist for several rendered frames; it is not a draft edit.
-					DrawFrame(*ConstantOutput, true);
+					DrawFrame(*CurrentPinScreenPosition(PulseForge::UUID(20, 7), true, 0), true);
 					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == InitialCanvasGraph);
-					DrawFrame(*AddInput, true);
+					DrawFrame(*CurrentPinScreenPosition(PulseForge::UUID(20, 5), false, 2), true);
 					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == InitialCanvasGraph);
-					DrawFrame(*AddInput, true);
+					DrawFrame(*CurrentPinScreenPosition(PulseForge::UUID(20, 5), false, 2), true);
 					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == InitialCanvasGraph);
 					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == InitialCanvasGraph);
 					PF_CHECK(Tests, Drafts.GetContentRevision(ProjectValue, Material->ID) == InitialDraftRevision);
 					PF_CHECK(Tests, !Drafts.IsDirty(ProjectValue, Material->ID));
 					PF_CHECK(Tests, Drafts.CanUndo(ProjectValue, Material->ID) == InitialCanUndo);
 					PF_CHECK(Tests, ReadFileBytes(Root / Material->ProjectRelativePath) == InitialSourceBytes);
-					DrawFrame(*AddInput, false);
+					DrawFrame(*CurrentPinScreenPosition(PulseForge::UUID(20, 5), false, 2), false);
 					// The canvas publishes its Create stage after release, and the host
 					// consumes that completed request on the following frame.
 					DrawFrame();
 					Drafts.FinalizePendingEdits(false);
 					const auto* CommittedDraft = Drafts.FindDraft(ProjectValue, Material->ID);
+					if (CommittedDraft && CommittedDraft->Graph &&
+						CommittedDraft->Graph->Connections.size() != InitialCanvasGraph.Connections.size() + 1)
+					{
+						const auto Embedded = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::EmbeddedConnectionCount(*MaterialSession);
+						std::cerr << "Material shared graph drop diagnostic: " <<
+							PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::GetEmbeddedError(*MaterialSession) <<
+							"; probe=" << PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::GetEmbeddedLinkProbe(*MaterialSession) <<
+							"; embedded connections=" << (Embedded ? *Embedded : 0) << "\n";
+					}
 					PF_CHECK(Tests, CommittedDraft && CommittedDraft->Graph &&
 						CommittedDraft->Graph->Connections.size() == InitialCanvasGraph.Connections.size() + 1 &&
 						Drafts.GetContentRevision(ProjectValue, Material->ID) == InitialDraftRevision + 1 &&
@@ -813,7 +955,7 @@ namespace
 					// Repeating the committed endpoints is rejected by the Material graph's duplicate/cardinality policy.
 					const auto BeforeDuplicate = *ReopenedDraft->Graph;
 					const uint64_t BeforeDuplicateRevision = Drafts.GetContentRevision(ProjectValue, Material->ID);
-					Drag(*ConstantOutput, *AddInput);
+					DragPins(PulseForge::UUID(20, 7), PulseForge::UUID(20, 5), false, 2);
 					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == BeforeDuplicate);
 					PF_CHECK(Tests, Drafts.GetContentRevision(ProjectValue, Material->ID) == BeforeDuplicateRevision);
 					PF_CHECK(Tests, !Drafts.IsDirty(ProjectValue, Material->ID));
@@ -1405,6 +1547,7 @@ namespace
 
 void RunEditorMaterialProjectTests(TestRunner& Tests)
 {
+	TestSavedMaterialGraphAdapterRoundTrip(Tests);
 	TestMaterialAssets(Tests);
 	TestMaterialDraftController(Tests);
 	TestProjectFiles(Tests);

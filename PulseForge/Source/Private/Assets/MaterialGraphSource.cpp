@@ -78,8 +78,9 @@ namespace PulseForge
 	MaterialGraphValidation ValidateMaterialGraphSource(const MaterialGraphSource& Source)
 	{
 		MaterialGraphValidation Result;
-		const auto Add = [&](UUID Node, std::string Message, UUID Pin = UUID{})
-			{ Result.Diagnostics.push_back({ Node, Pin, std::move(Message) }); };
+		const auto Add = [&](UUID Node, std::string Message, UUID Pin = UUID{},
+			MaterialGraphDiagnosticKind Kind = MaterialGraphDiagnosticKind::InvalidSource)
+			{ Result.Diagnostics.push_back({ Node, Pin, std::move(Message), Kind }); };
 		if (Source.Version != MaterialGraphSource::CurrentVersion) Add({}, "Unsupported material graph source version");
 		if (Source.GraphID.IsNil()) Add({}, "Material graph identity must not be nil");
 		if (Source.Nodes.empty() || Source.Nodes.size() > MaximumGraphNodes) Add({}, "Material graph node count is outside the supported range");
@@ -160,7 +161,7 @@ namespace PulseForge
 				if (std::none_of(Source.Connections.begin(), Source.Connections.end(), [&](const auto& Connection)
 					{ return Connection.InputNode == Node.ID && Connection.InputSlot == Slot; }))
 					Add(Node.ID, "Required material graph input is unconnected",
-						GetMaterialGraphPinID(Node.ID, false, Slot));
+						GetMaterialGraphPinID(Node.ID, false, Slot), MaterialGraphDiagnosticKind::IncompleteAuthoring);
 		}
 
 		std::unordered_map<UUID, uint8_t, UUIDHash> Marks;

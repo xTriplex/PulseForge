@@ -3,6 +3,7 @@
 #include "Assets/MaterialAsset.h"
 #include "Assets/Project.h"
 #include "Editor/EditorDocumentManager.h"
+#include "Editor/EditorGraphModel.h"
 #include "Editor/EditorMaterialDraftStore.h"
 
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -41,6 +43,9 @@ namespace PulseForgeEditor
 		void FinalizePendingEdits(bool HasActiveImGuiItem);
 		[[nodiscard]] std::optional<bool> ApplyHistoryStep(
 			const PulseForge::Project& Project, const PulseForge::AssetID& Asset, bool Redo, EditorDocumentManager& Documents);
+		[[nodiscard]] std::expected<void, std::string> ApplyGraphHistorySequence(
+			const PulseForge::Project& Project, const PulseForge::AssetID& Asset,
+			std::span<const EditorGraph> GraphStates, EditorDocumentManager& Documents);
 
 		[[nodiscard]] std::expected<std::filesystem::path, std::string> Save(
 			PulseForge::Project& Project, const PulseForge::AssetID& Asset, EditorDocumentManager& Documents);

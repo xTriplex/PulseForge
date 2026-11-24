@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -378,6 +379,21 @@ namespace PulseForgeEditor
 		[[nodiscard]] bool Open(EditorDocumentSession& Session, const EditorDocumentEditorContext& Context) const;
 		[[nodiscard]] bool Save(EditorDocumentSession& Session) const;
 		[[nodiscard]] bool RequestNodeSelection(EditorDocumentSession& Session, PulseForge::UUID NodeID) const;
+		[[nodiscard]] std::unique_ptr<EditorDocumentSession> CreateEmbeddedSession(
+			EditorDocumentIdentity Identity, std::filesystem::path ProjectRelativePath, std::string DisplayName,
+			std::string HostID, uint64_t SessionGeneration, EditorGraph Graph, EditorGraphSchema Schema) const;
+		void DrawEmbeddedWorkspace(EditorDocumentSession& Session,
+			std::function<bool(std::span<const EditorGraph>, std::string&)> CommitHistory,
+			std::function<bool(bool)> ApplyHistoryStep);
+		[[nodiscard]] bool SetEmbeddedGraph(EditorDocumentSession& Session, EditorGraph Graph);
+		[[nodiscard]] EditorGraph GetEmbeddedGraph(const EditorDocumentSession& Session) const;
+		[[nodiscard]] std::string GetEmbeddedErrorForTesting(const EditorDocumentSession& Session) const;
+		[[nodiscard]] std::string GetEmbeddedLinkProbeForTesting(const EditorDocumentSession& Session) const;
+		[[nodiscard]] PulseForge::UUID GetEmbeddedHoveredPinForTesting(EditorDocumentSession& Session);
+		[[nodiscard]] bool HasEmbeddedGraphTransaction(const EditorDocumentSession& Session) const;
+		void CaptureEmbeddedPresentationForTesting(EditorDocumentSession& Session, bool Capture);
+		[[nodiscard]] std::optional<EditorGraphCanvasPoint> GetEmbeddedPinScreenPositionForTesting(
+			const EditorDocumentSession& Session, PulseForge::UUID PinID) const;
 		[[nodiscard]] std::expected<PulseForge::UUID, std::string> AddNode(
 			EditorDocumentSession& Session, std::string_view NodeTypeKey, double CanvasX, double CanvasY) const;
 		[[nodiscard]] std::vector<EditorDocumentWorkspaceState::GraphPinVisibility> CapturePinVisibility(

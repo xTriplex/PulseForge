@@ -44,7 +44,9 @@ namespace PulseForgeEditor
 		Vector3,
 		Boolean,
 		String,
-		Execution
+		Execution,
+		Color,
+		UV
 	};
 
 	enum class EditorGraphPinCardinality : uint8_t
@@ -84,6 +86,8 @@ namespace PulseForgeEditor
 		std::string TypeKey;
 		std::string Label;
 		std::vector<EditorGraphPinDefinition> Pins;
+		std::string CustomDataLabel;
+		std::string DefaultCustomData;
 	};
 	struct EditorGraph;
 	struct EditorGraphPin;
@@ -104,6 +108,9 @@ namespace PulseForgeEditor
 		std::function<std::optional<std::string>(const EditorGraph&, const EditorGraphConnectionPolicyContext&)>
 			ConnectionPolicy;
 		std::function<std::optional<EditorGraphDiagnostic>(const EditorGraph&)> GraphValidationPolicy;
+		// Domain schemas may expose a narrowly declared implicit connection (for example scalar to base color).
+		// Every other schema keeps the default exact-type rule.
+		std::function<bool(EditorGraphPinType, EditorGraphPinType)> PinTypeCompatibilityPolicy;
 		// Explicitly opted-in pin types that may be split by the authoring reroute command.
 		// Schemas with custom policies must leave this empty until their policy declares routing transparency.
 		std::vector<EditorGraphPinType> RerouteTypes;
@@ -159,6 +166,7 @@ namespace PulseForgeEditor
 		double X = 0.0;
 		double Y = 0.0;
 		std::vector<EditorGraphPin> Pins;
+		std::string CustomData;
 		friend bool operator==(const EditorGraphNode&, const EditorGraphNode&) = default;
 	};
 
@@ -304,6 +312,7 @@ namespace PulseForgeEditor
 		explicit EditorGraphCommandHistory(EditorGraph InitialGraph);
 
 		[[nodiscard]] const EditorGraph& Graph() const noexcept { return m_Graph; }
+		[[nodiscard]] std::span<const EditorGraph> UndoSnapshots() const noexcept { return m_Undo; }
 		[[nodiscard]] uint64_t GraphRevision() const noexcept { return m_GraphRevision; }
 		[[nodiscard]] bool CanUndo() const noexcept { return !m_Undo.empty() && !m_Transaction; }
 		[[nodiscard]] bool CanRedo() const noexcept { return !m_Redo.empty() && !m_Transaction; }
@@ -346,6 +355,9 @@ namespace PulseForgeEditor
 		bool Activated = false;
 		bool Changed = false;
 		bool Deactivated = false;
+		PulseForge::UUID NodeID;
+		std::string CustomData;
+		bool EditsNodeCustomData = false;
 	};
 
 	struct EditorGraphPropertyEditResult
@@ -364,14 +376,24 @@ namespace PulseForgeEditor
 		[[nodiscard]] EditorGraphPropertyEditResult Finish(EditorGraphCommandHistory& History,
 			const EditorGraphSchema& Schema);
 		[[nodiscard]] EditorGraphPropertyEditResult Cancel(EditorGraphCommandHistory& History);
-		[[nodiscard]] bool HasActiveEdit() const noexcept { return m_ActivePin.has_value(); }
-		[[nodiscard]] std::optional<PulseForge::UUID> ActivePin() const noexcept { return m_ActivePin; }
-		void Reset() noexcept { m_ActivePin.reset(); }
+		[[nodiscard]] bool HasActiveEdit() const noexcept { return m_ActiveTarget.has_value(); }
+		[[nodiscard]] std::optional<PulseForge::UUID> ActivePin() const noexcept
+		{
+			return m_ActiveTarget && !m_ActiveTarget->EditsNodeCustomData
+				? std::optional<PulseForge::UUID>(m_ActiveTarget->ID) : std::nullopt;
+		}
+		void Reset() noexcept { m_ActiveTarget.reset(); }
 
 	private:
+		struct Target final
+		{
+			PulseForge::UUID ID;
+			bool EditsNodeCustomData = false;
+			friend bool operator==(const Target&, const Target&) = default;
+		};
 		[[nodiscard]] std::string FinishActive(EditorGraphCommandHistory& History, const EditorGraphSchema& Schema);
-		[[nodiscard]] bool Begin(EditorGraphCommandHistory& History, PulseForge::UUID PinID, std::string& Error);
-		std::optional<PulseForge::UUID> m_ActivePin;
+		[[nodiscard]] bool Begin(EditorGraphCommandHistory& History, Target EditTarget, std::string& Error);
+		std::optional<Target> m_ActiveTarget;
 	};
 
 	[[nodiscard]] EditorGraphSchema MakeMaterialExpressionFixtureSchema();
@@ -454,4 +476,7 @@ namespace PulseForgeEditor
 	[[nodiscard]] std::expected<void, std::string> SetEditorGraphPinDefaultValue(
 		EditorGraphCommandHistory& History, const EditorGraphSchema& Schema,
 		PulseForge::UUID PinID, EditorGraphValue Value);
+	[[nodiscard]] std::expected<void, std::string> SetEditorGraphNodeCustomData(
+		EditorGraphCommandHistory& History, const EditorGraphSchema& Schema,
+		PulseForge::UUID NodeID, std::string Value);
 }

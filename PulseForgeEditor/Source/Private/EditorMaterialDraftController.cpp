@@ -1,4 +1,5 @@
 #include "Editor/EditorMaterialDraftController.h"
+#include "Editor/EditorMaterialGraphAdapter.h"
 
 #include "Assets/MaterialAssetService.h"
 #include "Assets/AssetTypes.h"
@@ -156,6 +157,43 @@ namespace PulseForgeEditor
 			if (!m_Drafts.IsDirty(Key)) Session->SavedRevision = Session->Revision;
 		}
 		return Changed;
+	}
+
+	std::expected<void, std::string> EditorMaterialDraftController::ApplyGraphHistorySequence(
+		const PulseForge::Project& Project, const PulseForge::AssetID& Asset,
+		std::span<const EditorGraph> GraphStates, EditorDocumentManager& Documents)
+	{
+		const std::string Key = MakeKey(Project, Asset);
+		const auto* Current = m_Drafts.FindDraft(Key);
+		if (!Current) return std::unexpected("The Material draft no longer exists");
+		if (GraphStates.empty()) return {};
+		const EditorDocumentIdentity Identity{ Project.GetDescription().ID, Asset, EditorDocumentKind::Material };
+		if (!Documents.Find(Identity)) return std::unexpected("The Material document closed before the graph edit committed");
+
+		std::vector<PulseForge::MaterialAssetDesc> Snapshots;
+		try
+		{
+			Snapshots.reserve(GraphStates.size());
+			PulseForge::MaterialAssetDesc Previous = *Current;
+			for (const EditorGraph& Graph : GraphStates)
+			{
+				auto MaterialGraph = FromEditorMaterialGraph(Graph);
+				if (!MaterialGraph) return std::unexpected(MaterialGraph.error());
+				if (Previous.Graph && *Previous.Graph == *MaterialGraph) continue;
+				Previous.Graph = std::move(*MaterialGraph);
+				Snapshots.push_back(Previous);
+			}
+		}
+		catch (const std::bad_alloc&)
+		{
+			return std::unexpected("The Material graph transaction could not stage its complete history");
+		}
+		if (Snapshots.empty()) return {};
+		auto Recorded = m_Drafts.RecordSequence(Key, Snapshots);
+		if (!Recorded) return Recorded;
+		if (!Documents.MarkEdited(Identity))
+			return std::unexpected("The Material history was recorded but its document session could not be marked edited");
+		return {};
 	}
 
 	std::expected<std::filesystem::path, std::string> EditorMaterialDraftController::Save(
