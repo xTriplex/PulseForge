@@ -465,6 +465,8 @@ if(BUILD_TESTING)
 			add_dependencies(PulseForgeEditorTests PulseForgePublicHeaderChecks)
 		endif()
 		add_test(NAME PulseForge.Editor COMMAND PulseForgeEditorTests)
+		add_test(NAME PulseForge.EditorMaterialProject COMMAND PulseForgeEditorTests --material-project)
+		set_tests_properties(PulseForge.EditorMaterialProject PROPERTIES TIMEOUT 120)
 		add_executable(PulseForgeEditorWorkspacePresentationTests
 			Tests/EditorWorkspacePresentationTestMain.cpp
 			Tests/EditorWorkspacePresentationTests.cpp

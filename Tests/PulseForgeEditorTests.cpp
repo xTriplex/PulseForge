@@ -60,6 +60,7 @@ void RunEditorInspectorRegressionTests(TestRunner& Tests);
 void RunEditorScriptAuthoringInspectorTests(TestRunner& Tests);
 void RunEditorRuntimeUIDocumentEditorTests(TestRunner& Tests);
 void RunEditorGraphDocumentEditorTests(TestRunner& Tests);
+void RunEditorMaterialProjectTests(TestRunner& Tests);
 #if defined(_DEBUG) || defined(PF_DEBUG)
 void RunEditorDebugAcceptanceCoordinatorTests(TestRunner& Tests);
 #endif
@@ -81,6 +82,11 @@ int main(int ArgumentCount, char** Arguments)
 	if (ArgumentCount == 2 && std::string_view(Arguments[1]) == "--graph-document")
 	{
 		RunEditorGraphDocumentEditorTests(Tests);
+		return Tests.Finish();
+	}
+	if (ArgumentCount == 2 && std::string_view(Arguments[1]) == "--material-project")
+	{
+		RunEditorMaterialProjectTests(Tests);
 		return Tests.Finish();
 	}
 	RunEditorHistoryTests(Tests);

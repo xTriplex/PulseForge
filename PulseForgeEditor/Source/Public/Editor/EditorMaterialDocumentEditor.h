@@ -3,7 +3,9 @@
 #include "Editor/EditorDocumentEditorRegistry.h"
 #include "Editor/EditorMaterialPreviewService.h"
 
+#include <array>
 #include <functional>
+#include <optional>
 #include <vector>
 
 namespace PulseForge
@@ -18,6 +20,7 @@ namespace PulseForgeEditor
 	class EditorMaterialDetailsPanel;
 	class EditorMaterialDraftController;
 	class EditorStyle;
+	struct EditorMaterialDocumentEditorTestAccess;
 
 	class EditorMaterialDocumentEditor final
 	{
@@ -35,6 +38,7 @@ namespace PulseForgeEditor
 		void SetPreviewService(EditorMaterialPreviewService* Preview) noexcept { m_Preview = Preview; }
 
 	private:
+		friend struct EditorMaterialDocumentEditorTestAccess;
 		struct State;
 		[[nodiscard]] bool IsEligible(const EditorDocumentEditorContext& Context) const;
 		[[nodiscard]] std::expected<std::unique_ptr<EditorDocumentEditorState>, std::string> LoadSession(
@@ -57,5 +61,13 @@ namespace PulseForgeEditor
 		ProjectProvider m_ProjectProvider;
 		AssetListProvider m_AssetListProvider;
 		EditorMaterialPreviewService* m_Preview = nullptr;
+	};
+
+	struct EditorMaterialDocumentEditorTestAccess final
+	{
+		static void EnableCanvasTestCapture(EditorDocumentSession& Session);
+		[[nodiscard]] static uint64_t GraphCanvasDrawCount(const EditorDocumentSession& Session);
+		[[nodiscard]] static std::optional<std::array<float, 2>> PinScreenPosition(
+			const EditorDocumentSession& Session, const PulseForge::UUID& Node, bool Output, uint8_t Slot = 0);
 	};
 }

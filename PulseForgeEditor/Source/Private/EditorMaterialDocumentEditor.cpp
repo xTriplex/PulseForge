@@ -5,6 +5,7 @@
 #include "Editor/EditorAssetSelector.h"
 #include "Editor/EditorMaterialDetailsPanel.h"
 #include "Editor/EditorMaterialDraftController.h"
+#include "Editor/EditorGraphCanvasCreateProtocol.h"
 #include "Editor/EditorStyle.h"
 
 #include <imgui.h>
@@ -34,6 +35,10 @@ namespace PulseForgeEditor
 		}
 		NodeEditor::EditorContext* Canvas = nullptr;
 		std::unordered_set<uintptr_t> PositionedNodes;
+		std::unordered_map<uintptr_t, std::array<float, 2>> PinScreenPositions;
+		uint64_t GraphCanvasDrawCount = 0;
+		uint8_t CancelCreateFramesRemaining = 0;
+		bool CaptureCanvasTestData = false;
 		std::string Error;
 	};
 
@@ -100,6 +105,12 @@ namespace PulseForgeEditor
 
 			auto* const Previous = NodeEditor::GetCurrentEditor();
 			NodeEditor::SetCurrentEditor(State.Canvas);
+			auto RestoreEditor = [&] { NodeEditor::SetCurrentEditor(Previous == State.Canvas ? nullptr : Previous); };
+			GraphCanvasDetail::EditorGraphCanvasScopeEnd RestoreEditorGuard{ RestoreEditor };
+			++State.GraphCanvasDrawCount;
+			if (ImGui::IsKeyPressed(ImGuiKey_Escape))
+				// Reject through Escape, release, and the canvas's deferred Create-stage frame.
+				State.CancelCreateFramesRemaining = 3;
 			std::unordered_map<uintptr_t, MaterialGraphPinHandle> Pins;
 			std::unordered_map<uintptr_t, PulseForge::UUID> Connections;
 			std::vector<std::pair<PulseForge::UUID, ImVec2>> UpdatedPositions;
@@ -111,6 +122,7 @@ namespace PulseForgeEditor
 				Pins.emplace(Handle, MaterialGraphPinHandle{ Node, Output, Slot });
 				return Handle;
 			};
+			if (State.CaptureCanvasTestData) State.PinScreenPositions.clear();
 
 			ImGui::TextDisabled("Scalar output links replicate to RGB. RGB and base-color texture samples feed PBR base color; UV0 samples the material's sRGB base-color slot.");
 			const auto AddNode = [&](PulseForge::MaterialGraphNodeKind Kind, const char* Label)
@@ -145,6 +157,8 @@ namespace PulseForgeEditor
 
 			const auto Available = ImGui::GetContentRegionAvail();
 			NodeEditor::Begin("##MaterialGraphCanvas", ImVec2(Available.x, 360.0f));
+			auto EndCanvas = [] { NodeEditor::End(); };
+			GraphCanvasDetail::EditorGraphCanvasScopeEnd EndCanvasGuard{ EndCanvas };
 			for (auto& Node : Draft.Graph->Nodes)
 			{
 				const uintptr_t NodeHandle = MaterialGraphCanvasHandle(Node.ID, 0x10ull);
@@ -181,6 +195,15 @@ namespace PulseForgeEditor
 							ImGui::TextUnformatted(std::array{ "Base Color", "Metallic", "Roughness" }[Slot]);
 						else
 							ImGui::Text("In %u", static_cast<unsigned>(Slot));
+						if (State.CaptureCanvasTestData)
+						{
+							const ImVec2 PinMinimum = ImGui::GetItemRectMin();
+							const ImVec2 PinMaximum = ImGui::GetItemRectMax();
+							const ImVec2 PinScreen = NodeEditor::CanvasToScreen(ImVec2(
+								(PinMinimum.x + PinMaximum.x) * 0.5f, (PinMinimum.y + PinMaximum.y) * 0.5f));
+							State.PinScreenPositions.insert_or_assign(Handle, std::array<float, 2>{
+								PinScreen.x, PinScreen.y });
+						}
 						NodeEditor::EndPin();
 					}
 				}
@@ -213,6 +236,15 @@ namespace PulseForgeEditor
 					NodeEditor::BeginPin(NodeEditor::PinId(Handle), NodeEditor::PinKind::Output);
 					ImGui::Text("%s", Node.Kind == PulseForge::MaterialGraphNodeKind::Reroute ? "Out" :
 						Node.Kind == PulseForge::MaterialGraphNodeKind::UV0 ? "UV0" : "Value");
+					if (State.CaptureCanvasTestData)
+					{
+						const ImVec2 PinMinimum = ImGui::GetItemRectMin();
+						const ImVec2 PinMaximum = ImGui::GetItemRectMax();
+						const ImVec2 PinScreen = NodeEditor::CanvasToScreen(ImVec2(
+							(PinMinimum.x + PinMaximum.x) * 0.5f, (PinMinimum.y + PinMaximum.y) * 0.5f));
+						State.PinScreenPositions.insert_or_assign(Handle, std::array<float, 2>{
+							PinScreen.x, PinScreen.y });
+					}
 					NodeEditor::EndPin();
 				}
 				NodeEditor::EndNode();
@@ -230,44 +262,79 @@ namespace PulseForgeEditor
 				NodeEditor::Link(NodeEditor::LinkId(LinkHandle), NodeEditor::PinId(Output), NodeEditor::PinId(Input));
 			}
 
-			if (NodeEditor::BeginCreate())
-			{
-				NodeEditor::PinId First;
-				NodeEditor::PinId Second;
-				while (NodeEditor::QueryNewLink(&First, &Second))
+			std::optional<EditorGraphCanvasLinkRequest> QueriedLink;
+			const auto CreateRequest = GraphCanvasDetail::ProcessEditorGraphCanvasLinkRequestFrame(
+				[] { return NodeEditor::BeginCreate(); },
+				[] { NodeEditor::EndCreate(); },
+				[&]() -> std::optional<EditorGraphCanvasLinkRequest>
 				{
-					const auto A = Pins.find(static_cast<uintptr_t>(First.Get()));
-					const auto B = Pins.find(static_cast<uintptr_t>(Second.Get()));
-					bool Accepted = false;
-					PulseForge::UUID OutputNode;
-					PulseForge::UUID InputNode;
-					uint8_t InputSlot = 0;
-					if (A != Pins.end() && B != Pins.end() && A->second.Output != B->second.Output)
+					NodeEditor::PinId First;
+					NodeEditor::PinId Second;
+					if (!NodeEditor::QueryNewLink(&First, &Second)) return std::nullopt;
+					QueriedLink = EditorGraphCanvasLinkRequest{ First.Get(), Second.Get() };
+					return QueriedLink;
+				},
+				[&](const EditorGraphCanvasLinkRequest& Request)
+				{
+					const auto A = Pins.find(Request.StartPin);
+					const auto B = Pins.find(Request.EndPin);
+					if (A == Pins.end() || B == Pins.end() || A->second.Output == B->second.Output)
+						return EditorGraphConnectionDecision{ false, "Connect an output pin to an input pin", {}, {} };
+
+					const auto& Output = A->second.Output ? A->second : B->second;
+					const auto& Input = A->second.Output ? B->second : A->second;
+					// A probe UUID exists only in this temporary candidate. No graph or history
+					// state is changed until the canvas confirms the completed drop.
+					PulseForge::UUID ProbeID(0xffffffffffffffffull, 0xfffffffffffffffeull);
+					while (std::any_of(Draft.Graph->Connections.begin(), Draft.Graph->Connections.end(),
+						[ProbeID](const auto& Link) { return Link.ID == ProbeID; }))
+						ProbeID = PulseForge::UUID(ProbeID.GetHigh(), ProbeID.GetLow() - 1);
+					auto Candidate = *Draft.Graph;
+					Candidate.Connections.push_back({ ProbeID, Output.Node, Input.Node, Input.Slot });
+					const auto Validation = PulseForge::ValidateMaterialGraphSource(Candidate);
+					const bool Allowed = Validation.IsValid() || IsOnlyUnconnectedMaterialInputs(Validation);
+					return EditorGraphConnectionDecision{ Allowed,
+						Allowed ? std::string{} : (Validation.Diagnostics.empty() ? "The connection is invalid" :
+							Validation.Diagnostics.front().Message), {}, {} };
+				},
+				[] { return NodeEditor::AcceptNewItem(); },
+				[] { NodeEditor::RejectNewItem(); }, State.CancelCreateFramesRemaining != 0);
+			if (State.CancelCreateFramesRemaining != 0) --State.CancelCreateFramesRemaining;
+			if (CreateRequest.Accepted && QueriedLink)
+			{
+				// Re-resolve and validate at commit time. This keeps preview state
+				// disposable and protects against any graph change between frames.
+				const auto A = Pins.find(QueriedLink->StartPin);
+				const auto B = Pins.find(QueriedLink->EndPin);
+				if (A != Pins.end() && B != Pins.end() && A->second.Output != B->second.Output)
+				{
+					const auto& Output = A->second.Output ? A->second : B->second;
+					const auto& Input = A->second.Output ? B->second : A->second;
+					const auto LinkID = PulseForge::UUID::Generate();
+					if (LinkID)
 					{
-						const auto& Output = A->second.Output ? A->second : B->second;
-						const auto& Input = A->second.Output ? B->second : A->second;
-						OutputNode = Output.Node;
-						InputNode = Input.Node;
-						InputSlot = Input.Slot;
-						if (const auto LinkID = PulseForge::UUID::Generate(); LinkID)
+						auto Candidate = *Draft.Graph;
+						Candidate.Connections.push_back({ *LinkID, Output.Node, Input.Node, Input.Slot });
+						const auto Validation = PulseForge::ValidateMaterialGraphSource(Candidate);
+						if (Validation.IsValid() || IsOnlyUnconnectedMaterialInputs(Validation))
 						{
-							auto Candidate = *Draft.Graph;
-							Candidate.Connections.push_back({ *LinkID, OutputNode, InputNode, InputSlot });
-							const auto Validation = PulseForge::ValidateMaterialGraphSource(Candidate);
-							Accepted = Validation.IsValid() || IsOnlyUnconnectedMaterialInputs(Validation);
-							if (Accepted)
+							const auto Before = Draft;
+							if (Documents.MarkEdited(Session.Identity))
 							{
-								const auto Before = Draft;
-								Draft.Graph = std::move(Candidate);
-								if (Drafts.BeginEdit(Project, Session.Identity.Asset, Before))
-									(void)Documents.MarkEdited(Session.Identity);
+								// BeginEdit records the pre-edit state and returns whether this is
+								// the first update in a grouped edit; it is not an admission result.
+								(void)Drafts.BeginEdit(Project, Session.Identity.Asset, Before);
+								Draft.Graph->Connections.swap(Candidate.Connections);
+								State.Error.clear();
 							}
+							else State.Error = "The accepted connection could not be recorded in the document.";
 						}
+						else State.Error = Validation.Diagnostics.empty() ? "The accepted connection is no longer valid." :
+							Validation.Diagnostics.front().Message;
 					}
-					if (Accepted) NodeEditor::AcceptNewItem();
-					else NodeEditor::RejectNewItem();
+					else State.Error = LinkID.error().Message;
 				}
-				NodeEditor::EndCreate();
+				else State.Error = "The accepted connection no longer has valid pin identities.";
 			}
 			if (NodeEditor::BeginDelete())
 			{
@@ -288,8 +355,8 @@ namespace PulseForgeEditor
 				}
 				NodeEditor::EndDelete();
 			}
-			NodeEditor::End();
-			NodeEditor::SetCurrentEditor(Previous == State.Canvas ? nullptr : Previous);
+			EndCanvasGuard.Close();
+			RestoreEditorGuard.Close();
 
 			if (!UpdatedPositions.empty())
 			{
@@ -306,6 +373,29 @@ namespace PulseForgeEditor
 			}
 		}
 	}
+	uint64_t EditorMaterialDocumentEditorTestAccess::GraphCanvasDrawCount(const EditorDocumentSession& Session)
+	{
+		const auto* const Current = dynamic_cast<const EditorMaterialDocumentEditor::State*>(Session.EditorState.get());
+		return Current ? Current->GraphCanvasDrawCount : 0;
+	}
+
+	void EditorMaterialDocumentEditorTestAccess::EnableCanvasTestCapture(EditorDocumentSession& Session)
+	{
+		if (auto* const Current = dynamic_cast<EditorMaterialDocumentEditor::State*>(Session.EditorState.get()))
+			Current->CaptureCanvasTestData = true;
+	}
+
+	std::optional<std::array<float, 2>> EditorMaterialDocumentEditorTestAccess::PinScreenPosition(
+		const EditorDocumentSession& Session, const PulseForge::UUID& Node, bool Output, uint8_t Slot)
+	{
+		const auto* const Current = dynamic_cast<const EditorMaterialDocumentEditor::State*>(Session.EditorState.get());
+		if (!Current) return std::nullopt;
+		const uintptr_t Handle = MaterialGraphCanvasHandle(Node, (Output ? 0x100ull : 0x200ull) + Slot);
+		const auto Position = Current->PinScreenPositions.find(Handle);
+		return Position == Current->PinScreenPositions.end() ? std::nullopt :
+			std::optional<std::array<float, 2>>(Position->second);
+	}
+
 
 	EditorMaterialDocumentEditor::EditorMaterialDocumentEditor(EditorDocumentManager& Documents,
 		EditorDocumentEditorRegistry& Editors, EditorMaterialDraftController& Drafts, EditorMaterialDetailsPanel& Panel,

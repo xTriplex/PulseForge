@@ -4080,7 +4080,8 @@ namespace
 		int QueryCalls = 0;
 		int AcceptCalls = 0;
 		int RejectCalls = 0;
-		const auto ProcessFrame = [&](bool Active, std::optional<EditorGraphCanvasLinkRequest> Request, bool Accept)
+		const auto ProcessFrame = [&](bool Active, std::optional<EditorGraphCanvasLinkRequest> Request,
+			bool Accept, bool Cancel = false)
 		{
 			int FrameQueryCalls = 0;
 			return PulseForgeEditor::GraphCanvasDetail::ProcessEditorGraphCanvasLinkRequestFrame(
@@ -4100,7 +4101,7 @@ namespace
 					return CanConnectEditorGraphPins(History.Graph(), Schema, Start->second, End->second);
 				},
 				[&] { ++AcceptCalls; return Accept; },
-				[&] { ++RejectCalls; });
+				[&] { ++RejectCalls; }, Cancel);
 		};
 		const auto CommitAccepted = [&](const EditorGraphCanvasLinkRequestResult& Result)
 		{
@@ -4131,24 +4132,31 @@ namespace
 		PF_CHECK(Tests, QueryCalls == 4 && RejectCalls == 1 && AcceptCalls == 2 && EndCalls == 4);
 		PF_CHECK(Tests, History.Graph() == BeforeReject && !History.CanUndo());
 
-		// Escape cancels the canvas gesture. BeginCreate can be inactive, but the pinned
-		// API still requires EndCreate to balance BeginCreate; no request is queried or committed.
+		// Escape rejects a compatible preview without calling AcceptNewItem or mutating history.
+		Result = ProcessFrame(true, Compatible, true, true);
+		PF_CHECK(Tests, Result.SawRequest && Result.Decision.Allowed && !Result.Accepted);
+		PF_CHECK(Tests, QueryCalls == 5 && AcceptCalls == 2 && RejectCalls == 2 && EndCalls == 5);
+		PF_CHECK(Tests, History.Graph() == BeforeReject && !History.CanUndo());
+
+		// BeginCreate may return false while the pinned canvas still requires EndCreate;
+		// inactive frames do not query a request.
 		Result = ProcessFrame(false, Compatible, true);
-		PF_CHECK(Tests, !Result.SawRequest && !Result.Accepted && QueryCalls == 4 && EndCalls == 5);
+		PF_CHECK(Tests, !Result.SawRequest && !Result.Accepted && QueryCalls == 5 && EndCalls == 6);
 		PF_CHECK(Tests, History.Graph() == BeforeReject && !History.CanUndo());
 
 		// A fresh valid drag reaches the release stage, commits one model command, then
 		// later empty frames cannot replay or duplicate that accepted request.
 		Result = ProcessFrame(true, Compatible, true);
 		PF_CHECK(Tests, Result.SawRequest && Result.Decision.Allowed && Result.Accepted);
-		PF_CHECK(Tests, QueryCalls == 5 && AcceptCalls == 3 && EndCalls == 6);
+		PF_CHECK(Tests, QueryCalls == 6 && AcceptCalls == 3 && EndCalls == 7);
 		PF_CHECK(Tests, CommitAccepted(Result));
 		PF_CHECK(Tests, History.Graph().Connections.size() == 1 && History.CanUndo());
 		Result = ProcessFrame(true, std::nullopt, false);
-		PF_CHECK(Tests, !Result.SawRequest && !Result.Accepted && QueryCalls == 6 && EndCalls == 7);
+		PF_CHECK(Tests, !Result.SawRequest && !Result.Accepted && QueryCalls == 7 && EndCalls == 8);
 		PF_CHECK(Tests, History.Graph().Connections.size() == 1 && !History.CanRedo());
 		PF_CHECK(Tests, History.Undo() && History.Graph().Connections.empty());
 		PF_CHECK(Tests, History.Redo() && History.Graph().Connections.size() == 1);
+
 	}
 
 	void TestGraphCanvasNodeCreationRequestPolling(TestRunner& Tests)

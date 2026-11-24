@@ -20,6 +20,7 @@
 #include <cmath>
 #include <fstream>
 #include <iterator>
+#include "../PulseForge/Vendor/imgui/imgui_internal.h"
 
 #if defined(_WIN32)
 #define NOMINMAX
@@ -557,12 +558,15 @@ namespace
 			Project& ProjectValue;
 			PulseForgeEditor::EditorMaterialDraftController& Drafts;
 			PulseForgeEditor::EditorDocumentManager& Documents;
+			std::string SaveError;
 			MaterialActions(Project& ProjectInput, PulseForgeEditor::EditorMaterialDraftController& DraftsInput,
 				PulseForgeEditor::EditorDocumentManager& DocumentsInput)
 				: ProjectValue(ProjectInput), Drafts(DraftsInput), Documents(DocumentsInput) {}
 			bool SaveMaterialFromDetails(const AssetID& Asset) override
 			{
-				return Drafts.Save(ProjectValue, Asset, Documents).has_value();
+				const auto Saved = Drafts.Save(ProjectValue, Asset, Documents);
+				if (!Saved) SaveError = Saved.error();
+				return Saved.has_value();
 			}
 			bool RevertMaterialFromDetails(const AssetID& Asset) override
 			{
@@ -617,12 +621,15 @@ namespace
 		PulseForge::MaterialGraphSource Graph;
 		Graph.GraphID = PulseForge::UUID(20, 1);
 		Graph.Nodes = {
-			{ PulseForge::UUID(20, 2), PulseForge::MaterialGraphNodeKind::ColorConstant, 0.0f, {} },
-			{ PulseForge::UUID(20, 5), PulseForge::MaterialGraphNodeKind::PbrOutput, 0.0f, {} }
+			{ PulseForge::UUID(20, 2), PulseForge::MaterialGraphNodeKind::ColorConstant, 0.0f, {}, 80.0, 80.0 },
+			{ PulseForge::UUID(20, 5), PulseForge::MaterialGraphNodeKind::PbrOutput, 0.0f, {}, 440.0, 80.0 },
+			{ PulseForge::UUID(20, 6), PulseForge::MaterialGraphNodeKind::FloatConstant, 0.0f, {}, 80.0, 180.0 },
+			{ PulseForge::UUID(20, 7), PulseForge::MaterialGraphNodeKind::FloatConstant, 0.0f, {}, 80.0, 270.0 }
 		};
 		Graph.Nodes.front().Color = { 0.2f, 0.3f, 0.4f };
 		Graph.Connections = {
-			{ PulseForge::UUID(21, 3), PulseForge::UUID(20, 2), PulseForge::UUID(20, 5), 0 }
+			{ PulseForge::UUID(21, 3), PulseForge::UUID(20, 2), PulseForge::UUID(20, 5), 0 },
+			{ PulseForge::UUID(21, 4), PulseForge::UUID(20, 6), PulseForge::UUID(20, 5), 1 }
 		};
 		const auto BeforeGraph = *Drafts.FindDraft(ProjectValue, Material->ID);
 		const bool GraphEditStarted = Drafts.BeginEdit(ProjectValue, Material->ID, BeforeGraph);
@@ -635,11 +642,276 @@ namespace
 		PF_CHECK(Tests, !Drafts.FindDraft(ProjectValue, Material->ID)->Graph.has_value());
 		PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*MaterialSession, PulseForgeEditor::EditorDocumentCommand::Redo));
 		PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == Graph);
-		PF_CHECK(Tests, EditorRegistry.Save(*MaterialSession));
+		const bool GraphDocumentSaved = EditorRegistry.Save(*MaterialSession);
+		if (!GraphDocumentSaved) std::cerr << "Graph Material save failed: " << Actions.SaveError << "\n";
+		PF_CHECK(Tests, GraphDocumentSaved);
 		auto SavedGraphSource = MaterialAssetService::LoadSourceSnapshot(
 			Material->ID, ProjectValue.GetRootPath(), ProjectValue.GetAssetRegistry());
 		PF_CHECK(Tests, SavedGraphSource && SavedGraphSource->Description.Graph == Graph &&
 			SavedGraphSource->Description.BaseColorTexture.IsNil());
+		{
+			struct MaterialCanvasImGuiContext final
+			{
+				ImGuiContext* Context = ImGui::CreateContext();
+				~MaterialCanvasImGuiContext() { if (Context) ImGui::DestroyContext(Context); }
+			} ImGuiScope;
+			PF_CHECK(Tests, ImGuiScope.Context != nullptr);
+			if (ImGuiScope.Context)
+			{
+				PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::EnableCanvasTestCapture(*MaterialSession);
+				auto& IO = ImGui::GetIO();
+				IO.IniFilename = nullptr;
+				IO.LogFilename = nullptr;
+				IO.DisplaySize = ImVec2(1440.0f, 1000.0f);
+				IO.DeltaTime = 1.0f / 60.0f;
+				IO.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+				IO.ConfigErrorRecoveryEnableAssert = false;
+				IO.ConfigErrorRecoveryEnableTooltip = false;
+				IO.ConfigInputTrickleEventQueue = false;
+				bool SyntheticMouseDown = false;
+				const auto DrawFrame = [&](std::optional<std::array<float, 2>> Pointer = std::nullopt,
+					std::optional<bool> LeftDown = std::nullopt, bool Escape = false)
+				{
+					if (Pointer) IO.AddMousePosEvent((*Pointer)[0], (*Pointer)[1]);
+					if (LeftDown)
+					{
+						IO.AddMouseButtonEvent(ImGuiMouseButton_Left, *LeftDown);
+						SyntheticMouseDown = *LeftDown;
+					}
+					IO.AddKeyEvent(ImGuiKey_Escape, Escape);
+					ImGui::NewFrame();
+					if (Pointer) IO.MousePos = ImVec2((*Pointer)[0], (*Pointer)[1]);
+					IO.MouseDown[ImGuiMouseButton_Left] = SyntheticMouseDown;
+					auto* EscapeKey = ImGui::GetKeyData(ImGuiKey_Escape);
+					EscapeKey->Down = Escape;
+					EscapeKey->DownDuration = Escape ? 0.0f : -1.0f;
+					if (Escape) PF_CHECK(Tests, ImGui::IsKeyPressed(ImGuiKey_Escape));
+					ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+					ImGui::SetNextWindowSize(IO.DisplaySize);
+					ImGui::Begin("RegisteredMaterialCanvasHost", nullptr,
+						ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+					ImGuiContext* const Context = ImGui::GetCurrentContext();
+					const short HostBeginIDDepth = Context->CurrentWindowStack.back().StackSizesInBegin.SizeOfIDStack;
+					PF_CHECK(Tests, EditorRegistry.DrawWorkspace(*MaterialSession));
+					PF_CHECK(Tests, !ImGui::IsPopupOpen("GraphNodeSearch"));
+					PF_CHECK(Tests, ImGui::GetCurrentWindow()->IDStack.Size == HostBeginIDDepth);
+					ImGui::End();
+					ImGui::Render();
+				};
+				const auto ReadFileBytes = [](const std::filesystem::path& Path) -> std::optional<std::string>
+				{
+					std::ifstream Input(Path, std::ios::binary);
+					if (!Input) return std::nullopt;
+					return std::string(std::istreambuf_iterator<char>(Input), std::istreambuf_iterator<char>());
+				};
+				const uint64_t InitialCanvasDraws =
+					PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::GraphCanvasDrawCount(*MaterialSession);
+				const bool InitialCanUndo = Drafts.CanUndo(ProjectValue, Material->ID);
+				const uint64_t InitialDraftRevision = Drafts.GetContentRevision(ProjectValue, Material->ID);
+				const uint64_t InitialSessionRevision = MaterialSession->Revision;
+				const MaterialGraphSource InitialCanvasGraph = *Drafts.FindDraft(ProjectValue, Material->ID)->Graph;
+				const auto InitialCanvasBytes = MaterialAssetSerializer::Serialize(*Drafts.FindDraft(ProjectValue, Material->ID));
+				const auto InitialSourceBytes = ReadFileBytes(Root / Material->ProjectRelativePath);
+				DrawFrame(); DrawFrame(); DrawFrame();
+				PF_CHECK(Tests, PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::GraphCanvasDrawCount(*MaterialSession) ==
+					InitialCanvasDraws + 3);
+				PF_CHECK(Tests, !Drafts.IsDirty(ProjectValue, Material->ID));
+				PF_CHECK(Tests, !MaterialSession->IsDirty());
+				PF_CHECK(Tests, Drafts.GetContentRevision(ProjectValue, Material->ID) == InitialDraftRevision);
+				PF_CHECK(Tests, MaterialSession->Revision == InitialSessionRevision);
+				PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == InitialCanvasGraph);
+				PF_CHECK(Tests, Drafts.CanUndo(ProjectValue, Material->ID) == InitialCanUndo);
+				const auto ConstantOutput = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::PinScreenPosition(
+					*MaterialSession, PulseForge::UUID(20, 7), true);
+				const auto AddInput = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::PinScreenPosition(
+					*MaterialSession, PulseForge::UUID(20, 5), false, 2);
+				const auto AddSecondInput = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::PinScreenPosition(
+					*MaterialSession, PulseForge::UUID(20, 5), false, 1);
+				const auto ColorOutput = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::PinScreenPosition(
+					*MaterialSession, PulseForge::UUID(20, 2), true);
+				PF_CHECK(Tests, ConstantOutput && AddInput && AddSecondInput && ColorOutput);
+				if (ConstantOutput && AddInput && AddSecondInput && ColorOutput)
+				{
+					DrawFrame(*AddInput);
+					DrawFrame(*AddInput);
+					const auto Drag = [&](const std::array<float, 2>& Start, const std::array<float, 2>& End,
+						bool CancelAtEnd = false)
+					{
+						DrawFrame(Start, true);
+						DrawFrame(End, true);
+						DrawFrame(End, true);
+						if (CancelAtEnd) DrawFrame(End, std::nullopt, true);
+						DrawFrame(End, false);
+					};
+					// Incompatible and same-direction previews are rejected without changing the source.
+					const auto BeforeRejectedDrags = *Drafts.FindDraft(ProjectValue, Material->ID)->Graph;
+					Drag(*ColorOutput, *AddInput);
+					Drag(*ConstantOutput, *ColorOutput);
+					Drag(*ConstantOutput, *AddSecondInput);
+					Drag(*ConstantOutput, std::array<float, 2>{ 1400.0f, 900.0f });
+					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == BeforeRejectedDrags &&
+						Drafts.GetContentRevision(ProjectValue, Material->ID) == InitialDraftRevision &&
+						!Drafts.IsDirty(ProjectValue, Material->ID) && Drafts.CanUndo(ProjectValue, Material->ID) == InitialCanUndo);
+					DrawFrame(); DrawFrame();
+					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == BeforeRejectedDrags);
+					// Escape cancels a valid preview; the next fresh drag must remain usable.
+					Drag(*ConstantOutput, *AddInput, true);
+					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == BeforeRejectedDrags &&
+						Drafts.GetContentRevision(ProjectValue, Material->ID) == InitialDraftRevision &&
+						!Drafts.IsDirty(ProjectValue, Material->ID) && Drafts.CanUndo(ProjectValue, Material->ID) == InitialCanUndo);
+					PF_CHECK(Tests, ReadFileBytes(Root / Material->ProjectRelativePath) == InitialSourceBytes);
+					// A compatible preview may persist for several rendered frames; it is not a draft edit.
+					DrawFrame(*ConstantOutput, true);
+					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == InitialCanvasGraph);
+					DrawFrame(*AddInput, true);
+					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == InitialCanvasGraph);
+					DrawFrame(*AddInput, true);
+					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == InitialCanvasGraph);
+					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == InitialCanvasGraph);
+					PF_CHECK(Tests, Drafts.GetContentRevision(ProjectValue, Material->ID) == InitialDraftRevision);
+					PF_CHECK(Tests, !Drafts.IsDirty(ProjectValue, Material->ID));
+					PF_CHECK(Tests, Drafts.CanUndo(ProjectValue, Material->ID) == InitialCanUndo);
+					PF_CHECK(Tests, ReadFileBytes(Root / Material->ProjectRelativePath) == InitialSourceBytes);
+					DrawFrame(*AddInput, false);
+					// The canvas publishes its Create stage after release, and the host
+					// consumes that completed request on the following frame.
+					DrawFrame();
+					Drafts.FinalizePendingEdits(false);
+					const auto* CommittedDraft = Drafts.FindDraft(ProjectValue, Material->ID);
+					PF_CHECK(Tests, CommittedDraft && CommittedDraft->Graph &&
+						CommittedDraft->Graph->Connections.size() == InitialCanvasGraph.Connections.size() + 1 &&
+						Drafts.GetContentRevision(ProjectValue, Material->ID) == InitialDraftRevision + 1 &&
+						Drafts.IsDirty(ProjectValue, Material->ID) && MaterialSession->IsDirty() &&
+						Drafts.CanUndo(ProjectValue, Material->ID));
+					PulseForge::MaterialGraphConnection AcceptedConnection;
+					if (CommittedDraft && CommittedDraft->Graph)
+						AcceptedConnection = CommittedDraft->Graph->Connections.back();
+					PF_CHECK(Tests, !AcceptedConnection.ID.IsNil() && AcceptedConnection.OutputNode == PulseForge::UUID(20, 7) &&
+						AcceptedConnection.InputNode == PulseForge::UUID(20, 5) && AcceptedConnection.InputSlot == 2);
+					PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*MaterialSession,
+						PulseForgeEditor::EditorDocumentCommand::Undo));
+					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == InitialCanvasGraph &&
+						!Drafts.IsDirty(ProjectValue, Material->ID) && !MaterialSession->IsDirty());
+					PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*MaterialSession,
+						PulseForgeEditor::EditorDocumentCommand::Redo));
+					CommittedDraft = Drafts.FindDraft(ProjectValue, Material->ID);
+					PF_CHECK(Tests, CommittedDraft && CommittedDraft->Graph &&
+						CommittedDraft->Graph->Connections.back() == AcceptedConnection);
+					PF_CHECK(Tests, EditorRegistry.Save(*MaterialSession));
+					const auto SavedAfterCanvasEdit = MaterialAssetService::LoadSourceSnapshot(
+						Material->ID, ProjectValue.GetRootPath(), ProjectValue.GetAssetRegistry());
+					PF_CHECK(Tests, SavedAfterCanvasEdit && SavedAfterCanvasEdit->Description.Graph &&
+						SavedAfterCanvasEdit->Description.Graph->Connections.back() == AcceptedConnection &&
+						!Drafts.IsDirty(ProjectValue, Material->ID) && !MaterialSession->IsDirty());
+					const auto SavedEditBytes = ReadFileBytes(Root / Material->ProjectRelativePath);
+					PF_CHECK(Tests, SavedEditBytes.has_value());
+					PF_CHECK(Tests, Drafts.Reload(ProjectValue, Material->ID, Documents).has_value());
+					const auto* ReopenedDraft = Drafts.FindDraft(ProjectValue, Material->ID);
+					PF_CHECK(Tests, ReopenedDraft && ReopenedDraft->Graph &&
+						ReopenedDraft->Graph->Connections.back() == AcceptedConnection && !Drafts.IsDirty(ProjectValue, Material->ID));
+					PF_CHECK(Tests, ReadFileBytes(Root / Material->ProjectRelativePath) == SavedEditBytes);
+					// Repeating the committed endpoints is rejected by the Material graph's duplicate/cardinality policy.
+					const auto BeforeDuplicate = *ReopenedDraft->Graph;
+					const uint64_t BeforeDuplicateRevision = Drafts.GetContentRevision(ProjectValue, Material->ID);
+					Drag(*ConstantOutput, *AddInput);
+					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == BeforeDuplicate);
+					PF_CHECK(Tests, Drafts.GetContentRevision(ProjectValue, Material->ID) == BeforeDuplicateRevision);
+					PF_CHECK(Tests, !Drafts.IsDirty(ProjectValue, Material->ID));
+					const auto SavedGraphAfterReopen = *Drafts.FindDraft(ProjectValue, Material->ID)->Graph;
+					const uint64_t SavedRevisionAfterReopen = Drafts.GetContentRevision(ProjectValue, Material->ID);
+					PF_CHECK(Tests, Documents.Close(Identity, PulseForgeEditor::EditorDocumentCloseChoice::Discard, {},
+						[](const auto&) { return true; }) == PulseForgeEditor::EditorDocumentCloseStatus::Closed);
+					auto ReopenedSessionResult = Documents.Open(Identity, Material->ProjectRelativePath, "draft.material",
+						PulseForgeEditor::EditorDocumentOpenPreference::MainDocumentStrip);
+					PF_CHECK(Tests, ReopenedSessionResult.has_value());
+					if (ReopenedSessionResult)
+					{
+						MaterialSession = Documents.Find(Identity);
+						PF_CHECK(Tests, MaterialSession && MaterialEditor.Open(*MaterialSession, MaterialContext));
+						if (MaterialSession)
+						{
+							const auto ReopenedDrawCount =
+								PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::GraphCanvasDrawCount(*MaterialSession);
+							DrawFrame(); DrawFrame(); DrawFrame();
+							PF_CHECK(Tests, PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::GraphCanvasDrawCount(*MaterialSession) ==
+								ReopenedDrawCount + 3);
+							PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == SavedGraphAfterReopen &&
+								Drafts.GetContentRevision(ProjectValue, Material->ID) == SavedRevisionAfterReopen &&
+								!Drafts.IsDirty(ProjectValue, Material->ID) && !MaterialSession->IsDirty());
+							PF_CHECK(Tests, ReadFileBytes(Root / Material->ProjectRelativePath) == SavedEditBytes);
+
+							// Open a second graph-backed Material and switch between both registered
+							// canvases on the same ImGui context. Their graph and dirty state stay local.
+							PulseForge::MaterialGraphSource OtherGraph;
+							OtherGraph.GraphID = PulseForge::UUID(30, 1);
+							OtherGraph.Nodes = {
+								{ PulseForge::UUID(30, 2), PulseForge::MaterialGraphNodeKind::ColorConstant, 0.0f, {}, 80.0, 80.0 },
+				{ PulseForge::UUID(30, 3), PulseForge::MaterialGraphNodeKind::PbrOutput, 0.0f, {}, 440.0, 80.0 }
+							};
+						OtherGraph.Nodes.front().Color = { 0.7f, 0.1f, 0.2f };
+						OtherGraph.Connections = {
+							{ PulseForge::UUID(30, 4), PulseForge::UUID(30, 2), PulseForge::UUID(30, 3), 0 }
+						};
+						auto OtherMaterial = MaterialAssetService::Create(ProjectValue.GetAssetRegistry(),
+							ProjectValue.GetRootPath(), "Assets/Materials/CanvasSwitch.material", Initial);
+						PF_CHECK(Tests, OtherMaterial.has_value());
+						if (OtherMaterial)
+						{
+							auto OtherDescription = Initial;
+							OtherDescription.Graph = OtherGraph;
+							OtherDescription.BaseColorTexture = {};
+							PF_CHECK(Tests, MaterialAssetService::Save(OtherMaterial->ID, ProjectValue.GetRootPath(),
+								ProjectValue.GetAssetRegistry(), OtherDescription).has_value());
+							const PulseForgeEditor::EditorDocumentIdentity OtherIdentity{ ProjectValue.GetDescription().ID,
+								OtherMaterial->ID, PulseForgeEditor::EditorDocumentKind::Material };
+							auto OtherSessionResult = Documents.Open(OtherIdentity, OtherMaterial->ProjectRelativePath,
+								"CanvasSwitch.material", PulseForgeEditor::EditorDocumentOpenPreference::MainDocumentStrip);
+							PF_CHECK(Tests, OtherSessionResult.has_value());
+							if (OtherSessionResult)
+							{
+								auto* OtherSession = Documents.Find(OtherIdentity);
+								PF_CHECK(Tests, OtherSession && MaterialEditor.Open(*OtherSession,
+									{ OtherIdentity, ProjectValue.GetRootPath(), OtherMaterial->ProjectRelativePath,
+										"CanvasSwitch.material", &ProjectValue.GetAssetRegistry() }));
+								if (OtherSession)
+								{
+									const uint64_t MainDraws =
+										PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::GraphCanvasDrawCount(*MaterialSession);
+									const uint64_t OtherDraws =
+										PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::GraphCanvasDrawCount(*OtherSession);
+									const auto DrawOtherFrame = [&]
+									{
+										ImGui::NewFrame();
+										ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+										ImGui::SetNextWindowSize(IO.DisplaySize);
+										ImGui::Begin("RegisteredOtherMaterialCanvasHost", nullptr,
+											ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+										PF_CHECK(Tests, EditorRegistry.DrawWorkspace(*OtherSession));
+										PF_CHECK(Tests, !ImGui::IsPopupOpen("GraphNodeSearch"));
+										ImGui::End();
+										ImGui::Render();
+									};
+									DrawFrame();
+									DrawOtherFrame();
+									DrawFrame();
+									PF_CHECK(Tests,
+										PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::GraphCanvasDrawCount(*MaterialSession) == MainDraws + 2 &&
+										PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::GraphCanvasDrawCount(*OtherSession) == OtherDraws + 1);
+									PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == SavedGraphAfterReopen &&
+										Drafts.FindDraft(ProjectValue, OtherMaterial->ID)->Graph == OtherGraph &&
+										!Drafts.IsDirty(ProjectValue, Material->ID) && !Drafts.IsDirty(ProjectValue, OtherMaterial->ID));
+								PF_CHECK(Tests, Documents.Close(OtherIdentity,
+									PulseForgeEditor::EditorDocumentCloseChoice::Discard, {}, [](const auto&) { return true; }) ==
+									PulseForgeEditor::EditorDocumentCloseStatus::Closed);
+							}
+						}
+						}
+					}
+				}
+				PF_CHECK(Tests, InitialCanvasBytes.has_value());
+			}
+		}
+		}
 		// Cook the source saved by the real Material document and load its typed product with the source hidden.
 		const std::filesystem::path CookScenePath = Root / "Assets" / "Scenes" / "MaterialCook.scene";
 		const std::filesystem::path CookOutput = Root.parent_path() / (Root.filename().string() + "-CookedGraph");

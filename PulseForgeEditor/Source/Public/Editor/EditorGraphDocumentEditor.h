@@ -2,6 +2,7 @@
 
 #include "Editor/EditorDocumentEditorRegistry.h"
 #include "Editor/EditorDocumentWorkspace.h"
+#include "Editor/EditorGraphCanvasCreateProtocol.h"
 #include "Editor/EditorGraphModel.h"
 
 #include <algorithm>
@@ -23,12 +24,6 @@ namespace PulseForgeEditor
 	struct EditorGraphDocumentEditorTestAccess;
 	struct EditorGraphPropertyEditEvent;
 	struct EditorGraphPropertyEditResult;
-	struct EditorGraphCanvasLinkRequest
-	{
-		uintptr_t StartPin = 0;
-		uintptr_t EndPin = 0;
-	};
-
 	struct EditorGraphScreenPoint
 	{
 		double X = 0.0;
@@ -180,23 +175,6 @@ namespace PulseForgeEditor
 	{
 		PulseForge::UUID SourcePin;
 		EditorGraphCanvasPoint Position;
-	};
-
-	struct EditorGraphCanvasLinkRequestResult
-	{
-		bool SawRequest = false;
-		bool Accepted = false;
-		EditorGraphConnectionDecision Decision;
-	};
-
-	struct EditorGraphCanvasCreateRequestResult
-	{
-		bool SawLinkRequest = false;
-		bool AcceptedLink = false;
-		EditorGraphConnectionDecision LinkDecision;
-		bool SawNodeRequest = false;
-		bool AcceptedNode = false;
-		uintptr_t SourcePin = 0;
 	};
 
 	struct EditorGraphWireRoutePresentation
@@ -363,83 +341,6 @@ namespace PulseForgeEditor
 			return Result;
 		}
 
-		template <typename EndCreate>
-		struct EditorGraphCreateEnd final
-		{
-			EndCreate& End;
-			~EditorGraphCreateEnd() { End(); }
-		};
-
-		template <typename BeginCreate, typename EndCreate, typename Query, typename Resolve,
-			typename Accept, typename Reject>
-		[[nodiscard]] EditorGraphCanvasLinkRequestResult ProcessEditorGraphCanvasLinkRequestFrame(
-			BeginCreate&& Begin, EndCreate&& End, Query&& QueryRequest, Resolve&& ResolveRequest,
-			Accept&& AcceptRequest, Reject&& RejectRequest)
-		{
-			const bool Active = Begin();
-			EditorGraphCreateEnd<std::remove_reference_t<EndCreate>> EndGuard{ End };
-			if (!Active) return {};
-
-			const auto Request = QueryRequest();
-			if (!Request) return {};
-
-			EditorGraphCanvasLinkRequestResult Result;
-			Result.SawRequest = true;
-			Result.Decision = ResolveRequest(*Request);
-			if (Result.Decision.Allowed)
-				Result.Accepted = AcceptRequest();
-			else RejectRequest();
-			return Result;
-		}
-
-		template <typename BeginCreate, typename EndCreate, typename QueryLink, typename ResolveLink,
-			typename AcceptLink, typename RejectLink, typename QueryNode, typename ResolveNode,
-			typename AcceptNode, typename RejectNode>
-		[[nodiscard]] EditorGraphCanvasCreateRequestResult ProcessEditorGraphCanvasCreateRequestFrame(
-			BeginCreate&& Begin, EndCreate&& End, QueryLink&& QueryLinkRequest,
-			ResolveLink&& ResolveLinkRequest, AcceptLink&& AcceptLinkRequest,
-			RejectLink&& RejectLinkRequest, QueryNode&& QueryNodeRequest,
-			ResolveNode&& ResolveNodeRequest, AcceptNode&& AcceptNodeRequest,
-			RejectNode&& RejectNodeRequest, bool ObserveOnly = false,
-			bool RetireObservedNode = false)
-		{
-			const bool Active = Begin();
-			EditorGraphCreateEnd<std::remove_reference_t<EndCreate>> EndGuard{ End };
-			if (!Active) return {};
-
-			EditorGraphCanvasCreateRequestResult Result;
-			if (const auto Link = QueryLinkRequest())
-			{
-				Result.SawLinkRequest = true;
-				Result.LinkDecision = ResolveLinkRequest(*Link);
-				if (ObserveOnly)
-				{
-					if (RetireObservedNode) RejectNodeRequest();
-					return Result;
-				}
-				if (Result.LinkDecision.Allowed)
-					Result.AcceptedLink = AcceptLinkRequest();
-				else RejectLinkRequest();
-				return Result;
-			}
-
-			if (const auto NodePin = QueryNodeRequest())
-			{
-				Result.SawNodeRequest = true;
-				Result.SourcePin = *NodePin;
-				if (ObserveOnly)
-				{
-					// A route gesture takes over the native background-create stage.
-					// Retire that stage now so its accepted drag cannot become a node
-					// move or a delayed create after the route is cancelled.
-					if (RetireObservedNode) RejectNodeRequest();
-					return Result;
-				}
-				if (ResolveNodeRequest(*NodePin)) Result.AcceptedNode = AcceptNodeRequest();
-				else RejectNodeRequest();
-			}
-			return Result;
-		}
 	}
 
 	enum class EditorGraphFixtureKind : uint8_t
