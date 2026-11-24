@@ -1,6 +1,7 @@
 #include "Assets/Detail/AssetEditRecoveryJournal.h"
 
-#include "Core/PlatformServices.h"
+#include "Core/OwnedTemporaryFile.h"
+#include "Core/Utf8.h"
 
 #include <nlohmann/json.hpp>
 
@@ -79,51 +80,6 @@ namespace PulseForge::Assets::Detail
 		{
 			return std::all_of(Value.begin(), Value.end(),
 				[](unsigned char Character) { return (Character >= '0' && Character <= '9') || (Character >= 'a' && Character <= 'f'); });
-		}
-
-		bool IsValidUtf8(std::string_view Value)
-		{
-			for (size_t Offset = 0; Offset < Value.size();)
-			{
-				const auto First = static_cast<uint8_t>(Value[Offset]);
-				if (First <= 0x7f)
-				{
-					++Offset;
-					continue;
-				}
-
-				size_t Length = 0;
-				uint32_t Codepoint = 0;
-				if (First >= 0xc2 && First <= 0xdf)
-				{
-					Length = 2;
-					Codepoint = First & 0x1f;
-				}
-				else if (First >= 0xe0 && First <= 0xef)
-				{
-					Length = 3;
-					Codepoint = First & 0x0f;
-				}
-				else if (First >= 0xf0 && First <= 0xf4)
-				{
-					Length = 4;
-					Codepoint = First & 0x07;
-				}
-				else return false;
-
-				if (Length > Value.size() - Offset) return false;
-				for (size_t Index = 1; Index < Length; ++Index)
-				{
-					const auto Next = static_cast<uint8_t>(Value[Offset + Index]);
-					if ((Next & 0xc0) != 0x80) return false;
-					Codepoint = (Codepoint << 6) | (Next & 0x3f);
-				}
-				if ((Length == 3 && Codepoint < 0x800) || (Length == 4 && Codepoint < 0x10000) ||
-					(Codepoint >= 0xd800 && Codepoint <= 0xdfff) || Codepoint > 0x10ffff)
-					return false;
-				Offset += Length;
-			}
-			return true;
 		}
 
 		bool IsEmptyFingerprint(const AssetContentFingerprint& Fingerprint)
@@ -622,77 +578,6 @@ namespace PulseForge::Assets::Detail
 			return ValidatePathAncestors(Root / Relative, true, FinalPathKind::Any, false);
 		}
 
-		std::expected<void, std::string> WriteExclusiveFile(const Path& TemporaryPath, std::string_view Contents)
-		{
-#if defined(_WIN32)
-			HANDLE File = CreateFileW(TemporaryPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-			if (File == INVALID_HANDLE_VALUE)
-				return std::unexpected(
-					"Could not exclusively create journal temporary file (Windows error " + std::to_string(GetLastError()) + ")");
-			size_t Offset = 0;
-			while (Offset < Contents.size())
-			{
-				const DWORD Request = static_cast<DWORD>(std::min<size_t>(Contents.size() - Offset, std::numeric_limits<DWORD>::max()));
-				DWORD Written = 0;
-				if (!WriteFile(File, Contents.data() + Offset, Request, &Written, nullptr) || Written == 0)
-				{
-					const DWORD Failure = GetLastError();
-					CloseHandle(File);
-					std::error_code CleanupError;
-					std::filesystem::remove(TemporaryPath, CleanupError);
-					std::string Message = "Could not write journal temporary file (Windows error " + std::to_string(Failure) + ")";
-					if (CleanupError) Message += "; temporary cleanup failed: " + CleanupError.message();
-					return std::unexpected(std::move(Message));
-				}
-				Offset += Written;
-			}
-			if (!CloseHandle(File))
-			{
-				const DWORD Failure = GetLastError();
-				std::error_code CleanupError;
-				std::filesystem::remove(TemporaryPath, CleanupError);
-				std::string Message = "Could not close journal temporary file (Windows error " + std::to_string(Failure) + ")";
-				if (CleanupError) Message += "; temporary cleanup failed: " + CleanupError.message();
-				return std::unexpected(std::move(Message));
-			}
-			return {};
-#elif defined(__APPLE__) || defined(__linux__)
-			const int File = open(TemporaryPath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
-			if (File < 0)
-				return std::unexpected("Could not exclusively create journal temporary file: " + std::string(std::strerror(errno)));
-			size_t Offset = 0;
-			while (Offset < Contents.size())
-			{
-				const ssize_t Written = write(File, Contents.data() + Offset, Contents.size() - Offset);
-				if (Written < 0 && errno == EINTR) continue;
-				if (Written <= 0)
-				{
-					const std::string Failure = std::strerror(errno);
-					close(File);
-					std::error_code CleanupError;
-					std::filesystem::remove(TemporaryPath, CleanupError);
-					std::string Message = "Could not write journal temporary file: " + Failure;
-					if (CleanupError) Message += "; temporary cleanup failed: " + CleanupError.message();
-					return std::unexpected(std::move(Message));
-				}
-				Offset += static_cast<size_t>(Written);
-			}
-			if (close(File) != 0)
-			{
-				const std::string Failure = std::strerror(errno);
-				std::error_code CleanupError;
-				std::filesystem::remove(TemporaryPath, CleanupError);
-				std::string Message = "Could not close journal temporary file: " + Failure;
-				if (CleanupError) Message += "; temporary cleanup failed: " + CleanupError.message();
-				return std::unexpected(std::move(Message));
-			}
-			return {};
-#else
-			(void)TemporaryPath;
-			(void)Contents;
-			return std::unexpected("Exclusive journal writes are unsupported on this platform");
-#endif
-		}
 	} // namespace
 
 	std::expected<void, AssetEditRecoveryJournalError> AssetEditRecoveryJournal::Validate(const AssetEditRecoveryJournalRecord& Record)
@@ -931,23 +816,18 @@ namespace PulseForge::Assets::Detail
 			return std::unexpected(
 				MakeError(AssetEditRecoveryJournalErrorCode::WriteFailed, JournalPath, "Recovery journal exceeds the document size bound"));
 
-		auto TemporaryID = UUID::Generate();
-		if (!TemporaryID)
-			return std::unexpected(MakeError(
-				AssetEditRecoveryJournalErrorCode::WriteFailed, JournalPath, "Could not generate a unique journal temporary identity"));
-		Path TemporaryPath = JournalPath;
-		TemporaryPath += "." + TemporaryID->ToString() + ".tmp";
+		auto Temporary = OwnedTemporaryFile::CreateInDirectory(JournalPath.parent_path(), JournalPath.filename().string() + ".");
+		if (!Temporary)
+			return std::unexpected(MakeError(AssetEditRecoveryJournalErrorCode::WriteFailed, JournalPath, Temporary.error()));
+		const Path TemporaryPath = Temporary->GetPath();
 		if (auto Safe = ValidatePathAncestors(TemporaryPath, false, FinalPathKind::File, false); !Safe)
 			return std::unexpected(Safe.error());
-		if (auto Written = WriteExclusiveFile(TemporaryPath, Contents); !Written)
+		if (auto Written = Temporary->WriteAndFlush(Contents); !Written)
 			return std::unexpected(MakeError(AssetEditRecoveryJournalErrorCode::WriteFailed, TemporaryPath, Written.error()));
 
-		if (auto Replaced = Platform::ReplaceFileAtomically(TemporaryPath, JournalPath); !Replaced)
+		if (auto Replaced = Temporary->Publish(JournalPath); !Replaced)
 		{
-			std::error_code CleanupError;
-			std::filesystem::remove(TemporaryPath, CleanupError);
-			std::string Message = "Could not atomically replace recovery journal: " + Replaced.error().Message;
-			if (CleanupError) Message += "; temporary cleanup failed: " + CleanupError.message();
+			std::string Message = "Could not atomically replace recovery journal: " + Replaced.error();
 			return std::unexpected(MakeError(AssetEditRecoveryJournalErrorCode::WriteFailed, JournalPath, std::move(Message)));
 		}
 		return {};

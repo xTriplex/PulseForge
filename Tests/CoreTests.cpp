@@ -1,9 +1,14 @@
 #include "TestCoreSupport.h"
 #include "Input/GameplayInput.h"
 #include "Core/BoundedInput.h"
+#include "Core/OwnedTemporaryFile.h"
+#include "Core/Utf8.h"
+#include "Scene/UUID.h"
 
 #include <algorithm>
 #include <functional>
+#include <filesystem>
+#include <fstream>
 #include <istream>
 #include <sstream>
 #include <streambuf>
@@ -73,6 +78,169 @@ namespace
 		std::istream FailingInput(&FailingBuffer);
 		const auto FailedRead = ReadBoundedInput(FailingInput, 4);
 		PF_CHECK(Tests, !FailedRead && FailedRead.error().Code == BoundedInputErrorCode::ReadFailed);
+	}
+
+	void TestUtf8ScalarValidation(TestRunner& Tests)
+	{
+		PF_CHECK(Tests, PulseForge::IsValidUtf8(""));
+		PF_CHECK(Tests, PulseForge::IsValidUtf8("plain ASCII"));
+		PF_CHECK(Tests, PulseForge::IsValidUtf8(std::string("\xC2\x80", 2)));
+		PF_CHECK(Tests, PulseForge::IsValidUtf8(std::string("\xE0\xA0\x80", 3)));
+		PF_CHECK(Tests, PulseForge::IsValidUtf8(std::string("\xF0\x90\x80\x80", 4)));
+		PF_CHECK(Tests, PulseForge::IsValidUtf8(std::string("\xF4\x8F\xBF\xBF", 4)));
+		PF_CHECK(Tests, !PulseForge::IsValidUtf8(std::string("\x80", 1)));
+		PF_CHECK(Tests, !PulseForge::IsValidUtf8(std::string("\xC2", 1)));
+		PF_CHECK(Tests, !PulseForge::IsValidUtf8(std::string("\xE2\x82", 2)));
+		PF_CHECK(Tests, !PulseForge::IsValidUtf8(std::string("\xF0\x90\x80", 3)));
+		PF_CHECK(Tests, !PulseForge::IsValidUtf8(std::string("\xC0\x80", 2)));
+		PF_CHECK(Tests, !PulseForge::IsValidUtf8(std::string("\xE0\x80\x80", 3)));
+		PF_CHECK(Tests, !PulseForge::IsValidUtf8(std::string("\xF0\x80\x80\x80", 4)));
+		PF_CHECK(Tests, !PulseForge::IsValidUtf8(std::string("\xED\xA0\x80", 3)));
+		PF_CHECK(Tests, !PulseForge::IsValidUtf8(std::string("\xF4\x90\x80\x80", 4)));
+		PF_CHECK(Tests, !PulseForge::IsValidUtf8(std::string("\xF5\x80\x80\x80", 4)));
+	}
+
+	void TestOwnedTemporaryFileLifecycle(TestRunner& Tests)
+	{
+		auto ID = PulseForge::UUID::Generate();
+		PF_CHECK(Tests, ID.has_value());
+		if (!ID) return;
+		std::error_code Error;
+		const std::filesystem::path Root = std::filesystem::temp_directory_path(Error) /
+			std::filesystem::u8path("PulseForgeOwnedTemporaryFile-" + ID->ToString());
+		PF_CHECK(Tests, !Error);
+		if (Error) return;
+		const bool RootCreated = std::filesystem::create_directory(Root, Error);
+		PF_CHECK(Tests, RootCreated && !Error);
+		if (!RootCreated || Error) return;
+		struct Cleanup final
+		{
+			std::filesystem::path Path;
+			~Cleanup() { std::error_code Ignored; std::filesystem::remove_all(Path, Ignored); }
+		} CleanupRoot{ Root };
+
+		const std::filesystem::path Sentinel = Root / "sentinel.tmp";
+		{
+			std::ofstream Output(Sentinel, std::ios::binary);
+			Output << "foreign bytes";
+		}
+		auto Collision = PulseForge::OwnedTemporaryFile::CreateExact(Sentinel);
+		PF_CHECK(Tests, !Collision);
+		std::ifstream SentinelInput(Sentinel, std::ios::binary);
+		const std::string SentinelBytes(std::istreambuf_iterator<char>(SentinelInput), {});
+		PF_CHECK(Tests, SentinelBytes == "foreign bytes");
+
+		auto Created = PulseForge::OwnedTemporaryFile::CreateInDirectory(Root, ".save-");
+		PF_CHECK(Tests, Created.has_value());
+		if (!Created) return;
+		const std::filesystem::path TemporaryPath = Created->GetPath();
+		auto SecondRequest = PulseForge::OwnedTemporaryFile::CreateInDirectory(Root, ".save-");
+		PF_CHECK(Tests, SecondRequest && SecondRequest->GetPath() != TemporaryPath);
+		PulseForge::OwnedTemporaryFile Moved = std::move(*Created);
+		PF_CHECK(Tests, std::filesystem::exists(TemporaryPath));
+		PF_CHECK(Tests, Moved.WriteAndFlush("complete payload").has_value());
+		std::error_code TemporarySizeError;
+		const auto TemporarySize = std::filesystem::file_size(TemporaryPath, TemporarySizeError);
+		PF_CHECK(Tests, !TemporarySizeError && TemporarySize == 16);
+		const std::filesystem::path Destination = Root / "published.bin";
+		PF_CHECK(Tests, Moved.Publish(Destination).has_value());
+		std::ifstream PublishedInput(Destination, std::ios::binary);
+		const std::string PublishedBytes(std::istreambuf_iterator<char>(PublishedInput), {});
+		PF_CHECK(Tests, PublishedBytes == "complete payload");
+		PF_CHECK(Tests, !std::filesystem::exists(TemporaryPath));
+
+		std::filesystem::path ReplacedOwnerPath;
+		std::filesystem::path AssignedOwnerPath;
+		{
+			auto ReplacedOwner = PulseForge::OwnedTemporaryFile::CreateInDirectory(Root, ".move-source-");
+			auto AssignedOwner = PulseForge::OwnedTemporaryFile::CreateInDirectory(Root, ".move-target-");
+			PF_CHECK(Tests, ReplacedOwner && AssignedOwner);
+			if (!ReplacedOwner || !AssignedOwner) return;
+			ReplacedOwnerPath = ReplacedOwner->GetPath();
+			AssignedOwnerPath = AssignedOwner->GetPath();
+			*AssignedOwner = std::move(*ReplacedOwner);
+			PF_CHECK(Tests, !std::filesystem::exists(AssignedOwnerPath));
+			PF_CHECK(Tests, std::filesystem::exists(ReplacedOwnerPath));
+		}
+		PF_CHECK(Tests, !std::filesystem::exists(ReplacedOwnerPath));
+
+		std::filesystem::path RejectedTemporaryPath;
+		{
+			auto CreateOnly = PulseForge::OwnedTemporaryFile::CreateInDirectory(Root, ".create-only-");
+			PF_CHECK(Tests, CreateOnly.has_value());
+			if (!CreateOnly) return;
+			RejectedTemporaryPath = CreateOnly->GetPath();
+			PF_CHECK(Tests, CreateOnly->WriteAndFlush("replacement").has_value());
+			const auto Rejected = CreateOnly->Publish(Destination, PulseForge::TemporaryFilePublishMode::CreateOnly);
+			PF_CHECK(Tests, !Rejected);
+		}
+		PF_CHECK(Tests, !std::filesystem::exists(RejectedTemporaryPath));
+		std::ifstream StillPublishedInput(Destination, std::ios::binary);
+		const std::string StillPublished(std::istreambuf_iterator<char>(StillPublishedInput), {});
+		PF_CHECK(Tests, StillPublished == "complete payload");
+
+		const std::filesystem::path MissingDestination = Root / "missing" / "cannot-publish.bin";
+		std::filesystem::path FailedTemporaryPath;
+		{
+			auto FailedPublish = PulseForge::OwnedTemporaryFile::CreateInDirectory(Root, ".failed-");
+			PF_CHECK(Tests, FailedPublish.has_value());
+			if (!FailedPublish) return;
+			FailedTemporaryPath = FailedPublish->GetPath();
+			PF_CHECK(Tests, FailedPublish->WriteAndFlush("failure cleanup").has_value());
+			PF_CHECK(Tests, !FailedPublish->Publish(MissingDestination));
+		}
+		PF_CHECK(Tests, !std::filesystem::exists(FailedTemporaryPath));
+		PF_CHECK(Tests, std::filesystem::exists(Sentinel));
+	}
+
+	void TestOwnedTemporaryCompleteWriteAndFlush(TestRunner& Tests)
+	{
+		using PulseForge::Detail::WriteCompleteAndFlush;
+		std::string Destination;
+		size_t WriteCalls = 0;
+		size_t FlushCalls = 0;
+		const auto PartialWriter = [&](std::string_view Remaining) -> std::expected<size_t, std::string>
+		{
+			++WriteCalls;
+			const size_t Count = (std::min)(size_t{ 3 }, Remaining.size());
+			Destination.append(Remaining.data(), Count);
+			return Count;
+		};
+		const auto SuccessfulFlush = [&]() -> std::expected<void, std::string>
+		{
+			++FlushCalls;
+			return {};
+		};
+		const auto PartialSuccess = WriteCompleteAndFlush("eight123", PartialWriter, SuccessfulFlush);
+		PF_CHECK(Tests, PartialSuccess && Destination == "eight123" && WriteCalls == 3 && FlushCalls == 1);
+
+		Destination.clear();
+		WriteCalls = 0;
+		FlushCalls = 0;
+		const auto FailingWriter = [&](std::string_view Remaining) -> std::expected<size_t, std::string>
+		{
+			++WriteCalls;
+			if (WriteCalls == 1)
+			{
+				Destination.append(Remaining.data(), 2);
+				return size_t{ 2 };
+			}
+			return std::unexpected("injected write failure");
+		};
+		const auto PartialFailure = WriteCompleteAndFlush("payload", FailingWriter, SuccessfulFlush);
+		PF_CHECK(Tests, !PartialFailure && PartialFailure.error() == "injected write failure" &&
+			Destination == "pa" && FlushCalls == 0);
+
+		Destination.clear();
+		WriteCalls = 0;
+		const auto FailingFlush = [&]() -> std::expected<void, std::string>
+		{
+			++FlushCalls;
+			return std::unexpected("injected flush failure");
+		};
+		const auto FlushFailure = WriteCompleteAndFlush("all bytes", PartialWriter, FailingFlush);
+		PF_CHECK(Tests, !FlushFailure && FlushFailure.error() == "injected flush failure" &&
+			Destination == "all bytes" && FlushCalls == 1);
 	}
 
 	struct LayerLifecycle
@@ -537,6 +705,9 @@ namespace
 void RunCoreTests(TestRunner& Tests)
 {
 	TestBoundedInputReader(Tests);
+	TestUtf8ScalarValidation(Tests);
+	TestOwnedTemporaryFileLifecycle(Tests);
+	TestOwnedTemporaryCompleteWriteAndFlush(Tests);
 	TestLayerStackOwnership(Tests);
 	TestLayerStackRawInputDispatch(Tests);
 	TestLayerStackClearDetachesInReverseOrder(Tests);

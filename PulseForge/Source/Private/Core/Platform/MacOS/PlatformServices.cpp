@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include <stdio.h>
+
 #include <mach-o/dyld.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 
@@ -95,8 +97,19 @@ namespace PulseForge::Platform
 		const std::filesystem::path& TemporaryPath,
 		const std::filesystem::path& DestinationPath)
 	{
-		if (rename(TemporaryPath.c_str(), DestinationPath.c_str()) != 0)
-			return std::unexpected(PathError{ "Could not replace the settings file: " + std::string(std::strerror(errno)) });
+		return PublishFileAtomically(TemporaryPath, DestinationPath, true);
+	}
+
+	std::expected<void, PathError> PublishFileAtomically(
+		const std::filesystem::path& TemporaryPath,
+		const std::filesystem::path& DestinationPath,
+		bool ReplaceExisting)
+	{
+		const int Result = ReplaceExisting
+			? rename(TemporaryPath.c_str(), DestinationPath.c_str())
+			: renamex_np(TemporaryPath.c_str(), DestinationPath.c_str(), RENAME_EXCL);
+		if (Result != 0)
+			return std::unexpected(PathError{ "Could not publish the temporary file: " + std::string(std::strerror(errno)) });
 		return {};
 	}
 

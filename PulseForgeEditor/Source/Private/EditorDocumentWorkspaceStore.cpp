@@ -1,6 +1,7 @@
 #include "Editor/EditorDocumentWorkspaceStore.h"
 #include "Editor/EditorDocumentWorkspaceRead.h"
-#include "Editor/EditorPlatformFileSystem.h"
+#include "Core/BoundedInput.h"
+#include "Core/OwnedTemporaryFile.h"
 
 #include <fstream>
 #include <iterator>
@@ -11,17 +12,13 @@ namespace PulseForgeEditor
 {
 	std::expected<void, std::string> Detail::ReadCompleteWorkspaceBytes(std::istream& Input, std::string& Contents)
 	{
-		if (Contents.empty()) return {};
-
-		Input.read(Contents.data(), static_cast<std::streamsize>(Contents.size()));
-		const std::streamsize BytesRead = Input.gcount();
-		if (Input.bad()) return std::unexpected("I/O error while reading document workspace bytes");
-		if (BytesRead != static_cast<std::streamsize>(Contents.size()))
-		{
-			return std::unexpected("Document workspace changed during read; expected " + std::to_string(Contents.size()) +
-								   " bytes but received " + std::to_string(BytesRead));
-		}
-		if (Input.fail()) return std::unexpected("Document workspace read stopped before all expected bytes were read");
+		const size_t ExpectedBytes = Contents.size();
+		auto Read = PulseForge::Detail::ReadBoundedInput(Input, ExpectedBytes);
+		if (!Read) return std::unexpected("I/O error or growth while reading document workspace bytes");
+		if (Read->size() != ExpectedBytes)
+			return std::unexpected("Document workspace changed during read; expected " + std::to_string(ExpectedBytes) +
+				" bytes but received " + std::to_string(Read->size()));
+		Contents = std::move(*Read);
 		return {};
 	}
 
@@ -175,6 +172,9 @@ namespace PulseForgeEditor
 		if (!Input) return std::unexpected("Could not open the document workspace for reading");
 		std::string Contents(static_cast<size_t>(Size), '\0');
 		if (auto Read = Detail::ReadCompleteWorkspaceBytes(Input, Contents); !Read) return std::unexpected(std::move(Read.error()));
+		std::error_code FinalError;
+		if (std::filesystem::file_size(Path, FinalError) != Size || FinalError)
+			return std::unexpected("Document workspace changed during read");
 		return std::optional<std::string>(std::move(Contents));
 	}
 
@@ -182,27 +182,12 @@ namespace PulseForgeEditor
 		const std::filesystem::path& Path, std::string_view Contents)
 	{
 		if (Path.empty()) return std::unexpected("The document workspace path is unavailable");
-		std::filesystem::path TemporaryPath = Path;
-		TemporaryPath += ".tmp";
-		{
-			std::ofstream Output(TemporaryPath, std::ios::binary | std::ios::trunc);
-			if (!Output) return std::unexpected("Could not create a temporary document workspace file");
-			Output.write(Contents.data(), static_cast<std::streamsize>(Contents.size()));
-			Output.flush();
-			if (!Output)
-			{
-				Output.close();
-				std::error_code RemoveError;
-				std::filesystem::remove(TemporaryPath, RemoveError);
-				return std::unexpected("Could not write the document workspace");
-			}
-		}
-		if (auto Replaced = EditorPlatformFileSystem::ReplaceFileAtomically(TemporaryPath, Path); !Replaced)
-		{
-			std::error_code RemoveError;
-			std::filesystem::remove(TemporaryPath, RemoveError);
+		auto Temporary = PulseForge::OwnedTemporaryFile::CreateInDirectory(Path.parent_path(), ".pf-document-workspace-");
+		if (!Temporary) return std::unexpected("Could not create a temporary document workspace file: " + Temporary.error());
+		if (auto Written = Temporary->WriteAndFlush(Contents); !Written)
+			return std::unexpected("Could not write the document workspace: " + Written.error());
+		if (auto Replaced = Temporary->Publish(Path); !Replaced)
 			return std::unexpected("Could not atomically replace document workspace: " + Replaced.error());
-		}
 		return {};
 	}
 } // namespace PulseForgeEditor

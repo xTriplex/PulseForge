@@ -102,8 +102,17 @@ namespace PulseForge::Platform
 		const std::filesystem::path& TemporaryPath,
 		const std::filesystem::path& DestinationPath)
 	{
-		if (!MoveFileExW(TemporaryPath.c_str(), DestinationPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-			return std::unexpected(PathError{ "Windows could not replace the settings file (error " +
+		return PublishFileAtomically(TemporaryPath, DestinationPath, true);
+	}
+
+	std::expected<void, PathError> PublishFileAtomically(
+		const std::filesystem::path& TemporaryPath,
+		const std::filesystem::path& DestinationPath,
+		bool ReplaceExisting)
+	{
+		const DWORD Flags = MOVEFILE_WRITE_THROUGH | (ReplaceExisting ? MOVEFILE_REPLACE_EXISTING : 0);
+		if (!MoveFileExW(TemporaryPath.c_str(), DestinationPath.c_str(), Flags))
+			return std::unexpected(PathError{ "Windows could not publish the temporary file (error " +
 				std::to_string(GetLastError()) + ")" });
 		return {};
 	}

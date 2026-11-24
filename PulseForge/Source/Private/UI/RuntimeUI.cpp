@@ -1,4 +1,5 @@
 #include "UI/RuntimeUI.h"
+#include "Core/Utf8.h"
 
 #include <nlohmann/json.hpp>
 
@@ -112,32 +113,6 @@ namespace PulseForge
 				(std::min)(A.Right, B.Right), (std::min)(A.Bottom, B.Bottom) };
 			if (Result.IsEmpty()) return std::nullopt;
 			return Result;
-		}
-
-		bool IsValidUtf8(std::string_view Text) noexcept
-		{
-			for (size_t Index = 0; Index < Text.size();)
-			{
-				const uint8_t First = static_cast<uint8_t>(Text[Index]);
-				if (First <= 0x7f) { ++Index; continue; }
-				uint32_t Codepoint = 0;
-				size_t Continuations = 0;
-				if ((First & 0xe0u) == 0xc0u) { Codepoint = First & 0x1fu; Continuations = 1; if (Codepoint < 2) return false; }
-				else if ((First & 0xf0u) == 0xe0u) { Codepoint = First & 0x0fu; Continuations = 2; }
-				else if ((First & 0xf8u) == 0xf0u) { Codepoint = First & 0x07u; Continuations = 3; }
-				else return false;
-				if (Continuations > Text.size() - Index - 1) return false;
-				for (size_t Offset = 1; Offset <= Continuations; ++Offset)
-				{
-					const uint8_t Next = static_cast<uint8_t>(Text[Index + Offset]);
-					if ((Next & 0xc0u) != 0x80u) return false;
-					Codepoint = (Codepoint << 6) | (Next & 0x3fu);
-				}
-				if ((Continuations == 2 && Codepoint < 0x800) || (Continuations == 3 && Codepoint < 0x10000) ||
-					Codepoint > 0x10ffff || (Codepoint >= 0xd800 && Codepoint <= 0xdfff)) return false;
-				Index += Continuations + 1;
-			}
-			return true;
 		}
 
 	} // namespace

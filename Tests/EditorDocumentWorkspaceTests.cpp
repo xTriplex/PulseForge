@@ -358,19 +358,25 @@ namespace
 		PF_CHECK(Tests, !Error);
 		EditorDocumentWorkspaceStore FailedWrite;
 		FailedWrite.Configure(BlockedPath);
-		const auto WriteFailure = FailedWrite.SaveNow(Workspace);
-		PF_CHECK(Tests, !WriteFailure && FailedWrite.HasPendingChanges());
+		const auto UniqueTemporarySave = FailedWrite.SaveNow(Workspace);
+		PF_CHECK(Tests, UniqueTemporarySave && *UniqueTemporarySave && !FailedWrite.HasPendingChanges());
 		{
 			std::ifstream Previous(BlockedPath, std::ios::binary);
 			const std::string PreviousContents{ std::istreambuf_iterator<char>(Previous), std::istreambuf_iterator<char>() };
-			PF_CHECK(Tests, PreviousContents == "previous destination");
+			PF_CHECK(Tests, PreviousContents == *SerializedWorkspace);
 		}
 		PF_CHECK(Tests, std::filesystem::is_directory(BlockedTemporaryPath));
 		std::filesystem::remove_all(BlockedTemporaryPath, Error);
 		PF_CHECK(Tests, !Error);
-		const auto RetriedWrite = FailedWrite.SaveNow(Workspace);
-		PF_CHECK(Tests, RetriedWrite && *RetriedWrite && !FailedWrite.HasPendingChanges());
-		PF_CHECK(Tests, !std::filesystem::exists(BlockedTemporaryPath));
+
+		const std::filesystem::path UnreplaceableDestination = Root / "unreplaceable.json";
+		std::filesystem::create_directory(UnreplaceableDestination, Error);
+		PF_CHECK(Tests, !Error);
+		EditorDocumentWorkspaceStore FailedReplace;
+		FailedReplace.Configure(UnreplaceableDestination);
+		const auto ReplaceFailure = FailedReplace.SaveNow(Workspace);
+		PF_CHECK(Tests, !ReplaceFailure && FailedReplace.HasPendingChanges());
+		PF_CHECK(Tests, std::filesystem::is_directory(UnreplaceableDestination));
 	}
 
 	void TestEditorDocumentWorkspaceCompleteRead(TestRunner& Tests)

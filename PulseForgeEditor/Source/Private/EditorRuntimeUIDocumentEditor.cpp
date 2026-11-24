@@ -2,7 +2,7 @@
 
 #include "Assets/AssetPathResolver.h"
 #include "Assets/AssetTypes.h"
-#include "Core/PlatformServices.h"
+#include "Core/OwnedTemporaryFile.h"
 #include "Editor/EditorSnapshotHistory.h"
 #include "Editor/EditorStyle.h"
 #include "UI/RuntimeUI.h"
@@ -11,21 +11,10 @@
 #include <misc/cpp/imgui_stdlib.h>
 
 #include <algorithm>
-#include <cerrno>
 #include <fstream>
 #include <iterator>
-#include <limits>
 #include <system_error>
 #include <utility>
-
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#else
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 
 namespace PulseForgeEditor
 {
@@ -74,153 +63,7 @@ namespace PulseForgeEditor
 			return std::pair{ *Path, std::move(Bytes) };
 		}
 
-		class TemporaryRuntimeUISaveFile final
-		{
-		public:
-			TemporaryRuntimeUISaveFile(const TemporaryRuntimeUISaveFile&) = delete;
-			TemporaryRuntimeUISaveFile& operator=(const TemporaryRuntimeUISaveFile&) = delete;
-			TemporaryRuntimeUISaveFile(TemporaryRuntimeUISaveFile&& Other) noexcept
-				: m_Path(std::move(Other.m_Path)), m_Published(std::exchange(Other.m_Published, true))
-#if defined(_WIN32)
-				, m_Handle(std::exchange(Other.m_Handle, INVALID_HANDLE_VALUE))
-#else
-				, m_Descriptor(std::exchange(Other.m_Descriptor, -1)), m_Device(Other.m_Device), m_Inode(Other.m_Inode)
-#endif
-			{
-			}
 
-			~TemporaryRuntimeUISaveFile() noexcept
-			{
-#if defined(_WIN32)
-				if (m_Handle == INVALID_HANDLE_VALUE) return;
-				if (!m_Published)
-				{
-					FILE_DISPOSITION_INFO DeleteFile{};
-					DeleteFile.DeleteFile = TRUE;
-					(void)SetFileInformationByHandle(m_Handle, FileDispositionInfo, &DeleteFile, sizeof(DeleteFile));
-				}
-				(void)CloseHandle(m_Handle);
-#else
-				if (m_Descriptor < 0) return;
-				if (!m_Published)
-				{
-					struct stat Current{};
-					if (fstatat(AT_FDCWD, m_Path.c_str(), &Current, AT_SYMLINK_NOFOLLOW) == 0 &&
-						Current.st_dev == m_Device && Current.st_ino == m_Inode)
-						(void)unlink(m_Path.c_str());
-				}
-				(void)close(m_Descriptor);
-#endif
-			}
-
-			[[nodiscard]] static std::expected<TemporaryRuntimeUISaveFile, std::string> Create(
-				const std::filesystem::path& Parent)
-			{
-				for (size_t Attempt = 0; Attempt < 8; ++Attempt)
-				{
-					auto ID = PulseForge::UUID::Generate();
-					if (!ID) return std::unexpected("Could not generate a unique Runtime UI temporary filename: " + ID.error().Message);
-					const std::filesystem::path Path = Parent /
-						std::filesystem::u8path(".pfui-save-" + ID->ToString() + ".tmp");
-#if defined(_WIN32)
-					HANDLE Handle = CreateFileW(Path.c_str(), GENERIC_WRITE | DELETE,
-						FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, nullptr);
-					if (Handle != INVALID_HANDLE_VALUE) return TemporaryRuntimeUISaveFile(Path, Handle);
-					const DWORD Code = GetLastError();
-					if (Code == ERROR_FILE_EXISTS || Code == ERROR_ALREADY_EXISTS) continue;
-					return std::unexpected("Could not exclusively create a temporary Runtime UI save file: " +
-						std::error_code(static_cast<int>(Code), std::system_category()).message());
-#else
-					const int Descriptor = open(Path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
-					if (Descriptor >= 0)
-					{
-						struct stat Created{};
-						if (fstat(Descriptor, &Created) != 0)
-						{
-							const std::string Message = "Could not identify the temporary Runtime UI save file: " +
-								std::error_code(errno, std::generic_category()).message();
-							(void)close(Descriptor);
-							return std::unexpected(Message);
-						}
-						return TemporaryRuntimeUISaveFile(Path, Descriptor, Created.st_dev, Created.st_ino);
-					}
-					const int Code = errno;
-					if (Code == EEXIST) continue;
-					return std::unexpected("Could not exclusively create a temporary Runtime UI save file: " +
-						std::error_code(Code, std::generic_category()).message());
-#endif
-				}
-				return std::unexpected("Could not find an unused temporary Runtime UI save filename after eight attempts");
-			}
-
-			[[nodiscard]] std::expected<void, std::string> Write(std::string_view Bytes)
-			{
-#if defined(_WIN32)
-				size_t Offset = 0;
-				while (Offset < Bytes.size())
-				{
-					const DWORD Chunk = static_cast<DWORD>((std::min)(Bytes.size() - Offset,
-						static_cast<size_t>((std::numeric_limits<DWORD>::max)())));
-					DWORD Written = 0;
-					if (!WriteFile(m_Handle, Bytes.data() + Offset, Chunk, &Written, nullptr) || Written == 0)
-						return std::unexpected("Could not write the complete temporary Runtime UI document: " +
-							std::error_code(static_cast<int>(GetLastError()), std::system_category()).message());
-					Offset += Written;
-				}
-				if (!FlushFileBuffers(m_Handle))
-					return std::unexpected("Could not flush the temporary Runtime UI document: " +
-						std::error_code(static_cast<int>(GetLastError()), std::system_category()).message());
-#else
-				size_t Offset = 0;
-				while (Offset < Bytes.size())
-				{
-					const ssize_t Written = write(m_Descriptor, Bytes.data() + Offset, Bytes.size() - Offset);
-					if (Written < 0)
-					{
-						if (errno == EINTR) continue;
-						return std::unexpected("Could not write the complete temporary Runtime UI document: " +
-							std::error_code(errno, std::generic_category()).message());
-					}
-					if (Written == 0) return std::unexpected("Could not write the complete temporary Runtime UI document");
-					Offset += static_cast<size_t>(Written);
-				}
-				if (fsync(m_Descriptor) != 0)
-					return std::unexpected("Could not flush the temporary Runtime UI document: " +
-						std::error_code(errno, std::generic_category()).message());
-#endif
-				return {};
-			}
-
-			[[nodiscard]] std::expected<void, std::string> Publish(const std::filesystem::path& Destination)
-			{
-				auto Replaced = PulseForge::Platform::ReplaceFileAtomically(m_Path, Destination);
-				if (!Replaced) return std::unexpected(Replaced.error().Message);
-				m_Published = true;
-				return {};
-			}
-
-		private:
-#if defined(_WIN32)
-			TemporaryRuntimeUISaveFile(std::filesystem::path Path, HANDLE Handle)
-				: m_Path(std::move(Path)), m_Handle(Handle)
-			{
-			}
-#else
-			TemporaryRuntimeUISaveFile(std::filesystem::path Path, int Descriptor, dev_t Device, ino_t Inode)
-				: m_Path(std::move(Path)), m_Descriptor(Descriptor), m_Device(Device), m_Inode(Inode)
-			{
-			}
-#endif
-			std::filesystem::path m_Path;
-			bool m_Published = false;
-#if defined(_WIN32)
-			HANDLE m_Handle = INVALID_HANDLE_VALUE;
-#else
-			int m_Descriptor = -1;
-			dev_t m_Device{};
-			ino_t m_Inode{};
-#endif
-		};
 	}
 
 	EditorRuntimeUIDocumentEditor::EditorRuntimeUIDocumentEditor(
@@ -556,7 +399,7 @@ namespace PulseForgeEditor
 					Current->Error = std::move(*Failure);
 					return false;
 				}
-			auto Temporary = TemporaryRuntimeUISaveFile::Create(Source->first.parent_path());
+			auto Temporary = PulseForge::OwnedTemporaryFile::CreateInDirectory(Source->first.parent_path(), ".pfui-save-");
 			if (!Temporary) { Current->Error = Temporary.error(); return false; }
 			if (m_SaveFailureHook)
 				if (auto Failure = m_SaveFailureHook(RuntimeUIDocumentSaveStage::BeforeTemporaryWrite))
@@ -564,7 +407,7 @@ namespace PulseForgeEditor
 					Current->Error = std::move(*Failure);
 					return false;
 				}
-			auto Written = Temporary->Write(*Serialized);
+			auto Written = Temporary->WriteAndFlush(*Serialized);
 			if (!Written)
 			{
 				Current->Error = Written.error();

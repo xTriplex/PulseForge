@@ -8,6 +8,8 @@ endif()
 
 add_library(PulseForgeCore STATIC
 	PulseForge/Source/Private/Core/BoundedInput.cpp
+	PulseForge/Source/Private/Core/OwnedTemporaryFile.cpp
+	PulseForge/Source/Private/Core/Utf8.cpp
 	PulseForge/Source/Private/Core/Diagnostics.cpp
 	PulseForge/Source/Private/Core/Log.cpp
 	PulseForge/Source/Private/Core/Input.cpp

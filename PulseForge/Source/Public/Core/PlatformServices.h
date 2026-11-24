@@ -19,5 +19,9 @@ namespace PulseForge::Platform
 	[[nodiscard]] std::expected<void, PathError> ReplaceFileAtomically(
 		const std::filesystem::path& TemporaryPath,
 		const std::filesystem::path& DestinationPath);
+	[[nodiscard]] std::expected<void, PathError> PublishFileAtomically(
+		const std::filesystem::path& TemporaryPath,
+		const std::filesystem::path& DestinationPath,
+		bool ReplaceExisting);
 	void DebugBreak() noexcept;
 }

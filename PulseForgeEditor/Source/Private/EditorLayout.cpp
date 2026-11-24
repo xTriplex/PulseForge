@@ -3,6 +3,8 @@
 #include "Editor/EditorMaterialEditorPolicy.h"
 #include "Editor/EditorLayoutSettingsPolicy.h"
 #include "Editor/EditorPlatformFileSystem.h"
+#include "Core/BoundedInput.h"
+#include "Core/OwnedTemporaryFile.h"
 #include "Core/PlatformServices.h"
 
 #include <imgui_internal.h>
@@ -71,12 +73,15 @@ namespace
 		if (!Input)
 			return std::unexpected(WorkspaceReadError{ "Could not open editor workspace settings for reading" });
 
-		std::string Contents(static_cast<size_t>(FileSize), '\0');
-		if (!Contents.empty())
-			Input.read(Contents.data(), static_cast<std::streamsize>(Contents.size()));
-		if (!Input && !Input.eof())
-			return std::unexpected(WorkspaceReadError{ "Could not read editor workspace settings" });
-		return Contents;
+		auto Contents = PulseForge::Detail::ReadBoundedInput(Input, static_cast<size_t>(MaximumWorkspaceFileSize));
+		if (!Contents)
+			return std::unexpected(WorkspaceReadError{ "Could not read editor workspace settings completely" });
+		if (Contents->size() != FileSize)
+			return std::unexpected(WorkspaceReadError{ "Editor workspace settings changed during read" });
+		std::error_code FinalError;
+		if (std::filesystem::file_size(Path, FinalError) != FileSize || FinalError)
+			return std::unexpected(WorkspaceReadError{ "Editor workspace settings changed during read" });
+		return std::move(*Contents);
 	}
 
 	bool ParseUnsigned(std::string_view Text, uint32_t& Value)
@@ -131,31 +136,12 @@ namespace
 
 	std::expected<void, std::string> WriteAtomically(const std::filesystem::path& Path, std::string_view Contents)
 	{
-		std::filesystem::path TemporaryPath = Path;
-		TemporaryPath += ".tmp";
-
-		{
-			std::ofstream Output(TemporaryPath, std::ios::binary | std::ios::trunc);
-			if (!Output)
-				return std::unexpected("Could not create a temporary editor workspace settings file");
-
-			Output.write(Contents.data(), static_cast<std::streamsize>(Contents.size()));
-			Output.flush();
-			if (!Output)
-			{
-				Output.close();
-				std::error_code RemoveError;
-				std::filesystem::remove(TemporaryPath, RemoveError);
-				return std::unexpected("Could not write editor workspace settings");
-			}
-		}
-
-		if (auto Replaced = PulseForgeEditor::EditorPlatformFileSystem::ReplaceFileAtomically(TemporaryPath, Path); !Replaced)
-		{
-			std::error_code RemoveError;
-			std::filesystem::remove(TemporaryPath, RemoveError);
+		auto Temporary = PulseForge::OwnedTemporaryFile::CreateInDirectory(Path.parent_path(), ".pf-editor-settings-");
+		if (!Temporary) return std::unexpected("Could not create a temporary editor workspace settings file: " + Temporary.error());
+		if (auto Written = Temporary->WriteAndFlush(Contents); !Written)
+			return std::unexpected("Could not write editor workspace settings: " + Written.error());
+		if (auto Replaced = Temporary->Publish(Path); !Replaced)
 			return std::unexpected("Could not replace editor workspace settings: " + Replaced.error());
-		}
 		return {};
 	}
 }

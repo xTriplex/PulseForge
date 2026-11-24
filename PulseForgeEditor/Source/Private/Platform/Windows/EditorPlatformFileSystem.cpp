@@ -1,8 +1,5 @@
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <Windows.h>
-
 #include "Editor/EditorPlatformFileSystem.h"
+#include "Core/PlatformServices.h"
 
 #include <cstdlib>
 #include <string>
@@ -19,9 +16,8 @@ namespace PulseForgeEditor
 	std::expected<void, std::string> EditorPlatformFileSystem::ReplaceFileAtomically(
 		const std::filesystem::path& TemporaryPath, const std::filesystem::path& DestinationPath)
 	{
-		if (!MoveFileExW(TemporaryPath.c_str(), DestinationPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-			return std::unexpected(
-				"Could not atomically replace the destination file (Windows error " + std::to_string(GetLastError()) + ")");
+		auto Replaced = PulseForge::Platform::ReplaceFileAtomically(TemporaryPath, DestinationPath);
+		if (!Replaced) return std::unexpected(std::move(Replaced.error().Message));
 		return {};
 	}
 } // namespace PulseForgeEditor

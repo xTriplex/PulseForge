@@ -1,8 +1,8 @@
 #include "Editor/EditorPlatformFileSystem.h"
+#include "Core/PlatformServices.h"
 
 #include <cstdlib>
 #include <string>
-#include <system_error>
 
 namespace PulseForgeEditor
 {
@@ -16,11 +16,8 @@ namespace PulseForgeEditor
 	std::expected<void, std::string> EditorPlatformFileSystem::ReplaceFileAtomically(
 		const std::filesystem::path& TemporaryPath, const std::filesystem::path& DestinationPath)
 	{
-		// On macOS, rename replaces an existing destination atomically when both paths are on the same volume.
-		// Workspace writers create the temporary file beside the destination to satisfy that requirement.
-		std::error_code Error;
-		std::filesystem::rename(TemporaryPath, DestinationPath, Error);
-		if (Error) return std::unexpected("Could not atomically replace the destination file: " + Error.message());
+		auto Replaced = PulseForge::Platform::ReplaceFileAtomically(TemporaryPath, DestinationPath);
+		if (!Replaced) return std::unexpected(std::move(Replaced.error().Message));
 		return {};
 	}
 } // namespace PulseForgeEditor
