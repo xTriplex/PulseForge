@@ -41,6 +41,8 @@ namespace PulseForgeEditor
 		[[nodiscard]] bool BeginEdit(
 			const PulseForge::Project& Project, const PulseForge::AssetID& Asset, const PulseForge::MaterialAssetDesc& InitialState);
 		void FinalizePendingEdits(bool HasActiveImGuiItem);
+		void FinalizePendingEdits(const PulseForge::Project& Project, bool HasActiveImGuiItem,
+			EditorDocumentManager& Documents);
 		[[nodiscard]] std::optional<bool> ApplyHistoryStep(
 			const PulseForge::Project& Project, const PulseForge::AssetID& Asset, bool Redo, EditorDocumentManager& Documents);
 		[[nodiscard]] std::expected<void, std::string> ApplyGraphHistorySequence(

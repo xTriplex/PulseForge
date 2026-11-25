@@ -5722,7 +5722,8 @@ namespace
 		bool FinishActiveAssetEdit()
 		{
 			if (!FinishSceneEdit()) return false;
-			m_MaterialDrafts.FinalizePendingEdits(false);
+			if (m_Project) m_MaterialDrafts.FinalizePendingEdits(*m_Project, false, m_Documents);
+			else m_MaterialDrafts.FinalizePendingEdits(false);
 			return true;
 		}
 
@@ -9549,7 +9550,12 @@ namespace
 			m_MaterialDrafts.ClearProject(*m_Project);
 		}
 
-		void FinalizePendingMaterialEdits() { m_MaterialDrafts.FinalizePendingEdits(ImGui::IsAnyItemActive()); }
+		void FinalizePendingMaterialEdits()
+		{
+			if (m_Project)
+				m_MaterialDrafts.FinalizePendingEdits(*m_Project, ImGui::IsAnyItemActive(), m_Documents);
+			else m_MaterialDrafts.FinalizePendingEdits(ImGui::IsAnyItemActive());
+		}
 
 		bool ApplyMaterialHistoryStep(bool Redo)
 		{

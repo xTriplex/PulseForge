@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <optional>
 #include <new>
 #include <span>
@@ -70,6 +71,73 @@ namespace PulseForgeEditor
 			}
 		}
 
+		template<typename Estimate>
+		[[nodiscard]] bool RecordBounded(const Snapshot& State, size_t MaximumStates, size_t MaximumBytes,
+			size_t MaximumPreparationBytes, Estimate&& EstimateSnapshot)
+		{
+			return RecordBoundedSequence(std::span<const Snapshot>(&State, 1), MaximumStates, MaximumBytes,
+				MaximumPreparationBytes, std::forward<Estimate>(EstimateSnapshot));
+		}
+
+		template<typename Estimate>
+		[[nodiscard]] bool RecordBoundedSequence(std::span<const Snapshot> States, size_t MaximumStates,
+			size_t MaximumBytes, size_t MaximumPreparationBytes, Estimate&& EstimateSnapshot)
+		{
+			if (States.empty()) return true;
+			if (m_States.empty() || States.size() >= MaximumStates) return false;
+			try
+			{
+				const size_t ExistingBytes = GetRetainedBytes(EstimateSnapshot);
+				size_t InputBytes = 0;
+				for (const Snapshot& State : States)
+					if (!AddBytes(InputBytes, EstimateSnapshot(State))) return false;
+				if (ExistingBytes > MaximumPreparationBytes ||
+					InputBytes > MaximumPreparationBytes - ExistingBytes) return false;
+
+				const size_t RequiredStateCount = States.size() + 1;
+				const size_t StateStorageBytes = RequiredStateCount >
+					(std::numeric_limits<size_t>::max)() / sizeof(Snapshot)
+					? (std::numeric_limits<size_t>::max)() : RequiredStateCount * sizeof(Snapshot);
+				size_t RequiredBytes = StateStorageBytes;
+				if (!AddBytes(RequiredBytes, EstimateSnapshot(m_States[m_Cursor])) ||
+					!AddBytes(RequiredBytes, InputBytes) || RequiredBytes > MaximumBytes) return false;
+
+				// Keep every state in the submitted route. Only older history before the
+				// current baseline may be pruned to admit the complete sequence.
+				size_t RetainedStart = m_Cursor;
+				size_t RetainedCount = RequiredStateCount;
+				while (RetainedStart > 0 && RetainedCount < MaximumStates)
+				{
+					size_t PreviousBytes = sizeof(Snapshot);
+					if (!AddBytes(PreviousBytes, EstimateSnapshot(m_States[RetainedStart - 1]))) return false;
+					if (PreviousBytes > MaximumBytes - RequiredBytes) break;
+					RequiredBytes += PreviousBytes;
+					--RetainedStart;
+					++RetainedCount;
+				}
+
+				EditorSnapshotHistory Next;
+				Next.m_States.reserve(RetainedCount);
+				for (size_t Index = RetainedStart; Index <= m_Cursor; ++Index)
+					Next.m_States.push_back(m_States[Index]);
+				for (const Snapshot& State : States) Next.m_States.push_back(State);
+				Next.m_Cursor = Next.m_States.size() - 1;
+				if (m_SavedCursor && *m_SavedCursor >= RetainedStart && *m_SavedCursor <= m_Cursor)
+					Next.m_SavedCursor = *m_SavedCursor - RetainedStart;
+				else Next.m_SavedCursor.reset();
+
+				const size_t StagedBytes = Next.GetRetainedBytes(EstimateSnapshot);
+				const size_t PreparationBytes = MaximumPreparationBytes - ExistingBytes - InputBytes;
+				if (StagedBytes > MaximumBytes || StagedBytes > PreparationBytes) return false;
+				*this = std::move(Next);
+				return true;
+			}
+			catch (const std::bad_alloc&)
+			{
+				return false;
+			}
+		}
+
 		[[nodiscard]] bool Undo() noexcept
 		{
 			if (!CanUndo())
@@ -99,7 +167,26 @@ namespace PulseForgeEditor
 		[[nodiscard]] size_t GetStateCount() const noexcept { return m_States.size(); }
 		[[nodiscard]] const Snapshot& GetCurrent() const { return m_States.at(m_Cursor); }
 
+		template<typename Estimate>
+		[[nodiscard]] size_t GetRetainedBytes(Estimate&& EstimateSnapshot) const
+		{
+			size_t Total = 0;
+			if (m_States.capacity() > (std::numeric_limits<size_t>::max)() / sizeof(Snapshot))
+				return (std::numeric_limits<size_t>::max)();
+			Total = m_States.capacity() * sizeof(Snapshot);
+			for (const Snapshot& State : m_States)
+				if (!AddBytes(Total, EstimateSnapshot(State))) return (std::numeric_limits<size_t>::max)();
+			return Total;
+		}
+
 	private:
+		static bool AddBytes(size_t& Total, size_t Amount) noexcept
+		{
+			if (Amount > (std::numeric_limits<size_t>::max)() - Total) return false;
+			Total += Amount;
+			return true;
+		}
+
 		std::vector<Snapshot> m_States;
 		size_t m_Cursor = 0;
 		std::optional<size_t> m_SavedCursor = 0;

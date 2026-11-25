@@ -175,6 +175,12 @@ namespace PulseForgeEditor
 		Schema.ReplaceOccupiedInput = false;
 		Schema.RerouteTypes = { EditorGraphPinType::Float, EditorGraphPinType::Color, EditorGraphPinType::UV };
 		Schema.ReroutePolicyAware = true;
+		Schema.PinIdentityPolicy = [](PulseForge::UUID NodeID, std::string_view, std::string_view PinKey,
+			EditorGraphPinDirection Direction)
+		{
+			const uint8_t Slot = PinKey == "b" || PinKey == "metallic" ? 1 : PinKey == "roughness" ? 2 : 0;
+			return PulseForge::GetMaterialGraphPinID(NodeID, Direction == EditorGraphPinDirection::Output, Slot);
+		};
 		Schema.PinTypeCompatibilityPolicy = [](EditorGraphPinType Output, EditorGraphPinType Input)
 		{
 			return Output == Input || (Output == EditorGraphPinType::Float && Input == EditorGraphPinType::Color);

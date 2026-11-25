@@ -193,6 +193,8 @@ namespace PulseForgeEditor
 		bool HasPendingStart = false;
 		bool PointerInCanvasBackground = false;
 		bool ContextualSearchOpen = false;
+		bool SearchActive = false;
+		bool SearchOpenRequested = false;
 		bool SearchPlacementAwaitingPinAnchor = false;
 		bool ReleaseCommitRequested = false;
 		bool ReleaseCommitSucceeded = false;
@@ -203,6 +205,7 @@ namespace PulseForgeEditor
 		uintptr_t HoveredPin = 0;
 		uintptr_t HoveredNode = 0;
 		PulseForge::UUID SourcePin;
+		PulseForge::UUID SearchSourcePin;
 		EditorGraphVector3 SearchDropPoint;
 		EditorGraphScreenPoint SearchDropScreen;
 		EditorGraphCanvasRect FirstSearchResultBounds;
@@ -424,6 +427,7 @@ namespace PulseForgeEditor
 		void SetSchemaForTesting(EditorDocumentSession& Session, EditorGraphSchema Schema);
 		void SetCanvasSettingsForTesting(EditorDocumentSession& Session, std::string Settings);
 		void CapturePresentationForTesting(EditorDocumentSession& Session, bool Capture);
+		[[nodiscard]] EditorGraphCanvasRect GetCanvasScreenBoundsForTesting(const EditorDocumentSession& Session) const;
 		[[nodiscard]] std::vector<EditorGraphCanvasNodePresentation> GetPresentationForTesting(
 			EditorDocumentSession& Session);
 		[[nodiscard]] EditorGraphPinVisibilityPopupPresentation GetPinVisibilityPopupForTesting(

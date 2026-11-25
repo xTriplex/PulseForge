@@ -4,6 +4,7 @@
 #include "Editor/EditorSnapshotHistory.h"
 
 #include <cstdint>
+#include <cstddef>
 #include <expected>
 #include <optional>
 #include <span>
@@ -14,9 +15,19 @@
 
 namespace PulseForgeEditor
 {
+	struct EditorMaterialDraftHistoryLimits final
+	{
+		size_t MaximumStates = 129;
+		size_t MaximumBytes = 32 * 1024 * 1024;
+		size_t MaximumPreparationBytes = 128 * 1024 * 1024;
+	};
+
 	class EditorMaterialDraftStore final
 	{
 	public:
+		explicit EditorMaterialDraftStore(EditorMaterialDraftHistoryLimits HistoryLimits = {})
+			: m_HistoryLimits(HistoryLimits) {}
+
 		[[nodiscard]] bool ContainsDraft(std::string_view Key) const;
 		[[nodiscard]] PulseForge::MaterialAssetDesc* FindDraft(std::string_view Key);
 		[[nodiscard]] const PulseForge::MaterialAssetDesc* FindDraft(std::string_view Key) const;
@@ -33,6 +44,8 @@ namespace PulseForgeEditor
 		[[nodiscard]] bool CanUndo(std::string_view Key) const;
 		[[nodiscard]] bool CanRedo(std::string_view Key) const;
 		[[nodiscard]] uint64_t GetContentRevision(std::string_view Key) const noexcept;
+		[[nodiscard]] size_t GetHistoryStateCount(std::string_view Key) const noexcept;
+		[[nodiscard]] size_t GetHistoryRetainedBytes(std::string_view Key) const noexcept;
 		[[nodiscard]] bool BeginEdit(std::string_view Key, const PulseForge::MaterialAssetDesc& InitialState);
 		[[nodiscard]] std::expected<void, std::string> RecordSequence(
 			std::string_view Key, std::span<const PulseForge::MaterialAssetDesc> States);
@@ -61,6 +74,7 @@ namespace PulseForgeEditor
 		[[nodiscard]] Entry* FindEntry(std::string_view Key);
 		[[nodiscard]] const Entry* FindEntry(std::string_view Key) const;
 		[[nodiscard]] static bool KeyMatchesProject(std::string_view Key, std::string_view Prefix) noexcept;
+		EditorMaterialDraftHistoryLimits m_HistoryLimits;
 		std::unordered_map<std::string, Entry> m_Entries;
 	};
 } // namespace PulseForgeEditor

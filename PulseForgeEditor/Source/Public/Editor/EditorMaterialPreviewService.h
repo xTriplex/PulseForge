@@ -10,6 +10,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace PulseForge
@@ -22,6 +23,11 @@ namespace PulseForge
 namespace PulseForgeEditor
 {
 	class EditorTextureRegistry;
+
+	// Preview graph jobs share immutable compiler work within the active project asset generation.
+	// The recipe is a semantic compiler identity; document-specific values remain in each preview entry.
+	[[nodiscard]] PulseForge::AssetPreparationRequestIdentity MakeEditorMaterialPreviewCompileRequestIdentity(
+		const PulseForge::UUID& Project, uint64_t ProjectAssetGeneration, std::string_view RecipeFingerprint);
 
 	class EditorMaterialPreviewService final
 	{

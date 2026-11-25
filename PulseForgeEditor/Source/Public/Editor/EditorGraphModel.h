@@ -115,6 +115,10 @@ namespace PulseForgeEditor
 		// Schemas with custom policies must leave this empty until their policy declares routing transparency.
 		std::vector<EditorGraphPinType> RerouteTypes;
 		bool ReroutePolicyAware = false;
+		// Domains whose persisted pin identities are derived from node identity can provide the
+		// same policy for newly created nodes so staged gestures survive document re-adaptation.
+		std::function<PulseForge::UUID(PulseForge::UUID, std::string_view, std::string_view,
+			EditorGraphPinDirection)> PinIdentityPolicy;
 	};
 
 	struct EditorGraphPin

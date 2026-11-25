@@ -315,6 +315,8 @@ namespace
 		ImGuiKey GraphShortcutLatchedKey = ImGuiKey_None;
 		bool CapturePresentation = false;
 		std::vector<EditorGraphCanvasNodePresentation> Presentation;
+		EditorGraphCanvasRect CanvasScreenBounds;
+		std::unordered_map<PulseForge::UUID, EditorGraphScreenPoint, PulseForge::UUIDHash> PinScreenPositions;
 		bool EmbeddedTimeline = false;
 		EditorGraph EmbeddedPublishedGraph;
 		std::function<bool(std::span<const EditorGraph>, std::string&)> EmbeddedCommitHistory;
@@ -1171,11 +1173,9 @@ namespace PulseForgeEditor
 			for (const auto& Pin : Node.Pins)
 				if (Pin.PinID == PinID)
 				{
-					NodeEditor::SetCurrentEditor(State->Canvas);
-					const ImVec2 Screen = NodeEditor::CanvasToScreen(ImVec2(
-						static_cast<float>(Pin.Marker.Anchor.X), static_cast<float>(Pin.Marker.Anchor.Y)));
-					NodeEditor::SetCurrentEditor(nullptr);
-					return EditorGraphCanvasPoint{ Screen.x, Screen.y };
+					if (const auto Screen = State->PinScreenPositions.find(PinID);
+						Screen != State->PinScreenPositions.end())
+						return EditorGraphCanvasPoint{ Screen->second.X, Screen->second.Y };
 				}
 		return std::nullopt;
 	}
@@ -1392,7 +1392,15 @@ namespace PulseForgeEditor
 		{
 			State->CapturePresentation = Capture;
 			State->Presentation.clear();
+			State->CanvasScreenBounds = {};
 		}
+	}
+
+	EditorGraphCanvasRect EditorGraphDocumentEditor::GetCanvasScreenBoundsForTesting(
+		const EditorDocumentSession& Session) const
+	{
+		const auto* State = GetState(Session);
+		return State ? State->CanvasScreenBounds : EditorGraphCanvasRect{};
 	}
 
 	void EditorGraphDocumentEditor::SetCanvasSettingsForTesting(EditorDocumentSession& Session, std::string Settings)
@@ -1436,8 +1444,12 @@ namespace PulseForgeEditor
 		const auto* State = GetState(Session);
 		if (!State) return {};
 		auto Result = State->WireRoutePresentation;
-		Result.SearchActionTypeKeys.reserve(State->NodeSearch.Actions.size());
-		for (const auto& Action : State->NodeSearch.Actions) Result.SearchActionTypeKeys.push_back(Action.NodeTypeKey);
+		Result.SearchActive = State->NodeSearch.Active;
+		Result.SearchOpenRequested = State->NodeSearch.OpenRequested;
+		if (State->NodeSearch.SourcePin) Result.SearchSourcePin = *State->NodeSearch.SourcePin;
+		const auto Matches = SearchEditorGraphNodeActions(State->NodeSearch.Actions, State->NodeSearch.Search.data());
+		Result.SearchActionTypeKeys.reserve(Matches.size());
+		for (const auto& Action : Matches) Result.SearchActionTypeKeys.push_back(Action.NodeTypeKey);
 		return Result;
 	}
 
@@ -1629,7 +1641,11 @@ namespace PulseForgeEditor
 			ImGui::TextUnformatted("Graph document state is unavailable.");
 			return;
 		}
-		if (State->CapturePresentation) State->Presentation.clear();
+		if (State->CapturePresentation)
+		{
+			State->Presentation.clear();
+			State->PinScreenPositions.clear();
+		}
 		State->PinVisibilityPopupPresentation = {};
 		State->ReconnectPopupPresentation = {};
 		State->WireRoutePresentation = {};
@@ -2059,6 +2075,9 @@ namespace PulseForgeEditor
 
 		const ImVec2 CanvasScreenOrigin = ImGui::GetCursorScreenPos();
 		const ImVec2 CanvasScreenSize = ImGui::GetContentRegionAvail();
+		if (State->CapturePresentation)
+			State->CanvasScreenBounds = { { CanvasScreenOrigin.x, CanvasScreenOrigin.y },
+				{ CanvasScreenOrigin.x + CanvasScreenSize.x, CanvasScreenOrigin.y + CanvasScreenSize.y } };
 		const auto CapturedScreenPoint = EditorGraphScreenPoint{
 			ScreenMousePositionAtFrameStart.x, ScreenMousePositionAtFrameStart.y };
 		std::optional<CanvasMouseInputMask> CanvasInputMask;
@@ -2390,6 +2409,11 @@ namespace PulseForgeEditor
 						CurrentPinHitRegions.push_back({ Node.ID, Pin.ID,
 							{ HitMinimum.x, HitMinimum.y },
 							{ HitMaximum.x, HitMaximum.y } });
+						if (State->CapturePresentation)
+						{
+							const ImVec2 Screen = NodeEditor::CanvasToScreen(KnotCenter);
+						State->PinScreenPositions.insert_or_assign(Pin.ID, EditorGraphScreenPoint{ Screen.x, Screen.y });
+						}
 						const std::string Tooltip = std::string(DirectionLabel) + " · " + PinTypeLabel(Pin.Type) + " · " +
 							std::to_string(ConnectionCount(Pin.ID)) + " connection(s)";
 						if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", Tooltip.c_str());
@@ -2666,6 +2690,15 @@ namespace PulseForgeEditor
 					? NodeEditor::PinKind::Input : NodeEditor::PinKind::Output);
 				const auto Marker = DrawGraphPinMarker(Pin, Row.Connected, Tooltip);
 				NodeEditor::EndPin();
+				if (State->CapturePresentation)
+				{
+					const ImVec2 Minimum = NodeEditor::CanvasToScreen(ImVec2(
+						static_cast<float>(Marker.Minimum.X), static_cast<float>(Marker.Minimum.Y)));
+					const ImVec2 Maximum = NodeEditor::CanvasToScreen(ImVec2(
+						static_cast<float>(Marker.Maximum.X), static_cast<float>(Marker.Maximum.Y)));
+					State->PinScreenPositions.insert_or_assign(Pin.ID, EditorGraphScreenPoint{
+						(Minimum.x + Maximum.x) * 0.5f, (Minimum.y + Maximum.y) * 0.5f });
+				}
 				CurrentPinHitRegions.push_back({ Node.ID, Pin.ID,
 					{ Marker.Minimum.X, Marker.Minimum.Y },
 					{ Marker.Maximum.X, Marker.Maximum.Y } });
@@ -2676,6 +2709,8 @@ namespace PulseForgeEditor
 				PinPresentation.Direction = Pin.Direction;
 				PinPresentation.Connected = Row.Connected;
 				PinPresentation.Marker = Marker;
+				PinPresentation.HitBounds = EditorGraphCanvasRect{
+					{ Marker.Minimum.X, Marker.Minimum.Y }, { Marker.Maximum.X, Marker.Maximum.Y } };
 				if (IsInput)
 				{
 					const float AvailableLabelWidth = Row.ShowDefault
@@ -3596,12 +3631,41 @@ namespace PulseForgeEditor
 		if (NativeHitPin.Get() != 0)
 			if (const auto Identity = State->Identities.find(NativeHitPin.Get()); Identity != State->Identities.end())
 				CurrentCanvasHit.PinID = Identity->second;
+			const ImDrawList* CurrentDrawList = ImGui::GetWindowDrawList();
+			const bool PointerInsideCurrentClip = CurrentDrawList && !CurrentDrawList->_ClipRectStack.empty() &&
+				ScreenMousePositionAtFrameStart.x >= CurrentDrawList->_ClipRectStack.back().x &&
+				ScreenMousePositionAtFrameStart.y >= CurrentDrawList->_ClipRectStack.back().y &&
+				ScreenMousePositionAtFrameStart.x < CurrentDrawList->_ClipRectStack.back().z &&
+				ScreenMousePositionAtFrameStart.y < CurrentDrawList->_ClipRectStack.back().w;
+		if (State->PinMove && CurrentCanvasHit.PinID.IsNil() &&
+			PointerInsideCurrentClip &&
+			ScreenMousePositionAtFrameStart.x >= CanvasScreenOrigin.x &&
+			ScreenMousePositionAtFrameStart.y >= CanvasScreenOrigin.y &&
+			ScreenMousePositionAtFrameStart.x <= CanvasScreenOrigin.x + CanvasScreenSize.x &&
+			ScreenMousePositionAtFrameStart.y <= CanvasScreenOrigin.y + CanvasScreenSize.y)
+		{
+			for (auto Region = CurrentPinHitRegions.rbegin(); Region != CurrentPinHitRegions.rend(); ++Region)
+			{
+				const ImVec2 Minimum = NodeEditor::CanvasToScreen(ImVec2(
+					static_cast<float>(Region->Minimum.X), static_cast<float>(Region->Minimum.Y)));
+				const ImVec2 Maximum = NodeEditor::CanvasToScreen(ImVec2(
+					static_cast<float>(Region->Maximum.X), static_cast<float>(Region->Maximum.Y)));
+				if ((CurrentCanvasHit.NodeID.IsNil() || CurrentCanvasHit.NodeID == Region->NodeID) &&
+					ScreenMousePositionAtFrameStart.x >= Minimum.x && ScreenMousePositionAtFrameStart.x <= Maximum.x &&
+					ScreenMousePositionAtFrameStart.y >= Minimum.y && ScreenMousePositionAtFrameStart.y <= Maximum.y)
+				{
+					CurrentCanvasHit.NodeID = Region->NodeID;
+					CurrentCanvasHit.PinID = Region->PinID;
+					break;
+				}
+			}
+		}
 		const bool RouteStartClickOwnsHit = LeftClickedAtFrameStart && Focused && !Input.WantTextInput &&
 			!State->NodeSearch.Active && !State->PinVisibilityPopup && !State->ReconnectPopup &&
 			!State->PinMove && !State->SuppressCanvasInputUntilRelease && !State->NodeMoveTransaction &&
 			!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) &&
 			!Input.KeyCtrl && !Input.KeyAlt && !Input.KeyShift && !Input.KeySuper;
-		const bool RouteOwnsHitTest = State->WireRoute.has_value() || WireRouteKeyCandidate ||
+		const bool RouteOwnsHitTest = State->WireRoute.has_value() || State->PinMove.has_value() || WireRouteKeyCandidate ||
 			RouteStartClickOwnsHit || (LeftDownAtFrameStart && State->WireRouteStart.has_value());
 		PulseForge::UUID HoveredPinID;
 		uintptr_t HoveredNodeHandle = 0;

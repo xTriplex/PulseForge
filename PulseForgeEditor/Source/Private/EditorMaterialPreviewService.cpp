@@ -131,6 +131,12 @@ namespace PulseForgeEditor
 		}
 	};
 
+	PulseForge::AssetPreparationRequestIdentity MakeEditorMaterialPreviewCompileRequestIdentity(
+		const PulseForge::UUID& Project, uint64_t ProjectAssetGeneration, std::string_view RecipeFingerprint)
+	{
+		return { Project.ToString() + ":" + std::to_string(ProjectAssetGeneration), std::string(RecipeFingerprint) };
+	}
+
 	EditorMaterialPreviewService::EditorMaterialPreviewService()
 		: m_ToolchainPreparation(PulseForge::AssetPreparationServiceLimits{ .MaximumWorkers = 1 }),
 		  m_ToolchainIdentity(m_ToolchainPreparation)
@@ -422,9 +428,8 @@ namespace PulseForgeEditor
 				const auto CapturedToolchainIdentity = ActiveToolchainIdentity;
 				auto ArtifactStore = m_GraphArtifacts;
 				const std::string RequestRecipe = Preview->GraphCompileIdentity->RecipeFingerprint;
-				PulseForge::AssetPreparationRequestIdentity RequestIdentity;
-				RequestIdentity.SessionKey = Preview->Project.ToString() + ":" + std::to_string(m_AssetRevision);
-				RequestIdentity.RecipeKey = RequestRecipe;
+				PulseForge::AssetPreparationRequestIdentity RequestIdentity =
+					MakeEditorMaterialPreviewCompileRequestIdentity(Preview->Project, m_AssetRevision, RequestRecipe);
 				auto Requested = m_ToolchainPreparation.Request(std::move(RequestIdentity),
 					PulseForge::AssetPreparationPriority::Interactive, 96ull * 1024ull * 1024ull,
 					[Graph = std::move(Graph), CompileFingerprint, CapturedToolchainIdentity, ArtifactStore]

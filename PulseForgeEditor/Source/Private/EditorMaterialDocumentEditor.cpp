@@ -28,6 +28,18 @@ namespace PulseForgeEditor
 		std::string Error;
 	};
 
+	EditorGraphDocumentEditor* EditorMaterialDocumentEditorTestAccess::GraphCanvas(EditorDocumentSession& Session)
+	{
+		auto* const Current = dynamic_cast<EditorMaterialDocumentEditor::State*>(Session.EditorState.get());
+		return Current ? Current->SharedCanvas : nullptr;
+	}
+
+	EditorDocumentSession* EditorMaterialDocumentEditorTestAccess::EmbeddedGraphSession(EditorDocumentSession& Session)
+	{
+		auto* const Current = dynamic_cast<EditorMaterialDocumentEditor::State*>(Session.EditorState.get());
+		return Current ? Current->GraphSession.get() : nullptr;
+	}
+
 	uint64_t EditorMaterialDocumentEditorTestAccess::GraphCanvasDrawCount(const EditorDocumentSession& Session)
 	{
 		const auto* const Current = dynamic_cast<const EditorMaterialDocumentEditor::State*>(Session.EditorState.get());
@@ -257,6 +269,20 @@ namespace PulseForgeEditor
 							if (!Result)
 							{
 								Error = Result.error();
+								return false;
+							}
+							// Material pins are derived from stable node identity and source slots,
+							// not stored independently in MaterialGraphSource. Re-adapt the committed
+							// source now so the live canvas adopts those canonical pin IDs before it
+							// publishes the new embedded history base.
+							const PulseForge::MaterialAssetDesc* Updated = m_Drafts.FindDraft(*Project, Asset);
+							auto Canonical = Updated && Updated->Graph
+								? ToEditorMaterialGraph(*Updated->Graph)
+								: std::expected<EditorGraph, std::string>(std::unexpected("The committed Material graph is unavailable"));
+							if (!Canonical || !Current->GraphSession ||
+								!m_GraphCanvas->SetEmbeddedGraph(*Current->GraphSession, std::move(*Canonical)))
+							{
+								Error = Canonical ? "The Material canvas could not adopt the committed graph identity" : Canonical.error();
 								return false;
 							}
 							Current->AdaptedDraftRevision = m_Drafts.GetContentRevision(*Project, Asset);

@@ -1,7 +1,9 @@
 #include "TestEditorSupport.h"
+#include "EditorGraphDocumentEditorTestAccess.h"
 #include "Editor/EditorMaterialDraftController.h"
 #include "Editor/EditorMaterialGraphAdapter.h"
 #include "Editor/EditorMaterialPreviewPublication.h"
+#include "Editor/EditorMaterialPreviewService.h"
 #include "Editor/EditorAssetSelector.h"
 #include "Editor/EditorMaterialDetailsPanel.h"
 #include "Editor/EditorMaterialDocumentEditor.h"
@@ -18,9 +20,15 @@
 #include "Scene/SceneSerializer.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <fstream>
 #include <iterator>
+#include <limits>
+#include <mutex>
+#include <thread>
 #include "../PulseForge/Vendor/imgui/imgui_internal.h"
 
 #if defined(_WIN32)
@@ -30,6 +38,216 @@
 
 namespace
 {
+	using namespace std::chrono_literals;
+
+	class MaterialPreviewWorkGate final
+	{
+	public:
+		void EnterAndWait()
+		{
+			std::unique_lock Lock(m_Mutex);
+			m_Entered = true;
+			m_Changed.notify_all();
+			m_Changed.wait(Lock, [this] { return m_Released; });
+		}
+
+		bool WaitUntilEntered()
+		{
+			std::unique_lock Lock(m_Mutex);
+			return m_Changed.wait_for(Lock, 5s, [this] { return m_Entered; });
+		}
+
+		void Release()
+		{
+			{
+				std::lock_guard Lock(m_Mutex);
+				m_Released = true;
+			}
+			m_Changed.notify_all();
+		}
+
+		~MaterialPreviewWorkGate() { Release(); }
+
+	private:
+		std::mutex m_Mutex;
+		std::condition_variable m_Changed;
+		bool m_Entered = false;
+		bool m_Released = false;
+	};
+
+	bool WaitForMaterialPreviewStatus(const PulseForge::AssetPreparationService::Subscription& Subscription,
+		PulseForge::AssetPreparationStatus Status)
+	{
+		const auto Deadline = std::chrono::steady_clock::now() + 5s;
+		while (std::chrono::steady_clock::now() < Deadline)
+		{
+			if (Subscription.Poll().Status == Status) return true;
+			std::this_thread::yield();
+		}
+		return Subscription.Poll().Status == Status;
+	}
+
+	void TestMaterialPreviewRequestScheduling(TestRunner& Tests)
+	{
+		using namespace PulseForge;
+		AssetPreparationService Service({ .MaximumWorkers = 1, .MaximumOutstandingJobs = 3,
+			.MaximumSubscribers = 8, .MaximumReservedWorkingBytes = 64, .MaximumCompletedPayloadBytes = 64 });
+		const PulseForge::UUID ProjectA(0x100, 0x201);
+		const PulseForge::UUID ProjectB(0x100, 0x202);
+		const auto IdentityA = PulseForgeEditor::MakeEditorMaterialPreviewCompileRequestIdentity(ProjectA, 7, "recipe-a");
+		const auto SameRecipeOtherDocument = PulseForgeEditor::MakeEditorMaterialPreviewCompileRequestIdentity(
+			ProjectA, 7, "recipe-a");
+		PF_CHECK(Tests, IdentityA == SameRecipeOtherDocument);
+
+		MaterialPreviewWorkGate SharedGate;
+		std::atomic_size_t SharedProcessorCalls = 0;
+		PulseForgeEditor::EditorMaterialPreviewCompileState FirstDocumentState;
+		PulseForgeEditor::EditorMaterialPreviewCompileState SecondDocumentState;
+		PF_CHECK(Tests, FirstDocumentState.Request(101) && SecondDocumentState.Request(101));
+		auto FirstDocument = Service.Request(IdentityA, AssetPreparationPriority::Interactive, 8,
+			[&](std::stop_token)
+			{
+				++SharedProcessorCalls;
+				SharedGate.EnterAndWait();
+				return std::expected<AssetPreparationService::CpuPayload, AssetPreparationError>(
+					MakeAssetPreparationValue(uint64_t{ 0xabc }, sizeof(uint64_t)));
+			});
+		PF_CHECK(Tests, FirstDocument.has_value());
+		if (!FirstDocument) return;
+		PF_CHECK(Tests, SharedGate.WaitUntilEntered());
+		auto SecondDocument = Service.Request(SameRecipeOtherDocument, AssetPreparationPriority::Interactive, 8,
+			[&](std::stop_token)
+			{
+				++SharedProcessorCalls;
+				return std::expected<AssetPreparationService::CpuPayload, AssetPreparationError>(
+					MakeAssetPreparationValue(uint64_t{ 0xdef }, sizeof(uint64_t)));
+			});
+		PF_CHECK(Tests, SecondDocument.has_value());
+		if (!SecondDocument) return;
+		FirstDocument->Cancel();
+		PF_CHECK(Tests, FirstDocument->Poll().Status == AssetPreparationStatus::Cancelled);
+		PF_CHECK(Tests, FirstDocumentState.Request(102)); // A rapid edit supersedes this document's earlier recipe.
+		SharedGate.Release();
+		PF_CHECK(Tests, WaitForMaterialPreviewStatus(*SecondDocument, AssetPreparationStatus::CpuReady));
+		const auto SharedResult = SecondDocument->Poll();
+		PF_CHECK(Tests, SharedResult.CpuPayload && SharedProcessorCalls.load() == 1);
+		PF_CHECK(Tests, !FirstDocumentState.Complete(101, true) && SecondDocumentState.Complete(101, true));
+		const auto SharedStats = Service.GetStats();
+		PF_CHECK(Tests, SharedStats.HighWaterActiveJobs == 1 && SharedStats.HighWaterSubscribers >= 2);
+		SecondDocument->Cancel();
+
+		// Superseding a held compile cancels its subscription without joining the worker. A newer recipe is
+		// admitted through the same bounded service, and the old late result cannot complete current state.
+		MaterialPreviewWorkGate StaleGate;
+		std::atomic_size_t RapidEditCalls = 0;
+		PulseForgeEditor::EditorMaterialPreviewCompileState RapidEditState;
+		PF_CHECK(Tests, RapidEditState.Request(201));
+		auto StaleRequest = Service.Request(
+			PulseForgeEditor::MakeEditorMaterialPreviewCompileRequestIdentity(ProjectA, 7, "recipe-stale"),
+			AssetPreparationPriority::Interactive, 8,
+			[&](std::stop_token)
+			{
+				++RapidEditCalls;
+				StaleGate.EnterAndWait();
+				return std::expected<AssetPreparationService::CpuPayload, AssetPreparationError>(
+					MakeAssetPreparationValue(uint64_t{ 1 }, sizeof(uint64_t)));
+			});
+		PF_CHECK(Tests, StaleRequest.has_value());
+		if (!StaleRequest) return;
+		PF_CHECK(Tests, StaleGate.WaitUntilEntered());
+		PF_CHECK(Tests, RapidEditState.Request(202));
+		StaleRequest->Cancel();
+		auto CurrentRequest = Service.Request(
+			PulseForgeEditor::MakeEditorMaterialPreviewCompileRequestIdentity(ProjectA, 7, "recipe-current"),
+			AssetPreparationPriority::Interactive, 8,
+			[&](std::stop_token)
+			{
+				++RapidEditCalls;
+				return std::expected<AssetPreparationService::CpuPayload, AssetPreparationError>(
+					MakeAssetPreparationValue(uint64_t{ 2 }, sizeof(uint64_t)));
+			});
+		PF_CHECK(Tests, CurrentRequest.has_value());
+		if (!CurrentRequest) return;
+		StaleGate.Release();
+		PF_CHECK(Tests, WaitForMaterialPreviewStatus(*CurrentRequest, AssetPreparationStatus::CpuReady));
+		PF_CHECK(Tests, StaleRequest->Poll().Status == AssetPreparationStatus::Cancelled &&
+			!RapidEditState.Complete(201, true) && RapidEditState.Complete(202, true) && RapidEditState.IsCurrent(202) &&
+			RapidEditCalls.load() == 2);
+		CurrentRequest->Cancel();
+
+		// A project asset-generation change and another project are distinct scopes even with identical recipe text.
+		const auto NewGeneration = PulseForgeEditor::MakeEditorMaterialPreviewCompileRequestIdentity(ProjectA, 8, "recipe-shared");
+		const auto NewProject = PulseForgeEditor::MakeEditorMaterialPreviewCompileRequestIdentity(ProjectB, 7, "recipe-shared");
+		PF_CHECK(Tests, NewGeneration != IdentityA && NewProject != NewGeneration);
+		MaterialPreviewWorkGate ProjectGate;
+		std::atomic_size_t ProjectProcessorCalls = 0;
+		auto ProjectGenerationRequest = Service.Request(NewGeneration, AssetPreparationPriority::Interactive, 8,
+			[&](std::stop_token)
+			{
+				++ProjectProcessorCalls;
+				ProjectGate.EnterAndWait();
+				return std::expected<AssetPreparationService::CpuPayload, AssetPreparationError>(
+					MakeAssetPreparationValue(uint64_t{ 3 }, sizeof(uint64_t)));
+			});
+		PF_CHECK(Tests, ProjectGenerationRequest.has_value());
+		if (!ProjectGenerationRequest) return;
+		PF_CHECK(Tests, ProjectGate.WaitUntilEntered());
+		auto OtherProjectRequest = Service.Request(NewProject, AssetPreparationPriority::Interactive, 8,
+			[&](std::stop_token)
+			{
+				++ProjectProcessorCalls;
+				return std::expected<AssetPreparationService::CpuPayload, AssetPreparationError>(
+					MakeAssetPreparationValue(uint64_t{ 4 }, sizeof(uint64_t)));
+			});
+		PF_CHECK(Tests, OtherProjectRequest.has_value());
+		if (!OtherProjectRequest) return;
+		auto ThirdQueued = Service.Request(
+			PulseForgeEditor::MakeEditorMaterialPreviewCompileRequestIdentity(ProjectB, 7, "recipe-third"),
+			AssetPreparationPriority::Normal, 8, [&](std::stop_token)
+			{
+				++ProjectProcessorCalls;
+				return std::expected<AssetPreparationService::CpuPayload, AssetPreparationError>(
+					MakeAssetPreparationValue(uint64_t{ 5 }, sizeof(uint64_t)));
+			});
+		auto BeyondQueue = Service.Request(
+			PulseForgeEditor::MakeEditorMaterialPreviewCompileRequestIdentity(ProjectB, 7, "recipe-overflow"),
+			AssetPreparationPriority::Normal, 8, [](std::stop_token)
+			{
+				return std::expected<AssetPreparationService::CpuPayload, AssetPreparationError>(
+					MakeAssetPreparationValue(uint64_t{ 6 }, sizeof(uint64_t)));
+			});
+		PF_CHECK(Tests, ThirdQueued.has_value() && !BeyondQueue &&
+			BeyondQueue.error().Code == AssetPreparationErrorCode::QueueFull);
+		const auto BoundedStats = Service.GetStats();
+		PF_CHECK(Tests, BoundedStats.ActiveJobs <= 1 && BoundedStats.HighWaterActiveJobs <= 1 &&
+			BoundedStats.HighWaterOutstandingJobs <= 3);
+		ProjectGate.Release();
+		const bool FirstProjectReady = WaitForMaterialPreviewStatus(*ProjectGenerationRequest, AssetPreparationStatus::CpuReady);
+		const bool SecondProjectReady = WaitForMaterialPreviewStatus(*OtherProjectRequest, AssetPreparationStatus::CpuReady);
+		const bool ThirdProjectReady = ThirdQueued && WaitForMaterialPreviewStatus(*ThirdQueued, AssetPreparationStatus::CpuReady);
+		if (!FirstProjectReady || !SecondProjectReady || !ThirdProjectReady || ProjectProcessorCalls.load() != 3)
+			std::cerr << "Material preview scheduling statuses: " << static_cast<int>(ProjectGenerationRequest->Poll().Status) << ", "
+				<< static_cast<int>(OtherProjectRequest->Poll().Status) << ", "
+				<< (ThirdQueued ? static_cast<int>(ThirdQueued->Poll().Status) : -1) << ", calls=" << ProjectProcessorCalls.load() << "\n";
+		PF_CHECK(Tests, FirstProjectReady && SecondProjectReady && ThirdProjectReady && ProjectProcessorCalls.load() == 3);
+		ProjectGenerationRequest->Cancel();
+		OtherProjectRequest->Cancel();
+		if (ThirdQueued) ThirdQueued->Cancel();
+		Service.Shutdown();
+	}
+
+	std::string MaterialGraphTestClipboard;
+
+	const char* GetMaterialGraphTestClipboard(ImGuiContext*)
+	{
+		return MaterialGraphTestClipboard.c_str();
+	}
+
+	void SetMaterialGraphTestClipboard(ImGuiContext*, const char* Text)
+	{
+		MaterialGraphTestClipboard = Text ? Text : "";
+	}
+
 	void TestSavedMaterialGraphAdapterRoundTrip(TestRunner& Tests)
 	{
 		using namespace PulseForge;
@@ -411,6 +629,7 @@ namespace
 	void TestMaterialDraftController(TestRunner& Tests)
 	{
 		using namespace PulseForge;
+		TestMaterialPreviewRequestScheduling(Tests);
 		{
 			PulseForgeEditor::EditorMaterialPreviewCompileState Compilation;
 			PF_CHECK(Tests, Compilation.Request(41) && Compilation.IsPending(41));
@@ -553,6 +772,139 @@ namespace
 			PF_CHECK(Tests, ReloadRevision != RedoRevision &&
 				!Publication.PublishCandidate(FingerprintC, 1, 1, RedoRevision, ReloadRevision, true, true, 1));
 		}
+		{
+			using namespace PulseForge;
+			PulseForgeEditor::EditorMaterialDraftStore Drafts;
+			constexpr std::string_view Key = "project:material-route-admission";
+			MaterialAssetDesc Initial;
+			Initial.RoughnessFactor = 0.2f;
+			Drafts.PutDraft(std::string(Key), Initial);
+			Drafts.MarkSaved(Key);
+			std::vector<MaterialAssetDesc> RouteStates;
+			RouteStates.reserve(PulseForgeEditor::EditorGraphCommandHistory::MaximumSnapshots);
+			for (size_t Step = 0; Step < PulseForgeEditor::EditorGraphCommandHistory::MaximumSnapshots; ++Step)
+			{
+				auto State = Initial;
+				State.RoughnessFactor = static_cast<float>(Step + 1) / 129.0f;
+				RouteStates.push_back(std::move(State));
+			}
+			const auto FullRoute = Drafts.RecordSequence(Key, RouteStates);
+			PF_CHECK(Tests, FullRoute && Drafts.GetHistoryStateCount(Key) == 129 &&
+				Drafts.GetHistoryRetainedBytes(Key) <= 32 * 1024 * 1024 && Drafts.IsDirty(Key));
+			for (size_t Step = 0; Step < PulseForgeEditor::EditorGraphCommandHistory::MaximumSnapshots; ++Step)
+				PF_CHECK(Tests, Drafts.ApplyHistoryStep(Key, false).value_or(false));
+			PF_CHECK(Tests, Drafts.FindDraft(Key)->RoughnessFactor == Initial.RoughnessFactor && !Drafts.IsDirty(Key));
+			for (size_t Step = 0; Step < PulseForgeEditor::EditorGraphCommandHistory::MaximumSnapshots; ++Step)
+				PF_CHECK(Tests, Drafts.ApplyHistoryStep(Key, true).value_or(false));
+			PF_CHECK(Tests, Drafts.FindDraft(Key)->RoughnessFactor == RouteStates.back().RoughnessFactor && Drafts.IsDirty(Key));
+			const auto BeforeTooManySteps = *Drafts.FindDraft(Key);
+			const uint64_t BeforeTooManyRevision = Drafts.GetContentRevision(Key);
+			const size_t BeforeTooManyStates = Drafts.GetHistoryStateCount(Key);
+			const size_t BeforeTooManyBytes = Drafts.GetHistoryRetainedBytes(Key);
+			RouteStates.push_back(RouteStates.back());
+			const auto TooManySteps = Drafts.RecordSequence(Key, RouteStates);
+			PF_CHECK(Tests, !TooManySteps && Drafts.FindDraft(Key)->RoughnessFactor == BeforeTooManySteps.RoughnessFactor &&
+				Drafts.GetContentRevision(Key) == BeforeTooManyRevision && Drafts.GetHistoryStateCount(Key) == BeforeTooManyStates &&
+				Drafts.GetHistoryRetainedBytes(Key) == BeforeTooManyBytes);
+		}
+		{
+			using namespace PulseForge;
+			PulseForgeEditor::EditorMaterialDraftHistoryLimits Limits;
+			Limits.MaximumStates = 129;
+			Limits.MaximumBytes = 32 * 1024;
+			Limits.MaximumPreparationBytes = 256 * 1024;
+			PulseForgeEditor::EditorMaterialDraftStore Drafts(Limits);
+			constexpr std::string_view Key = "project:material-history-byte-admission";
+			MaterialAssetDesc Initial;
+			MaterialGraphSource Graph;
+			Graph.GraphID = PulseForge::UUID(570, 1);
+			for (uint64_t Index = 0; Index < 32; ++Index)
+			{
+				MaterialGraphNode Parameter;
+				Parameter.ID = PulseForge::UUID(570, Index + 2);
+				Parameter.Kind = MaterialGraphNodeKind::FloatParameter;
+				Parameter.ParameterName = "Parameter" + std::to_string(Index) + std::string(45, 'A');
+				Graph.Nodes.push_back(std::move(Parameter));
+			}
+			MaterialGraphNode Output;
+			Output.ID = PulseForge::UUID(570, 80);
+			Output.Kind = MaterialGraphNodeKind::PbrOutput;
+			Graph.Nodes.push_back(Output);
+			Initial.Graph = Graph;
+			Drafts.PutDraft(std::string(Key), Initial);
+			Drafts.MarkSaved(Key);
+			std::vector<MaterialAssetDesc> AcceptedStates;
+			for (size_t Step = 0; Step < 2; ++Step)
+			{
+				auto State = Initial;
+				State.Graph->Nodes.front().Value = static_cast<float>(Step + 1);
+				AcceptedStates.push_back(std::move(State));
+			}
+			const auto Accepted = Drafts.RecordSequence(Key, AcceptedStates);
+			PF_CHECK(Tests, Accepted && Drafts.GetHistoryStateCount(Key) == 3 &&
+				Drafts.GetHistoryRetainedBytes(Key) <= Limits.MaximumBytes);
+			const MaterialAssetDesc BeforeBudgetFailure = *Drafts.FindDraft(Key);
+			const uint64_t BeforeBudgetRevision = Drafts.GetContentRevision(Key);
+			const size_t BeforeBudgetStates = Drafts.GetHistoryStateCount(Key);
+			const size_t BeforeBudgetBytes = Drafts.GetHistoryRetainedBytes(Key);
+			std::vector<MaterialAssetDesc> OversizedStates;
+			for (size_t Step = 0; Step < 10; ++Step)
+			{
+				auto State = Initial;
+				State.Graph->Nodes.front().Value = static_cast<float>(Step + 10);
+				OversizedStates.push_back(std::move(State));
+			}
+			const auto Rejected = Drafts.RecordSequence(Key, OversizedStates);
+			PF_CHECK(Tests, !Rejected && Rejected.error().find("history budget") != std::string::npos &&
+				Drafts.FindDraft(Key)->Graph == BeforeBudgetFailure.Graph &&
+				Drafts.GetContentRevision(Key) == BeforeBudgetRevision &&
+				Drafts.GetHistoryStateCount(Key) == BeforeBudgetStates &&
+				Drafts.GetHistoryRetainedBytes(Key) == BeforeBudgetBytes && Drafts.IsDirty(Key));
+			PF_CHECK(Tests, Drafts.ApplyHistoryStep(Key, false).value_or(false) &&
+				Drafts.FindDraft(Key)->Graph == AcceptedStates.front().Graph);
+			PF_CHECK(Tests, Drafts.ApplyHistoryStep(Key, false).value_or(false) &&
+				Drafts.FindDraft(Key)->Graph == Initial.Graph && !Drafts.IsDirty(Key));
+		}
+		{
+			using namespace PulseForge;
+			PulseForgeEditor::EditorMaterialDraftHistoryLimits Limits;
+			Limits.MaximumStates = 129;
+			Limits.MaximumBytes = 1024 * 1024;
+			Limits.MaximumPreparationBytes = 16 * 1024;
+			PulseForgeEditor::EditorMaterialDraftStore Drafts(Limits);
+			constexpr std::string_view Key = "project:material-history-preparation-budget";
+			MaterialAssetDesc Initial;
+			MaterialGraphSource Graph;
+			Graph.GraphID = PulseForge::UUID(571, 1);
+			for (uint64_t Index = 0; Index < 8; ++Index)
+			{
+				MaterialGraphNode Parameter;
+				Parameter.ID = PulseForge::UUID(571, Index + 2);
+				Parameter.Kind = MaterialGraphNodeKind::FloatParameter;
+				Parameter.ParameterName = "Stage" + std::to_string(Index) + std::string(1024, 'P');
+				Graph.Nodes.push_back(std::move(Parameter));
+			}
+			Initial.Graph = Graph;
+			Drafts.PutDraft(std::string(Key), Initial);
+			Drafts.MarkSaved(Key);
+			std::vector<MaterialAssetDesc> RouteStates;
+			for (size_t Step = 0; Step < 2; ++Step)
+			{
+				auto State = Initial;
+				State.Graph->Nodes.front().Value = static_cast<float>(Step + 1);
+				RouteStates.push_back(std::move(State));
+			}
+			const auto BeforePreparationFailure = *Drafts.FindDraft(Key);
+			const uint64_t BeforePreparationRevision = Drafts.GetContentRevision(Key);
+			const size_t BeforePreparationBytes = Drafts.GetHistoryRetainedBytes(Key);
+			const auto Rejected = Drafts.RecordSequence(Key, RouteStates);
+			PF_CHECK(Tests, !Rejected && Rejected.error().find("history budget") != std::string::npos &&
+				Drafts.FindDraft(Key)->Graph == BeforePreparationFailure.Graph &&
+				Drafts.GetContentRevision(Key) == BeforePreparationRevision &&
+				Drafts.GetHistoryStateCount(Key) == 1 &&
+				Drafts.GetHistoryRetainedBytes(Key) == BeforePreparationBytes && !Drafts.IsDirty(Key) &&
+				!Drafts.CanUndo(Key));
+		}
 		const auto Identifier = PulseForge::UUID::Generate();
 		PF_CHECK(Tests, Identifier.has_value());
 		if (!Identifier) return;
@@ -682,6 +1034,29 @@ namespace
 		PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID) != nullptr);
 		PF_CHECK(Tests, !Drafts.IsDirty(ProjectValue, Material->ID));
 		{
+			const MaterialAssetDesc SavedBaseline = *Drafts.FindDraft(ProjectValue, Material->ID);
+			const auto SavedBaselineBytes = MaterialAssetSerializer::Serialize(SavedBaseline);
+			PF_CHECK(Tests, SavedBaselineBytes.has_value());
+			const uint64_t BaselineContentRevision = Drafts.GetContentRevision(ProjectValue, Material->ID);
+			PF_CHECK(Tests, Drafts.BeginEdit(ProjectValue, Material->ID, SavedBaseline));
+			MaterialGraphSource OversizedGraph;
+			OversizedGraph.GraphID = PulseForge::UUID(570, 900);
+			MaterialGraphNode OversizedParameter;
+			OversizedParameter.ID = PulseForge::UUID(570, 901);
+			OversizedParameter.Kind = MaterialGraphNodeKind::FloatParameter;
+			OversizedParameter.ParameterName.assign(33 * 1024 * 1024, 'P');
+			OversizedGraph.Nodes.push_back(std::move(OversizedParameter));
+			Drafts.FindDraft(ProjectValue, Material->ID)->Graph = std::move(OversizedGraph);
+			PF_CHECK(Tests, Documents.MarkEdited(Identity));
+			Drafts.FinalizePendingEdits(ProjectValue, false, Documents);
+			const auto* RejectedPropertyEdit = Drafts.FindError(ProjectValue, Material->ID);
+			const auto RestoredBytes = MaterialAssetSerializer::Serialize(*Drafts.FindDraft(ProjectValue, Material->ID));
+			PF_CHECK(Tests, SavedBaselineBytes && RestoredBytes && *RestoredBytes == *SavedBaselineBytes &&
+				Drafts.GetContentRevision(ProjectValue, Material->ID) > BaselineContentRevision &&
+				!Drafts.IsDirty(ProjectValue, Material->ID) && !MaterialSession->IsDirty() && !Drafts.CanUndo(ProjectValue, Material->ID) &&
+				RejectedPropertyEdit && RejectedPropertyEdit->find("bounded history budget") != std::string::npos);
+		}
+		{
 			auto* FixedDraft = Drafts.FindDraft(ProjectValue, Material->ID);
 			const MaterialAssetDesc BeforeConversion = *FixedDraft;
 			const auto Converted = PulseForgeEditor::EditorMaterialDraftController::ConvertFixedMaterialToGraph(*FixedDraft);
@@ -707,12 +1082,15 @@ namespace
 			{ PulseForge::UUID(20, 2), PulseForge::MaterialGraphNodeKind::ColorConstant, 0.0f, {}, 80.0, 80.0 },
 			{ PulseForge::UUID(20, 5), PulseForge::MaterialGraphNodeKind::PbrOutput, 0.0f, {}, 440.0, 80.0 },
 			{ PulseForge::UUID(20, 6), PulseForge::MaterialGraphNodeKind::FloatConstant, 0.0f, {}, 80.0, 180.0 },
-			{ PulseForge::UUID(20, 7), PulseForge::MaterialGraphNodeKind::FloatConstant, 0.0f, {}, 80.0, 0.0 }
+			{ PulseForge::UUID(20, 7), PulseForge::MaterialGraphNodeKind::FloatConstant, 0.0f, {}, 80.0, 0.0 },
+			{ PulseForge::UUID(20, 8), PulseForge::MaterialGraphNodeKind::Add, 0.0f, {}, 320.0, 340.0 }
 		};
 		Graph.Nodes.front().Color = { 0.2f, 0.3f, 0.4f };
 		Graph.Connections = {
 			{ PulseForge::UUID(21, 3), PulseForge::UUID(20, 2), PulseForge::UUID(20, 5), 0 },
-			{ PulseForge::UUID(21, 4), PulseForge::UUID(20, 6), PulseForge::UUID(20, 5), 1 }
+			{ PulseForge::UUID(21, 4), PulseForge::UUID(20, 6), PulseForge::UUID(20, 5), 1 },
+			{ PulseForge::UUID(21, 5), PulseForge::UUID(20, 7), PulseForge::UUID(20, 8), 0 },
+			{ PulseForge::UUID(21, 6), PulseForge::UUID(20, 6), PulseForge::UUID(20, 8), 1 }
 		};
 		const auto BeforeGraph = *Drafts.FindDraft(ProjectValue, Material->ID);
 		const bool GraphEditStarted = Drafts.BeginEdit(ProjectValue, Material->ID, BeforeGraph);
@@ -753,7 +1131,8 @@ namespace
 				IO.ConfigInputTrickleEventQueue = false;
 				bool SyntheticMouseDown = false;
 				const auto DrawFrame = [&](std::optional<std::array<float, 2>> Pointer = std::nullopt,
-					std::optional<bool> LeftDown = std::nullopt, bool Escape = false)
+					std::optional<bool> LeftDown = std::nullopt, bool Escape = false, bool Control = false,
+					bool RightDown = false, bool RDown = false, ImGuiKey Key = ImGuiKey_None, bool KeyDown = false)
 				{
 					if (Pointer) IO.AddMousePosEvent((*Pointer)[0], (*Pointer)[1]);
 					if (LeftDown)
@@ -761,13 +1140,28 @@ namespace
 						IO.AddMouseButtonEvent(ImGuiMouseButton_Left, *LeftDown);
 						SyntheticMouseDown = *LeftDown;
 					}
+					IO.AddMouseButtonEvent(ImGuiMouseButton_Right, RightDown);
+					IO.AddKeyEvent(ImGuiMod_Ctrl, Control);
+					IO.AddKeyEvent(ImGuiKey_R, RDown);
+					if (Key != ImGuiKey_None) IO.AddKeyEvent(Key, KeyDown);
 					IO.AddKeyEvent(ImGuiKey_Escape, Escape);
 					ImGui::NewFrame();
 					if (Pointer) IO.MousePos = ImVec2((*Pointer)[0], (*Pointer)[1]);
 					IO.MouseDown[ImGuiMouseButton_Left] = SyntheticMouseDown;
+					IO.MouseDown[ImGuiMouseButton_Right] = RightDown;
+					IO.KeyCtrl = Control;
 					auto* EscapeKey = ImGui::GetKeyData(ImGuiKey_Escape);
 					EscapeKey->Down = Escape;
 					EscapeKey->DownDuration = Escape ? 0.0f : -1.0f;
+					auto* RKey = ImGui::GetKeyData(ImGuiKey_R);
+					RKey->Down = RDown;
+					RKey->DownDuration = RDown ? 0.0f : -1.0f;
+					if (Key != ImGuiKey_None)
+					{
+						auto* Data = ImGui::GetKeyData(Key);
+						Data->Down = KeyDown;
+						Data->DownDuration = KeyDown ? 0.0f : -1.0f;
+					}
 					if (Escape) PF_CHECK(Tests, ImGui::IsKeyPressed(ImGuiKey_Escape));
 					ImGui::SetNextWindowFocus();
 					ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
@@ -826,6 +1220,12 @@ namespace
 					const auto Drag = [&](const std::array<float, 2>& Start, const std::array<float, 2>& End,
 						bool CancelAtEnd = false)
 					{
+						const auto* const BeforeDragDraft = Drafts.FindDraft(ProjectValue, Material->ID);
+						const MaterialGraphSource BeforeDragGraph = BeforeDragDraft && BeforeDragDraft->Graph
+							? *BeforeDragDraft->Graph : MaterialGraphSource{};
+						const uint64_t BeforeDragRevision = Drafts.GetContentRevision(ProjectValue, Material->ID);
+						const bool BeforeDragDirty = Drafts.IsDirty(ProjectValue, Material->ID);
+						const bool BeforeDragCanUndo = Drafts.CanUndo(ProjectValue, Material->ID);
 						DrawFrame(Start);
 						const auto StartHover = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::GetEmbeddedHoveredPin(*MaterialSession);
 						DrawFrame(Start, true);
@@ -840,10 +1240,11 @@ namespace
 							for (int Frame = 0; Frame < 12; ++Frame)
 							{
 								DrawFrame(End);
-								PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == InitialCanvasGraph &&
-									Drafts.GetContentRevision(ProjectValue, Material->ID) == InitialDraftRevision &&
-									!Drafts.IsDirty(ProjectValue, Material->ID) &&
-									Drafts.CanUndo(ProjectValue, Material->ID) == InitialCanUndo);
+								const auto* const CurrentDraft = Drafts.FindDraft(ProjectValue, Material->ID);
+								PF_CHECK(Tests, CurrentDraft && CurrentDraft->Graph == BeforeDragGraph &&
+									Drafts.GetContentRevision(ProjectValue, Material->ID) == BeforeDragRevision &&
+									Drafts.IsDirty(ProjectValue, Material->ID) == BeforeDragDirty &&
+									Drafts.CanUndo(ProjectValue, Material->ID) == BeforeDragCanUndo);
 							}
 						}
 						DrawFrame(End, false);
@@ -885,13 +1286,119 @@ namespace
 					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == BeforeRejectedDrags &&
 						Drafts.GetContentRevision(ProjectValue, Material->ID) == InitialDraftRevision &&
 						!Drafts.IsDirty(ProjectValue, Material->ID) && Drafts.CanUndo(ProjectValue, Material->ID) == InitialCanUndo);
+					auto* const MaterialCanvas = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::GraphCanvas(*MaterialSession);
+					auto* const MaterialGraphSession = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::EmbeddedGraphSession(*MaterialSession);
+					PF_CHECK(Tests, MaterialCanvas && MaterialGraphSession);
+					if (MaterialCanvas && MaterialGraphSession)
+					{
+						const auto CheckPrimaryAdapterPublication = [&]
+						{
+							const auto Adapted = PulseForgeEditor::FromEditorMaterialGraph(
+								PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetGraph(
+									*MaterialCanvas, *MaterialGraphSession));
+							const auto* Draft = Drafts.FindDraft(ProjectValue, Material->ID);
+							PF_CHECK(Tests, Adapted.has_value() && Draft && Draft->Graph && *Adapted == *Draft->Graph);
+						};
+						const auto BeforeInputMove = *Drafts.FindDraft(ProjectValue, Material->ID)->Graph;
+						const auto InputSource = CurrentPinScreenPosition(PulseForge::UUID(20, 5), false, 1);
+						const auto InputTarget = CurrentPinScreenPosition(PulseForge::UUID(20, 5), false, 2);
+						PF_CHECK(Tests, InputSource && InputTarget);
+						if (InputSource && InputTarget)
+						{
+							DrawFrame(std::array<float, 2>{ -1000.0f, -1000.0f }, false);
+							DrawFrame(std::array<float, 2>{ (*InputSource)[0] + 1.0f, (*InputSource)[1] }, true, false, true);
+						const auto MoveStart = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetPinMove(
+							*MaterialCanvas, *MaterialGraphSession);
+							PF_CHECK(Tests, MoveStart.Active && MoveStart.CtrlDrag && MoveStart.Direction ==
+								PulseForgeEditor::EditorGraphPinDirection::Input && MoveStart.MovingConnectionCount == 1);
+						PF_CHECK(Tests, MoveStart.SourcePin == PulseForge::GetMaterialGraphPinID(
+							PulseForge::UUID(20, 5), false, 1));
+							if (MoveStart.Active)
+							{
+								DrawFrame(std::array<float, 2>{ (*InputSource)[0] + 1.0f, (*InputSource)[1] }, true);
+								const auto ActiveInputTarget = CurrentPinScreenPosition(PulseForge::UUID(20, 5), false, 2);
+								PF_CHECK(Tests, ActiveInputTarget.has_value());
+								if (!ActiveInputTarget)
+								{
+									DrawFrame(std::array<float, 2>{ (*InputSource)[0] + 1.0f, (*InputSource)[1] }, true, true);
+									DrawFrame(std::array<float, 2>{ (*InputSource)[0] + 1.0f, (*InputSource)[1] }, false);
+								}
+								else
+								{
+									DrawFrame(*ActiveInputTarget, true);
+									const auto MovePreview = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetPinMove(
+										*MaterialCanvas, *MaterialGraphSession);
+									PF_CHECK(Tests, MovePreview.TargetAllowed && MovePreview.TargetPin ==
+										PulseForge::GetMaterialGraphPinID(PulseForge::UUID(20, 5), false, 2));
+									if (MovePreview.TargetAllowed && MovePreview.TargetPin ==
+										PulseForge::GetMaterialGraphPinID(PulseForge::UUID(20, 5), false, 2))
+									{
+										DrawFrame(*ActiveInputTarget, false);
+										const auto* MovedInputDraft = Drafts.FindDraft(ProjectValue, Material->ID);
+										PF_CHECK(Tests, MovedInputDraft && MovedInputDraft->Graph &&
+											MovedInputDraft->Graph->Connections[1].ID == PulseForge::UUID(21, 4) &&
+											MovedInputDraft->Graph->Connections[1].InputSlot == 2 &&
+											MovedInputDraft->Graph->Connections[3] == BeforeInputMove.Connections[3]);
+										CheckPrimaryAdapterPublication();
+										PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*MaterialSession,
+											PulseForgeEditor::EditorDocumentCommand::Undo) &&
+										Drafts.FindDraft(ProjectValue, Material->ID)->Graph == BeforeInputMove);
+									}
+									else
+									{
+										DrawFrame(*ActiveInputTarget, true, true); // Cancel and release a rejected preview cleanly.
+										DrawFrame(*ActiveInputTarget, false);
+										PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == BeforeInputMove);
+									}
+								}
+							}
+							else DrawFrame(std::array<float, 2>{ -1000.0f, -1000.0f }, false);
+					}
+
+					const auto BeforeOutputMove = *Drafts.FindDraft(ProjectValue, Material->ID)->Graph;
+					const auto OutputSource = CurrentPinScreenPosition(PulseForge::UUID(20, 6), true, 0);
+					const auto OutputTarget = CurrentPinScreenPosition(PulseForge::UUID(20, 7), true, 0);
+					PF_CHECK(Tests, OutputSource && OutputTarget);
+					if (OutputSource && OutputTarget)
+					{
+						DrawFrame(std::array<float, 2>{ (*OutputSource)[0] + 1.0f, (*OutputSource)[1] }, true, false, true);
+						const auto MoveStart = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetPinMove(
+							*MaterialCanvas, *MaterialGraphSession);
+						PF_CHECK(Tests, MoveStart.Active && MoveStart.CtrlDrag && MoveStart.Direction ==
+							PulseForgeEditor::EditorGraphPinDirection::Output && MoveStart.MovingConnectionCount == 2);
+						if (MoveStart.Active)
+						{
+							DrawFrame(std::array<float, 2>{ (*OutputSource)[0] + 1.0f, (*OutputSource)[1] }, true);
+							DrawFrame(*OutputTarget, true);
+							const auto MovePreview = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetPinMove(
+								*MaterialCanvas, *MaterialGraphSession);
+							PF_CHECK(Tests, MovePreview.TargetAllowed && MovePreview.TargetPin ==
+								PulseForge::GetMaterialGraphPinID(PulseForge::UUID(20, 7), true, 0));
+							DrawFrame(*OutputTarget, false);
+							const auto* MovedOutputDraft = Drafts.FindDraft(ProjectValue, Material->ID);
+							PF_CHECK(Tests, MovedOutputDraft && MovedOutputDraft->Graph &&
+								MovedOutputDraft->Graph->Connections[1].ID == PulseForge::UUID(21, 4) &&
+								MovedOutputDraft->Graph->Connections[1].OutputNode == PulseForge::UUID(20, 7) &&
+								MovedOutputDraft->Graph->Connections[3].ID == PulseForge::UUID(21, 6) &&
+								MovedOutputDraft->Graph->Connections[3].OutputNode == PulseForge::UUID(20, 7) &&
+								MovedOutputDraft->Graph->Connections[2] == BeforeOutputMove.Connections[2]);
+							CheckPrimaryAdapterPublication();
+							PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*MaterialSession,
+								PulseForgeEditor::EditorDocumentCommand::Undo) &&
+								Drafts.FindDraft(ProjectValue, Material->ID)->Graph == BeforeOutputMove);
+						}
+						else DrawFrame(std::array<float, 2>{ -1000.0f, -1000.0f }, false);
+					}
+					}
 					DrawFrame(); DrawFrame();
 					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == BeforeRejectedDrags);
+					const uint64_t StableSourceRevision = Drafts.GetContentRevision(ProjectValue, Material->ID);
+					const bool StableSourceCanUndo = Drafts.CanUndo(ProjectValue, Material->ID);
 					// Escape cancels a valid preview; the next fresh drag must remain usable.
 					DragPins(PulseForge::UUID(20, 7), PulseForge::UUID(20, 5), false, 2, true);
 					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == BeforeRejectedDrags &&
-						Drafts.GetContentRevision(ProjectValue, Material->ID) == InitialDraftRevision &&
-						!Drafts.IsDirty(ProjectValue, Material->ID) && Drafts.CanUndo(ProjectValue, Material->ID) == InitialCanUndo);
+						Drafts.GetContentRevision(ProjectValue, Material->ID) == StableSourceRevision &&
+						!Drafts.IsDirty(ProjectValue, Material->ID) && Drafts.CanUndo(ProjectValue, Material->ID) == StableSourceCanUndo);
 					PF_CHECK(Tests, ReadFileBytes(Root / Material->ProjectRelativePath) == InitialSourceBytes);
 					// A compatible preview may persist for several rendered frames; it is not a draft edit.
 					DrawFrame(*CurrentPinScreenPosition(PulseForge::UUID(20, 7), true, 0), true);
@@ -901,9 +1408,9 @@ namespace
 					DrawFrame(*CurrentPinScreenPosition(PulseForge::UUID(20, 5), false, 2), true);
 					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == InitialCanvasGraph);
 					PF_CHECK(Tests, Drafts.FindDraft(ProjectValue, Material->ID)->Graph == InitialCanvasGraph);
-					PF_CHECK(Tests, Drafts.GetContentRevision(ProjectValue, Material->ID) == InitialDraftRevision);
+					PF_CHECK(Tests, Drafts.GetContentRevision(ProjectValue, Material->ID) == StableSourceRevision);
 					PF_CHECK(Tests, !Drafts.IsDirty(ProjectValue, Material->ID));
-					PF_CHECK(Tests, Drafts.CanUndo(ProjectValue, Material->ID) == InitialCanUndo);
+					PF_CHECK(Tests, Drafts.CanUndo(ProjectValue, Material->ID) == StableSourceCanUndo);
 					PF_CHECK(Tests, ReadFileBytes(Root / Material->ProjectRelativePath) == InitialSourceBytes);
 					DrawFrame(*CurrentPinScreenPosition(PulseForge::UUID(20, 5), false, 2), false);
 					// The canvas publishes its Create stage after release, and the host
@@ -922,7 +1429,7 @@ namespace
 					}
 					PF_CHECK(Tests, CommittedDraft && CommittedDraft->Graph &&
 						CommittedDraft->Graph->Connections.size() == InitialCanvasGraph.Connections.size() + 1 &&
-						Drafts.GetContentRevision(ProjectValue, Material->ID) == InitialDraftRevision + 1 &&
+						Drafts.GetContentRevision(ProjectValue, Material->ID) == StableSourceRevision + 1 &&
 						Drafts.IsDirty(ProjectValue, Material->ID) && MaterialSession->IsDirty() &&
 						Drafts.CanUndo(ProjectValue, Material->ID));
 					PulseForge::MaterialGraphConnection AcceptedConnection;
@@ -1051,6 +1558,1221 @@ namespace
 					}
 				}
 				PF_CHECK(Tests, InitialCanvasBytes.has_value());
+
+			// Exercise the same shared canvas through a second saved Material document. The source
+			// graph deliberately includes every Material node kind, fan-out, typed reroutes, and UV
+			// sampling so these gestures also validate the DTO adapter and Material-owned history.
+			MaterialGraphSource GestureSource;
+			GestureSource.GraphID = PulseForge::UUID(40, 1);
+			const auto AddGestureNode = [&GestureSource](uint64_t ID, MaterialGraphNodeKind Kind, double X, double Y)
+			{
+				MaterialGraphNode Node;
+				Node.ID = PulseForge::UUID(40, ID);
+				Node.Kind = Kind;
+				Node.X = X;
+				Node.Y = Y;
+				GestureSource.Nodes.push_back(std::move(Node));
+				return GestureSource.Nodes.back().ID;
+			};
+			const auto ColorNode = AddGestureNode(2, MaterialGraphNodeKind::ColorConstant, 40.0, 70.0);
+			GestureSource.Nodes.back().Color = { 0.15f, 0.45f, 0.85f };
+			const auto OutputNode = AddGestureNode(3, MaterialGraphNodeKind::PbrOutput, 760.0, 80.0);
+			const auto ScalarA = AddGestureNode(4, MaterialGraphNodeKind::FloatConstant, 40.0, 270.0);
+			GestureSource.Nodes.back().Value = 0.25f;
+			const auto ScalarB = AddGestureNode(5, MaterialGraphNodeKind::FloatConstant, 40.0, 440.0);
+			GestureSource.Nodes.back().Value = 0.75f;
+			const auto Parameter = AddGestureNode(6, MaterialGraphNodeKind::FloatParameter, 40.0, 610.0);
+			GestureSource.Nodes.back().Value = 0.5f;
+			GestureSource.Nodes.back().ParameterName = "GestureFactor";
+			const auto AddNode = AddGestureNode(7, MaterialGraphNodeKind::Add, 300.0, 300.0);
+			const auto MultiplyNode = AddGestureNode(8, MaterialGraphNodeKind::Multiply, 520.0, 300.0);
+			const auto FloatReroute = AddGestureNode(9, MaterialGraphNodeKind::Reroute, 660.0, 360.0);
+			const auto UVNode = AddGestureNode(10, MaterialGraphNodeKind::UV0, 40.0, 760.0);
+			const auto TextureNode = AddGestureNode(11, MaterialGraphNodeKind::BaseColorTextureSample, 320.0, 740.0);
+			const auto ColorReroute = AddGestureNode(12, MaterialGraphNodeKind::Reroute, 430.0, 100.0);
+			const auto SecondColor = AddGestureNode(14, MaterialGraphNodeKind::ColorConstant, 40.0, 900.0);
+		GestureSource.Nodes.back().Color = { 0.8f, 0.2f, 0.1f };
+			const auto ScalarFree = AddGestureNode(15, MaterialGraphNodeKind::FloatConstant, 240.0, 820.0);
+		GestureSource.Nodes.back().Value = 0.33f;
+			const auto AddGestureLink = [&GestureSource](uint64_t ID, PulseForge::UUID From,
+				PulseForge::UUID To, uint8_t Slot)
+				{ GestureSource.Connections.push_back({ PulseForge::UUID(41, ID), From, To, Slot }); };
+			AddGestureLink(1, ColorNode, ColorReroute, 0);
+			AddGestureLink(2, ColorReroute, OutputNode, 0);
+			AddGestureLink(3, ScalarA, OutputNode, 1);
+			AddGestureLink(4, ScalarA, AddNode, 0);
+			AddGestureLink(5, ScalarB, AddNode, 1);
+			AddGestureLink(6, AddNode, MultiplyNode, 0);
+			AddGestureLink(7, Parameter, MultiplyNode, 1);
+			AddGestureLink(8, MultiplyNode, FloatReroute, 0);
+			AddGestureLink(9, FloatReroute, OutputNode, 2);
+			AddGestureLink(10, UVNode, TextureNode, 0);
+			const auto GestureValidation = ValidateMaterialGraphSource(GestureSource);
+			if (!GestureValidation.IsValid())
+				for (const auto& Diagnostic : GestureValidation.Diagnostics)
+					std::cerr << "Registered Material gesture fixture: " << Diagnostic.Message << "\n";
+			PF_CHECK(Tests, GestureValidation.IsValid());
+			auto GestureMaterial = MaterialAssetService::Create(ProjectValue.GetAssetRegistry(),
+				ProjectValue.GetRootPath(), "Assets/Materials/SharedGestures.material", Initial);
+			PF_CHECK(Tests, GestureMaterial.has_value());
+			if (GestureMaterial)
+			{
+				auto GestureDescription = Initial;
+				GestureDescription.Graph = GestureSource;
+				GestureDescription.BaseColorTexture = {};
+				const auto GestureSaved = MaterialAssetService::Save(GestureMaterial->ID, ProjectValue.GetRootPath(),
+					ProjectValue.GetAssetRegistry(), GestureDescription);
+				if (!GestureSaved) std::cerr << "Could not save registered Material gesture fixture: " << GestureSaved.error().Message << "\n";
+				PF_CHECK(Tests, GestureSaved.has_value());
+				const PulseForgeEditor::EditorDocumentIdentity GestureIdentity{ ProjectValue.GetDescription().ID,
+					GestureMaterial->ID, PulseForgeEditor::EditorDocumentKind::Material };
+				auto GestureOpened = Documents.Open(GestureIdentity, GestureMaterial->ProjectRelativePath,
+					"SharedGestures.material", PulseForgeEditor::EditorDocumentOpenPreference::MainDocumentStrip);
+				PF_CHECK(Tests, GestureOpened.has_value());
+				if (GestureOpened)
+				{
+					auto* GestureSession = Documents.Find(GestureIdentity);
+					const PulseForgeEditor::EditorDocumentEditorContext GestureContext{ GestureIdentity,
+						ProjectValue.GetRootPath(), GestureMaterial->ProjectRelativePath, "SharedGestures.material",
+						&ProjectValue.GetAssetRegistry() };
+					PF_CHECK(Tests, GestureSession && MaterialEditor.Open(*GestureSession, GestureContext));
+					if (GestureSession)
+					{
+						PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::EnableCanvasTestCapture(*GestureSession);
+						auto* const GestureCanvas = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::GraphCanvas(*GestureSession);
+						auto* const Embedded = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::EmbeddedGraphSession(*GestureSession);
+						PF_CHECK(Tests, GestureCanvas && Embedded && Embedded->EditorState != nullptr);
+						if (GestureCanvas && Embedded)
+						{
+							PulseForgeEditor::EditorGraphDocumentEditorTestAccess::CapturePresentation(
+								*GestureCanvas, *Embedded, true);
+							auto& Platform = ImGui::GetPlatformIO();
+							Platform.Platform_GetClipboardTextFn = GetMaterialGraphTestClipboard;
+							Platform.Platform_SetClipboardTextFn = SetMaterialGraphTestClipboard;
+							MaterialGraphTestClipboard.clear();
+							bool FocusGestureHost = true;
+								bool PreviousGestureRDown = false;
+							const auto DrawGestureFrame = [&](ImVec2 Pointer, bool LeftDown = false,
+								bool RightDown = false, bool Control = false, bool Escape = false,
+								bool RDown = false, ImGuiKey Key = ImGuiKey_None, bool KeyDown = false,
+								std::string_view Text = {})
+							{
+								IO.DisplaySize = ImVec2(1440.0f, 1800.0f);
+								IO.DeltaTime = 1.0f / 60.0f;
+								IO.AddMousePosEvent(Pointer.x, Pointer.y);
+								IO.AddMouseButtonEvent(ImGuiMouseButton_Left, LeftDown);
+								IO.AddMouseButtonEvent(ImGuiMouseButton_Right, RightDown);
+								IO.AddKeyEvent(ImGuiKey_Escape, Escape);
+								IO.AddKeyEvent(ImGuiKey_R, RDown);
+								IO.AddKeyEvent(ImGuiMod_Ctrl, Control);
+								if (Key != ImGuiKey_None) IO.AddKeyEvent(Key, KeyDown);
+								if (!Text.empty())
+								{
+									const std::string Characters(Text);
+									IO.AddInputCharactersUTF8(Characters.c_str());
+								}
+								const bool PreviousTrickle = IO.ConfigInputTrickleEventQueue;
+								IO.ConfigInputTrickleEventQueue = false;
+								ImGui::NewFrame();
+								IO.ConfigInputTrickleEventQueue = PreviousTrickle;
+								IO.MousePos = Pointer;
+								IO.MouseDown[ImGuiMouseButton_Left] = LeftDown;
+								IO.MouseDown[ImGuiMouseButton_Right] = RightDown;
+								IO.KeyCtrl = Control;
+								for (const auto [TestKey, Down] : { std::pair{ ImGuiKey_Escape, Escape },
+									std::pair{ ImGuiKey_R, RDown }, std::pair{ Key, KeyDown } })
+									if (TestKey != ImGuiKey_None)
+									{
+										auto* Data = ImGui::GetKeyData(TestKey);
+										Data->Down = Down;
+											if (TestKey == ImGuiKey_R)
+											{
+												if (!Down) Data->DownDuration = -1.0f;
+												else if (!PreviousGestureRDown) Data->DownDuration = 0.0f;
+												PreviousGestureRDown = Down;
+											}
+											else Data->DownDuration = Down ? 0.0f : -1.0f;
+									}
+								if (FocusGestureHost)
+								{
+									ImGui::SetNextWindowFocus();
+									FocusGestureHost = false;
+								}
+								ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+								ImGui::SetNextWindowSize(IO.DisplaySize);
+								ImGui::Begin("RegisteredMaterialGestureHost", nullptr,
+									ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+								PF_CHECK(Tests, EditorRegistry.DrawWorkspace(*GestureSession));
+								ImGui::End();
+								ImGui::Render();
+							};
+							const auto CanvasGraph = [&]
+							{
+								return PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetGraph(*GestureCanvas, *Embedded);
+							};
+							const auto MaterialDraftGraph = [&]() -> const MaterialGraphSource*
+							{
+								const auto* Draft = Drafts.FindDraft(ProjectValue, GestureMaterial->ID);
+								return Draft && Draft->Graph ? &*Draft->Graph : nullptr;
+							};
+							const auto CheckAdapterPublication = [&]
+							{
+								const auto Adapted = PulseForgeEditor::FromEditorMaterialGraph(CanvasGraph());
+								PF_CHECK(Tests, Adapted.has_value() && MaterialDraftGraph() && *Adapted == *MaterialDraftGraph());
+							};
+							DrawGestureFrame(ImVec2(900.0f, 850.0f));
+							CheckAdapterPublication();
+							PF_CHECK(Tests, CanvasGraph().Nodes.size() == GestureSource.Nodes.size() &&
+								CanvasGraph().Connections.size() == GestureSource.Connections.size());
+							const auto StableBeforeIdle = CanvasGraph();
+							DrawGestureFrame(ImVec2(900.0f, 850.0f));
+							DrawGestureFrame(ImVec2(900.0f, 850.0f));
+							PF_CHECK(Tests, CanvasGraph() == StableBeforeIdle && !Drafts.IsDirty(ProjectValue, GestureMaterial->ID));
+							PulseForgeEditor::EditorGraphDocumentEditorTestAccess::SetCanvasSettings(*GestureCanvas, *Embedded,
+								"{\"view\":{\"scroll\":{\"x\":-73.0,\"y\":54.0},\"zoom\":0.72}}");
+							DrawGestureFrame(ImVec2(900.0f, 850.0f));
+							struct MaterialSearchResult final
+							{
+								std::string Type;
+								PulseForge::UUID NodeID;
+								PulseForgeEditor::EditorGraphVector3 Placement;
+							};
+							const auto SearchAndChoose = [&](PulseForge::UUID SourcePin, ImVec2 Drop,
+								std::string_view ExpectedType) -> MaterialSearchResult
+							{
+								const auto Before = CanvasGraph();
+				std::optional<ImVec2> SourceScreen;
+				for (const auto& Node : Before.Nodes)
+				{
+					for (const bool Output : { false, true })
+						for (uint8_t Slot = 0; Slot < 8; ++Slot)
+							if (PulseForge::GetMaterialGraphPinID(Node.ID, Output, Slot) == SourcePin)
+								if (const auto Point = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::PinScreenPosition(
+									*GestureSession, Node.ID, Output, Slot))
+									SourceScreen = ImVec2((*Point)[0], (*Point)[1]);
+				}
+				PF_CHECK(Tests, SourceScreen.has_value());
+				if (!SourceScreen) return {};
+				const auto DraftRevisionBeforePreview = Drafts.GetContentRevision(ProjectValue, GestureMaterial->ID);
+				const uint64_t SessionRevisionBeforePreview = GestureSession->Revision;
+				const auto CanvasBounds = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetCanvasScreenBounds(
+					*GestureCanvas, *Embedded);
+				const auto IsBackground = [&](ImVec2 Point)
+				{
+					DrawGestureFrame(Point);
+					return PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+						*GestureCanvas, *Embedded).PointerInCanvasBackground;
+				};
+			bool FoundBackground = IsBackground(Drop);
+			if (!FoundBackground)
+			{
+				float BestDistance = (std::numeric_limits<float>::max)();
+				for (float Y = static_cast<float>(CanvasBounds.Minimum.Y + 32.0);
+					Y < static_cast<float>(CanvasBounds.Maximum.Y - 32.0); Y += 64.0f)
+					for (float X = static_cast<float>(CanvasBounds.Minimum.X + 32.0);
+						X < static_cast<float>(CanvasBounds.Maximum.X - 32.0); X += 64.0f)
+					{
+						const float DX = X - Drop.x;
+						const float DY = Y - Drop.y;
+						const float Distance = DX * DX + DY * DY;
+						if (Distance >= BestDistance) continue;
+						if (IsBackground(ImVec2(X, Y)))
+						{
+							Drop = ImVec2(X, Y);
+							BestDistance = Distance;
+							FoundBackground = true;
+						}
+					}
+			}
+			PF_CHECK(Tests, FoundBackground && CanvasBounds.Maximum.X > CanvasBounds.Minimum.X &&
+				CanvasBounds.Maximum.Y > CanvasBounds.Minimum.Y);
+			if (!FoundBackground) return {};
+			const auto Placement = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::ScreenToCanvas(
+				*GestureCanvas, *Embedded, { Drop.x, Drop.y });
+			DrawGestureFrame(*SourceScreen);
+			PF_CHECK(Tests, PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetLastHoveredPin(
+				*GestureCanvas, *Embedded) == SourcePin);
+			DrawGestureFrame(*SourceScreen, true);
+			for (int Step = 1; Step <= 12; ++Step)
+			{
+				const float T = static_cast<float>(Step) / 12.0f;
+				DrawGestureFrame(ImVec2(SourceScreen->x + (Drop.x - SourceScreen->x) * T,
+					SourceScreen->y + (Drop.y - SourceScreen->y) * T), true);
+			}
+			DrawGestureFrame(Drop, true);
+			DrawGestureFrame(Drop, false);
+			DrawGestureFrame(Drop);
+								const auto Search = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+									*GestureCanvas, *Embedded);
+			PF_CHECK(Tests, Search.SearchActive && Search.ContextualSearchOpen &&
+									!Search.SearchActionTypeKeys.empty());
+			PF_CHECK(Tests, CanvasGraph() == Before && Drafts.GetContentRevision(ProjectValue, GestureMaterial->ID) ==
+				DraftRevisionBeforePreview && GestureSession->Revision == SessionRevisionBeforePreview &&
+				Drafts.IsDirty(ProjectValue, GestureMaterial->ID) == GestureSession->IsDirty());
+								PF_CHECK(Tests, Search.FirstSearchResultBounds.Maximum.X > Search.FirstSearchResultBounds.Minimum.X &&
+									Search.FirstSearchResultBounds.Maximum.Y > Search.FirstSearchResultBounds.Minimum.Y);
+								const auto Action = std::find(Search.SearchActionTypeKeys.begin(), Search.SearchActionTypeKeys.end(), ExpectedType);
+								PF_CHECK(Tests, Action != Search.SearchActionTypeKeys.end());
+								const size_t Index = Action == Search.SearchActionTypeKeys.end() ? 0 :
+									static_cast<size_t>(std::distance(Search.SearchActionTypeKeys.begin(), Action));
+								const double RowHeight = Search.FirstSearchResultBounds.Maximum.Y -
+									Search.FirstSearchResultBounds.Minimum.Y;
+								const ImVec2 ResultPoint(static_cast<float>((Search.FirstSearchResultBounds.Minimum.X +
+									Search.FirstSearchResultBounds.Maximum.X) * 0.5),
+									static_cast<float>(Search.FirstSearchResultBounds.Minimum.Y + (Index + 0.5) * RowHeight));
+								DrawGestureFrame(ResultPoint);
+								DrawGestureFrame(ResultPoint, true);
+								DrawGestureFrame(ResultPoint, false);
+								DrawGestureFrame(Drop);
+								CheckAdapterPublication();
+								const auto After = CanvasGraph();
+								const auto Created = std::find_if(After.Nodes.begin(), After.Nodes.end(), [&Before](const auto& Node)
+								{
+									return std::none_of(Before.Nodes.begin(), Before.Nodes.end(),
+										[&Node](const auto& Existing) { return Existing.ID == Node.ID; });
+								});
+				return Created == After.Nodes.end() ? MaterialSearchResult{} : MaterialSearchResult{
+					Created->TypeKey, Created->ID, { Placement.X, Placement.Y, 0.0 } };
+							};
+							const auto FindPinID = [](const PulseForgeEditor::EditorGraph& Graph,
+								PulseForge::UUID NodeID, std::string_view Key)
+							{
+								const auto Node = std::find_if(Graph.Nodes.begin(), Graph.Nodes.end(),
+									[NodeID](const auto& Candidate) { return Candidate.ID == NodeID; });
+								if (Node == Graph.Nodes.end()) return PulseForge::UUID{};
+								const auto Pin = std::find_if(Node->Pins.begin(), Node->Pins.end(),
+									[Key](const auto& Candidate) { return Candidate.Key == Key; });
+								return Pin == Node->Pins.end() ? PulseForge::UUID{} : Pin->ID;
+							};
+							const auto InitialGraph = CanvasGraph();
+							const PulseForge::UUID SearchScalarBOutput = FindPinID(InitialGraph, ScalarB, "value");
+							PF_CHECK(Tests, !SearchScalarBOutput.IsNil());
+							const auto SearchDrop = ImVec2(1000.0f, 600.0f);
+							const auto BeforeOutputSearch = CanvasGraph();
+							const auto AddSearch = SearchAndChoose(SearchScalarBOutput, SearchDrop, "pulseforge.material.add");
+							const auto AfterOutputSearch = CanvasGraph();
+							PF_CHECK(Tests, AddSearch.Type == "pulseforge.material.add" &&
+								AfterOutputSearch.Nodes.size() == BeforeOutputSearch.Nodes.size() + 1 &&
+								AfterOutputSearch.Connections.size() == BeforeOutputSearch.Connections.size() + 1);
+							const auto CreatedAdd = std::find_if(AfterOutputSearch.Nodes.begin(), AfterOutputSearch.Nodes.end(),
+								[&AddSearch](const auto& Node) { return Node.ID == AddSearch.NodeID; });
+							PF_CHECK(Tests, CreatedAdd != AfterOutputSearch.Nodes.end());
+							if (CreatedAdd != AfterOutputSearch.Nodes.end())
+							{
+								PF_CHECK(Tests, std::abs(CreatedAdd->X - AddSearch.Placement.X) < 0.01 &&
+									std::abs(CreatedAdd->Y - AddSearch.Placement.Y) < 0.01);
+								const auto FreeInput = std::find_if(CreatedAdd->Pins.begin(), CreatedAdd->Pins.end(),
+									[&AfterOutputSearch](const auto& Pin)
+									{
+										return Pin.Direction == PulseForgeEditor::EditorGraphPinDirection::Input &&
+											std::none_of(AfterOutputSearch.Connections.begin(), AfterOutputSearch.Connections.end(),
+											[&Pin](const auto& Link) { return Link.InputPin == Pin.ID; });
+									});
+								PF_CHECK(Tests, FreeInput != CreatedAdd->Pins.end());
+								if (FreeInput != CreatedAdd->Pins.end())
+								{
+									const PulseForge::UUID AddInput = FreeInput->ID;
+									const auto BeforeInputSearch = CanvasGraph();
+									const auto ConstantSearch = SearchAndChoose(AddInput, ImVec2(750.0f, 400.0f),
+										"pulseforge.material.float-constant");
+									const auto AfterInputSearch = CanvasGraph();
+									PF_CHECK(Tests, ConstantSearch.Type == "pulseforge.material.float-constant" &&
+										AfterInputSearch.Nodes.size() == BeforeInputSearch.Nodes.size() + 1 &&
+										AfterInputSearch.Connections.size() == BeforeInputSearch.Connections.size() + 1);
+									const auto InputLink = std::find_if(AfterInputSearch.Connections.begin(), AfterInputSearch.Connections.end(),
+										[&](const auto& Link) { return Link.OutputPin == FindPinID(AfterInputSearch, ConstantSearch.NodeID, "value") &&
+										Link.InputPin == AddInput; });
+									PF_CHECK(Tests, InputLink != AfterInputSearch.Connections.end());
+								}
+							}
+							const PulseForge::UUID ColorOutput = FindPinID(CanvasGraph(), ColorNode, "color");
+							const auto ColorSearch = SearchAndChoose(ColorOutput, ImVec2(930.0f, 550.0f),
+								"pulseforge.reroute.color");
+							const auto ColorGraph = CanvasGraph();
+							const auto ColorKnot = std::find_if(ColorGraph.Nodes.begin(), ColorGraph.Nodes.end(),
+								[&ColorSearch](const auto& Node) { return Node.ID == ColorSearch.NodeID; });
+							PF_CHECK(Tests, ColorSearch.Type == "pulseforge.reroute.color" && ColorKnot != ColorGraph.Nodes.end() &&
+								FindPinID(ColorGraph, ColorSearch.NodeID, "in") != PulseForge::UUID{});
+							const PulseForge::UUID UVOutput = FindPinID(ColorGraph, UVNode, "uv");
+							const auto TextureSearch = SearchAndChoose(UVOutput, ImVec2(980.0f, 530.0f),
+								"pulseforge.material.base-color-sample");
+							const auto TextureGraph = CanvasGraph();
+							const auto UVLink = std::find_if(TextureGraph.Connections.begin(), TextureGraph.Connections.end(),
+								[&](const auto& Link) { return Link.OutputPin == UVOutput &&
+									Link.InputPin == FindPinID(TextureGraph, TextureSearch.NodeID, "uv"); });
+							PF_CHECK(Tests, TextureSearch.Type == "pulseforge.material.base-color-sample" &&
+								UVLink != TextureGraph.Connections.end());
+							const auto UVRerouteSearch = SearchAndChoose(UVOutput, ImVec2(890.0f, 430.0f),
+								"pulseforge.reroute.uv");
+							const auto UVRerouteGraph = CanvasGraph();
+							PF_CHECK(Tests, UVRerouteSearch.Type == "pulseforge.reroute.uv" &&
+								std::any_of(UVRerouteGraph.Connections.begin(), UVRerouteGraph.Connections.end(),
+									[&](const auto& Link)
+									{
+										return Link.OutputPin == UVOutput &&
+											Link.InputPin == FindPinID(UVRerouteGraph, UVRerouteSearch.NodeID, "in");
+									}));
+							const auto SecondAddSearch = SearchAndChoose(SearchScalarBOutput, ImVec2(1200.0f, 850.0f),
+								"pulseforge.material.add");
+							const auto WithSecondAdd = CanvasGraph();
+							const PulseForge::UUID SecondAddA = FindPinID(WithSecondAdd, SecondAddSearch.NodeID, "a");
+							const PulseForge::UUID SecondAddB = FindPinID(WithSecondAdd, SecondAddSearch.NodeID, "b");
+							const PulseForge::UUID OriginalAddB = FindPinID(WithSecondAdd, AddNode, "b");
+							PF_CHECK(Tests, SecondAddSearch.Type == "pulseforge.material.add" && !SecondAddA.IsNil() &&
+								!SecondAddB.IsNil() && !OriginalAddB.IsNil() && std::count_if(WithSecondAdd.Connections.begin(),
+								WithSecondAdd.Connections.end(), [SearchScalarBOutput](const auto& Link)
+								{ return Link.OutputPin == SearchScalarBOutput; }) == 3);
+							const auto SecondAddInputSearch = SearchAndChoose(SecondAddB, ImVec2(900.0f, 650.0f),
+								"pulseforge.material.float-constant");
+							const auto AfterSecondAddInputSearch = CanvasGraph();
+							PF_CHECK(Tests, SecondAddInputSearch.Type == "pulseforge.material.float-constant" &&
+								AfterSecondAddInputSearch.Nodes.size() == WithSecondAdd.Nodes.size() + 1 &&
+								AfterSecondAddInputSearch.Connections.size() == WithSecondAdd.Connections.size() + 1);
+							const auto SearchCreatedConstant = std::find_if(AfterSecondAddInputSearch.Nodes.begin(),
+								AfterSecondAddInputSearch.Nodes.end(), [&WithSecondAdd](const auto& Node)
+								{
+									return std::none_of(WithSecondAdd.Nodes.begin(), WithSecondAdd.Nodes.end(),
+										[&Node](const auto& Existing) { return Existing.ID == Node.ID; });
+								});
+							PF_CHECK(Tests, SearchCreatedConstant != AfterSecondAddInputSearch.Nodes.end());
+							CheckAdapterPublication();
+							PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+								PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == WithSecondAdd);
+							PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+								PulseForgeEditor::EditorDocumentCommand::Redo) && CanvasGraph() == AfterSecondAddInputSearch);
+							CheckAdapterPublication();
+							DrawGestureFrame(ImVec2(900.0f, 850.0f));
+							const auto PresentedNode = [&](PulseForge::UUID NodeID)
+							{
+								const auto Presentation = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetPresentation(
+									*GestureCanvas, *Embedded);
+								const auto Node = std::find_if(Presentation.begin(), Presentation.end(), [NodeID](const auto& Value)
+									{ return Value.NodeID == NodeID; });
+								return Node == Presentation.end()
+								? std::optional<PulseForgeEditor::EditorGraphCanvasNodePresentation>{}
+								: std::optional<PulseForgeEditor::EditorGraphCanvasNodePresentation>{ *Node };
+							};
+							const auto ColorKnotPresentation = PresentedNode(ColorSearch.NodeID);
+							PF_CHECK(Tests, ColorKnotPresentation.has_value());
+							if (ColorKnotPresentation)
+								PF_CHECK(Tests, ColorKnotPresentation->IsReroute && ColorKnotPresentation->Size.X <= 40.0 &&
+									ColorKnotPresentation->Size.Y <= 30.0 && ColorKnotPresentation->Pins.size() == 2);
+
+							// Reconnect one precise saved-Material wire through the shared canvas popup.
+							// The alternate scalar output is free, while the original scalar still feeds
+							// the arithmetic node through a sibling connection.
+							const auto BeforeMaterialReconnect = CanvasGraph();
+							const PulseForge::UUID MaterialReconnectID = PulseForge::UUID(41, 3);
+							const auto OriginalMaterialLink = std::find_if(BeforeMaterialReconnect.Connections.begin(),
+								BeforeMaterialReconnect.Connections.end(), [MaterialReconnectID](const auto& Link)
+								{ return Link.ID == MaterialReconnectID; });
+							PF_CHECK(Tests, OriginalMaterialLink != BeforeMaterialReconnect.Connections.end());
+							const auto MaterialPinScreen = [&](PulseForge::UUID Node, bool Output, uint8_t Slot)
+							{
+								const auto Point = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::PinScreenPosition(
+									*GestureSession, Node, Output, Slot);
+								return Point ? ImVec2((*Point)[0], (*Point)[1]) : ImVec2(-1000.0f, -1000.0f);
+							};
+							const auto FindMaterialLinkPoint = [&](PulseForge::UUID LinkID, ImVec2 Start, ImVec2 End)
+							{
+								FocusGestureHost = true;
+								for (int Y = -24; Y <= 24; Y += 4)
+									for (int X = -24; X <= 24; X += 4)
+									{
+										const ImVec2 Point((Start.x + End.x) * 0.5f + X,
+											(Start.y + End.y) * 0.5f + Y);
+										DrawGestureFrame(Point);
+										if (PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetHoveredConnection(
+											*GestureCanvas, *Embedded) == LinkID)
+											return std::optional<ImVec2>{ Point };
+									}
+								return std::optional<ImVec2>{};
+							};
+							const ImVec2 ReconnectStart = MaterialPinScreen(ScalarA, true, 0);
+							const ImVec2 ReconnectEnd = MaterialPinScreen(OutputNode, false, 1);
+							std::optional<ImVec2> ReconnectHit;
+							FocusGestureHost = true;
+							for (int Y = -24; Y <= 24 && !ReconnectHit; Y += 4)
+								for (int X = -24; X <= 24; X += 4)
+								{
+									const ImVec2 Point((ReconnectStart.x + ReconnectEnd.x) * 0.5f + X,
+										(ReconnectStart.y + ReconnectEnd.y) * 0.5f + Y);
+									DrawGestureFrame(Point);
+									if (PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetHoveredConnection(
+										*GestureCanvas, *Embedded) == MaterialReconnectID)
+									{
+										ReconnectHit = Point;
+										break;
+									}
+								}
+							PF_CHECK(Tests, ReconnectHit.has_value());
+							if (ReconnectHit)
+							{
+								DrawGestureFrame(*ReconnectHit, false, true);
+								DrawGestureFrame(*ReconnectHit);
+								auto ReconnectPopup = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetReconnectPopup(
+									*GestureCanvas, *Embedded);
+								for (int Frame = 0; Frame < 4 && !ReconnectPopup.PopupVisible; ++Frame)
+								{
+									DrawGestureFrame(*ReconnectHit);
+									ReconnectPopup = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetReconnectPopup(
+										*GestureCanvas, *Embedded);
+								}
+								PF_CHECK(Tests, ReconnectPopup.ContextValid && ReconnectPopup.PopupVisible &&
+									ReconnectPopup.ReconnectOutputBounds.has_value());
+								if (ReconnectPopup.ReconnectOutputBounds)
+								{
+									const auto& Bounds = *ReconnectPopup.ReconnectOutputBounds;
+									const ImVec2 SelectOutput(static_cast<float>((Bounds.Minimum.X + Bounds.Maximum.X) * 0.5),
+										static_cast<float>((Bounds.Minimum.Y + Bounds.Maximum.Y) * 0.5));
+									DrawGestureFrame(SelectOutput);
+									DrawGestureFrame(SelectOutput, true);
+									DrawGestureFrame(SelectOutput);
+									const auto AwaitingOutput = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetPinMove(
+										*GestureCanvas, *Embedded);
+									PF_CHECK(Tests, AwaitingOutput.Active && AwaitingOutput.AwaitingTargetClick &&
+										AwaitingOutput.Direction == PulseForgeEditor::EditorGraphPinDirection::Output);
+									const ImVec2 NewOutput = MaterialPinScreen(ScalarFree, true, 0);
+									DrawGestureFrame(NewOutput, true);
+									DrawGestureFrame(NewOutput);
+									const auto Reconnected = CanvasGraph();
+									const auto ChangedLink = std::find_if(Reconnected.Connections.begin(), Reconnected.Connections.end(),
+										[MaterialReconnectID](const auto& Link) { return Link.ID == MaterialReconnectID; });
+									PF_CHECK(Tests, ChangedLink != Reconnected.Connections.end() &&
+										ChangedLink->OutputPin == FindPinID(Reconnected, ScalarFree, "value") &&
+										std::any_of(Reconnected.Connections.begin(), Reconnected.Connections.end(),
+											[&](const auto& Link) { return Link.ID == PulseForge::UUID(41, 4) &&
+												Link.OutputPin == FindPinID(Reconnected, ScalarA, "value"); }));
+									CheckAdapterPublication();
+									PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+										PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == BeforeMaterialReconnect);
+									const PulseForge::UUID ColorReconnectID = PulseForge::UUID(41, 2);
+									const auto BeforeColorReconnect = CanvasGraph();
+									auto ColorReconnectHit = FindMaterialLinkPoint(ColorReconnectID,
+										MaterialPinScreen(ColorReroute, true, 0), MaterialPinScreen(OutputNode, false, 0));
+									PF_CHECK(Tests, ColorReconnectHit.has_value());
+									if (ColorReconnectHit)
+									{
+										DrawGestureFrame(*ColorReconnectHit, false, true);
+										DrawGestureFrame(*ColorReconnectHit);
+										auto ColorPopup = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetReconnectPopup(
+											*GestureCanvas, *Embedded);
+										for (int Frame = 0; Frame < 4 && !ColorPopup.PopupVisible; ++Frame)
+										{
+											DrawGestureFrame(*ColorReconnectHit);
+											ColorPopup = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetReconnectPopup(
+												*GestureCanvas, *Embedded);
+										}
+										PF_CHECK(Tests, ColorPopup.PopupVisible && ColorPopup.ReconnectOutputBounds.has_value());
+										if (ColorPopup.ReconnectOutputBounds)
+										{
+											const auto& Bounds = *ColorPopup.ReconnectOutputBounds;
+											const ImVec2 SelectOutput(static_cast<float>((Bounds.Minimum.X + Bounds.Maximum.X) * 0.5),
+												static_cast<float>((Bounds.Minimum.Y + Bounds.Maximum.Y) * 0.5));
+											DrawGestureFrame(SelectOutput);
+											DrawGestureFrame(SelectOutput, true);
+											DrawGestureFrame(SelectOutput);
+											DrawGestureFrame(SelectOutput);
+											const auto ColorMove = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetPinMove(
+												*GestureCanvas, *Embedded);
+											PF_CHECK(Tests, ColorMove.Active && ColorMove.Direction ==
+												PulseForgeEditor::EditorGraphPinDirection::Output);
+											DrawGestureFrame(MaterialPinScreen(ScalarFree, true, 0));
+											const auto ScalarColorTarget = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetPinMove(
+												*GestureCanvas, *Embedded);
+											PF_CHECK(Tests, ScalarColorTarget.Active && ScalarColorTarget.TargetAllowed &&
+												CanvasGraph() == BeforeColorReconnect);
+											DrawGestureFrame(MaterialPinScreen(UVNode, true, 0));
+											const auto RejectedUVColorTarget = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetPinMove(
+												*GestureCanvas, *Embedded);
+											PF_CHECK(Tests, RejectedUVColorTarget.Active && !RejectedUVColorTarget.TargetAllowed &&
+												CanvasGraph() == BeforeColorReconnect);
+											DrawGestureFrame(MaterialPinScreen(UVNode, true, 0), false, false, false, true);
+											DrawGestureFrame(MaterialPinScreen(UVNode, true, 0));
+											PF_CHECK(Tests, !PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetPinMove(
+												*GestureCanvas, *Embedded).Active && CanvasGraph() == BeforeColorReconnect);
+										}
+									}
+									ColorReconnectHit = FindMaterialLinkPoint(ColorReconnectID,
+										MaterialPinScreen(ColorReroute, true, 0), MaterialPinScreen(OutputNode, false, 0));
+									PF_CHECK(Tests, ColorReconnectHit.has_value());
+									if (ColorReconnectHit)
+									{
+										DrawGestureFrame(*ColorReconnectHit, false, true);
+										DrawGestureFrame(*ColorReconnectHit);
+										auto ReopenColorPopup = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetReconnectPopup(
+											*GestureCanvas, *Embedded);
+										for (int Frame = 0; Frame < 4 && !ReopenColorPopup.PopupVisible; ++Frame)
+										{
+											DrawGestureFrame(*ColorReconnectHit);
+											ReopenColorPopup = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetReconnectPopup(
+												*GestureCanvas, *Embedded);
+										}
+										PF_CHECK(Tests, ReopenColorPopup.PopupVisible && ReopenColorPopup.ReconnectOutputBounds.has_value());
+										if (ReopenColorPopup.ReconnectOutputBounds)
+										{
+											const auto& Bounds = *ReopenColorPopup.ReconnectOutputBounds;
+											const ImVec2 SelectOutput(static_cast<float>((Bounds.Minimum.X + Bounds.Maximum.X) * 0.5),
+												static_cast<float>((Bounds.Minimum.Y + Bounds.Maximum.Y) * 0.5));
+											DrawGestureFrame(SelectOutput);
+											DrawGestureFrame(SelectOutput, true);
+											DrawGestureFrame(SelectOutput);
+											DrawGestureFrame(SelectOutput);
+											const ImVec2 ColorReplacement = MaterialPinScreen(SecondColor, true, 0);
+											DrawGestureFrame(ColorReplacement, true);
+											DrawGestureFrame(ColorReplacement);
+											const auto ReconnectedColorGraph = CanvasGraph();
+											const auto ChangedColorLink = std::find_if(ReconnectedColorGraph.Connections.begin(),
+												ReconnectedColorGraph.Connections.end(), [ColorReconnectID](const auto& Link)
+												{ return Link.ID == ColorReconnectID; });
+											PF_CHECK(Tests, ChangedColorLink != ReconnectedColorGraph.Connections.end() &&
+												ChangedColorLink->OutputPin == FindPinID(ReconnectedColorGraph, SecondColor, "color") &&
+												ChangedColorLink->InputPin == FindPinID(ReconnectedColorGraph, OutputNode, "baseColor"));
+											CheckAdapterPublication();
+											PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+												PulseForgeEditor::EditorDocumentCommand::Undo) &&
+											CanvasGraph() == BeforeColorReconnect);
+										}
+									}
+								}
+							}
+
+							// Exercise the saved-Material R-route state machine, including held-key repeat
+							// suppression and the authoritative per-knot/final-link history sequence.
+							// Leave one scalar input temporarily open through the authoritative saved-Material
+							// draft transaction. The actual route, each knot, and the final connection below
+							// are still driven and published through the registered canvas adapter.
+							auto* RouteDraft = Drafts.FindDraft(ProjectValue, GestureMaterial->ID);
+							PF_CHECK(Tests, RouteDraft && RouteDraft->Graph.has_value());
+							if (!RouteDraft || !RouteDraft->Graph) return;
+							const MaterialAssetDesc BeforeRouteSetup = *RouteDraft;
+							PF_CHECK(Tests, Drafts.BeginEdit(ProjectValue, GestureMaterial->ID, BeforeRouteSetup));
+							const auto RouteInputLink = std::find_if(RouteDraft->Graph->Connections.begin(),
+								RouteDraft->Graph->Connections.end(), [](const auto& Link) { return Link.ID == PulseForge::UUID(41, 4); });
+							PF_CHECK(Tests, RouteInputLink != RouteDraft->Graph->Connections.end());
+							if (RouteInputLink != RouteDraft->Graph->Connections.end()) RouteDraft->Graph->Connections.erase(RouteInputLink);
+							PF_CHECK(Tests, Documents.MarkEdited(GestureIdentity));
+							Drafts.FinalizePendingEdits(false);
+							DrawGestureFrame(ImVec2(900.0f, 850.0f));
+							PF_CHECK(Tests, MaterialDraftGraph() &&
+								MaterialDraftGraph()->Connections.size() + 1 == BeforeRouteSetup.Graph->Connections.size());
+							CheckAdapterPublication();
+							const auto RouteSourcePoint = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::PinScreenPosition(
+								*GestureSession, ScalarFree, true, 0);
+							const auto RouteTargetPoint = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::PinScreenPosition(
+								*GestureSession, AddNode, false, 0);
+							PF_CHECK(Tests, RouteSourcePoint.has_value() && RouteTargetPoint.has_value());
+							if (RouteSourcePoint && RouteTargetPoint)
+							{
+								const ImVec2 RouteStart((*RouteSourcePoint)[0], (*RouteSourcePoint)[1]);
+								const ImVec2 RouteTarget((*RouteTargetPoint)[0], (*RouteTargetPoint)[1]);
+								const ImVec2 RouteMiddle((RouteStart.x + RouteTarget.x) * 0.5f,
+									(RouteStart.y + RouteTarget.y) * 0.5f);
+								const ImVec2 FirstKnot(RouteMiddle.x + 12.0f, RouteMiddle.y - 48.0f);
+								const ImVec2 SecondKnot(RouteMiddle.x + 36.0f, RouteMiddle.y + 48.0f);
+								const auto BeforeMaterialRoute = CanvasGraph();
+								FocusGestureHost = true;
+								DrawGestureFrame(RouteStart);
+								DrawGestureFrame(RouteStart, true);
+								DrawGestureFrame(FirstKnot, true);
+								DrawGestureFrame(FirstKnot, true, false, false, false, true);
+								auto MaterialRoute = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+									*GestureCanvas, *Embedded);
+								PF_CHECK(Tests, MaterialRoute.Active && MaterialRoute.KnotPositions.size() == 1 &&
+									CanvasGraph() == BeforeMaterialRoute && MaterialDraftGraph() &&
+									CanvasGraph().Connections == BeforeMaterialRoute.Connections);
+								DrawGestureFrame(FirstKnot, true, false, false, false, true);
+								MaterialRoute = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+									*GestureCanvas, *Embedded);
+								PF_CHECK(Tests, MaterialRoute.Active && MaterialRoute.KnotPositions.size() == 1);
+								DrawGestureFrame(FirstKnot, true, false, false, false, false);
+								DrawGestureFrame(SecondKnot, true, false, false, false, true);
+								MaterialRoute = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+									*GestureCanvas, *Embedded);
+								PF_CHECK(Tests, MaterialRoute.Active && MaterialRoute.KnotPositions.size() == 2);
+								DrawGestureFrame(SecondKnot, true, false, false, false, false);
+								DrawGestureFrame(RouteTarget);
+								const auto AfterMaterialRoute = CanvasGraph();
+								MaterialRoute = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+									*GestureCanvas, *Embedded);
+								const auto BeforeFloatReroutes = std::count_if(BeforeMaterialRoute.Nodes.begin(),
+									BeforeMaterialRoute.Nodes.end(), [](const auto& Node)
+									{ return Node.TypeKey == "pulseforge.reroute.float"; });
+								PF_CHECK(Tests, AfterMaterialRoute.Nodes.size() == BeforeMaterialRoute.Nodes.size() + 2 &&
+									AfterMaterialRoute.Connections.size() == BeforeMaterialRoute.Connections.size() + 3 &&
+									std::count_if(AfterMaterialRoute.Nodes.begin(), AfterMaterialRoute.Nodes.end(),
+										[](const auto& Node) { return Node.TypeKey == "pulseforge.reroute.float"; }) ==
+										BeforeFloatReroutes + 2);
+								CheckAdapterPublication();
+								PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+									PulseForgeEditor::EditorDocumentCommand::Undo));
+								const auto AfterRouteLinkUndo = CanvasGraph();
+								PF_CHECK(Tests, AfterRouteLinkUndo.Nodes.size() == BeforeMaterialRoute.Nodes.size() + 2 &&
+									AfterRouteLinkUndo.Connections.size() == BeforeMaterialRoute.Connections.size() + 2);
+								PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+									PulseForgeEditor::EditorDocumentCommand::Undo));
+								const auto AfterSecondKnotUndo = CanvasGraph();
+								PF_CHECK(Tests, AfterSecondKnotUndo.Nodes.size() == BeforeMaterialRoute.Nodes.size() + 1 &&
+									AfterSecondKnotUndo.Connections.size() == BeforeMaterialRoute.Connections.size() + 1);
+								PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+									PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == BeforeMaterialRoute);
+								PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+									PulseForgeEditor::EditorDocumentCommand::Redo) &&
+									EditorRegistry.DispatchFocusedCommand(*GestureSession,
+										PulseForgeEditor::EditorDocumentCommand::Redo) &&
+									EditorRegistry.DispatchFocusedCommand(*GestureSession,
+										PulseForgeEditor::EditorDocumentCommand::Redo) && CanvasGraph() == AfterMaterialRoute);
+								CheckAdapterPublication();
+								const auto BodyStartPoint = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::PinScreenPosition(
+									*GestureSession, ScalarFree, true, 0);
+								const auto AddBody = PresentedNode(AddNode);
+								PF_CHECK(Tests, BodyStartPoint.has_value() && AddBody.has_value());
+								if (BodyStartPoint && AddBody)
+								{
+									const ImVec2 BodyStart((*BodyStartPoint)[0], (*BodyStartPoint)[1]);
+									const auto AddInputScreen = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::PinScreenPosition(
+										*GestureSession, AddNode, false, 0);
+									const auto AddOutputScreen = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::PinScreenPosition(
+										*GestureSession, AddNode, true, 0);
+									PF_CHECK(Tests, AddInputScreen.has_value() && AddOutputScreen.has_value());
+									if (!AddInputScreen || !AddOutputScreen) return;
+									const ImVec2 BodyDrop(((*AddInputScreen)[0] + (*AddOutputScreen)[0]) * 0.5f,
+										(std::min)((*AddInputScreen)[1], (*AddOutputScreen)[1]) - 20.0f);
+									const ImVec2 BodyKnot((BodyStart.x + BodyDrop.x) * 0.5f + 16.0f,
+										(BodyStart.y + BodyDrop.y) * 0.5f - 42.0f);
+									const auto BeforeBodyDrop = CanvasGraph();
+									FocusGestureHost = true;
+									DrawGestureFrame(BodyStart);
+									DrawGestureFrame(BodyStart, true);
+									DrawGestureFrame(BodyKnot, true);
+									DrawGestureFrame(BodyKnot, true, false, false, false, true);
+									DrawGestureFrame(BodyKnot, true, false, false, false, false);
+									DrawGestureFrame(BodyDrop, true);
+									const auto BodyHover = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+										*GestureCanvas, *Embedded);
+									PF_CHECK(Tests, BodyHover.HoveredNode != 0 && BodyHover.HoveredPin == 0);
+									DrawGestureFrame(BodyDrop);
+									const auto MaterialBodyDrop = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+										*GestureCanvas, *Embedded);
+									const auto AfterBodyDrop = CanvasGraph();
+									PF_CHECK(Tests, MaterialBodyDrop.ReleaseCommitSucceeded &&
+										MaterialBodyDrop.ReleaseTargetPin.IsNil() && !MaterialBodyDrop.ContextualSearchOpen &&
+										AfterBodyDrop.Nodes.size() == BeforeBodyDrop.Nodes.size() + 1 &&
+										AfterBodyDrop.Connections.size() == BeforeBodyDrop.Connections.size() + 1);
+									if (MaterialBodyDrop.ReleaseCommitSucceeded)
+									PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+										PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == BeforeBodyDrop);
+								}
+								const auto CancelSourcePoint = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::PinScreenPosition(
+									*GestureSession, ScalarFree, true, 0);
+								if (CancelSourcePoint)
+								{
+									const ImVec2 CancelStart((*CancelSourcePoint)[0], (*CancelSourcePoint)[1]);
+									const ImVec2 CancelKnot((CancelStart.x + RouteTarget.x) * 0.5f,
+										(CancelStart.y + RouteTarget.y) * 0.5f - 60.0f);
+									const auto BeforeOffCanvasCancel = CanvasGraph();
+									const uint64_t RevisionBeforeOffCanvasCancel =
+										Drafts.GetContentRevision(ProjectValue, GestureMaterial->ID);
+									DrawGestureFrame(CancelStart);
+									DrawGestureFrame(CancelStart, true);
+									DrawGestureFrame(CancelKnot, true);
+									DrawGestureFrame(CancelKnot, true, false, false, false, true);
+									PF_CHECK(Tests, PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+										*GestureCanvas, *Embedded).Active);
+									DrawGestureFrame(ImVec2(-40.0f, -40.0f));
+									const auto CanceledRoute = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+										*GestureCanvas, *Embedded);
+									PF_CHECK(Tests, !CanceledRoute.Active && !CanceledRoute.ReleaseCommitRequested &&
+										CanvasGraph() == BeforeOffCanvasCancel &&
+										Drafts.GetContentRevision(ProjectValue, GestureMaterial->ID) == RevisionBeforeOffCanvasCancel);
+								}
+							}
+							const auto EmptySearchSource = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::PinScreenPosition(
+								*GestureSession, ScalarFree, true, 0);
+							if (EmptySearchSource)
+							{
+								const auto BeforeEmptySearchRoute = CanvasGraph();
+								const ImVec2 EmptyRouteStart((*EmptySearchSource)[0], (*EmptySearchSource)[1]);
+								std::vector<ImVec2> EmptyRouteBackground;
+								FocusGestureHost = true;
+								for (float Y = 260.0f; Y <= 1660.0f && EmptyRouteBackground.size() < 2; Y += 80.0f)
+									for (float X = 260.0f; X <= 1360.0f && EmptyRouteBackground.size() < 2; X += 80.0f)
+									{
+										const ImVec2 Candidate(X, Y);
+										DrawGestureFrame(Candidate);
+										const auto CandidateState = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+											*GestureCanvas, *Embedded);
+										const auto FarEnough = [&EmptyRouteBackground, &EmptyRouteStart](ImVec2 Point)
+										{
+											const auto DistanceSquared = [](ImVec2 Left, ImVec2 Right)
+											{
+												const float X = Left.x - Right.x;
+												const float Y = Left.y - Right.y;
+												return X * X + Y * Y;
+											};
+											return DistanceSquared(Point, EmptyRouteStart) > 100.0f * 100.0f &&
+												std::all_of(EmptyRouteBackground.begin(), EmptyRouteBackground.end(),
+													[&](ImVec2 Existing) { return DistanceSquared(Point, Existing) > 180.0f * 180.0f; });
+										};
+										if (CandidateState.PointerInCanvasBackground && FarEnough(Candidate))
+										{
+											EmptyRouteBackground.push_back(Candidate);
+										}
+									}
+								PF_CHECK(Tests, EmptyRouteBackground.size() == 2);
+								if (EmptyRouteBackground.size() == 2)
+								{
+									const ImVec2 EmptyRouteKnot = EmptyRouteBackground[0];
+									const ImVec2 EmptyRouteDrop = EmptyRouteBackground[1];
+									FocusGestureHost = true;
+									DrawGestureFrame(EmptyRouteStart);
+									DrawGestureFrame(EmptyRouteStart, true);
+									const auto EmptyStartState = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+										*GestureCanvas, *Embedded);
+									DrawGestureFrame(EmptyRouteKnot, true);
+									const auto EmptyDragState = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+										*GestureCanvas, *Embedded);
+									DrawGestureFrame(EmptyRouteKnot, true, false, false, false, true);
+									const auto EmptyKnotState = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+										*GestureCanvas, *Embedded);
+									const bool CapturedKnot = EmptyKnotState.Active && EmptyKnotState.KnotPositions.size() == 1;
+									PF_CHECK(Tests, EmptyStartState.HasPendingStart && CapturedKnot &&
+										EmptyKnotState.PointerInCanvasBackground);
+									if (CapturedKnot)
+									{
+										DrawGestureFrame(EmptyRouteKnot, true, false, false, false, false);
+										std::optional<ImVec2> ActiveRouteDrop;
+										const auto TryRouteDrop = [&](ImVec2 Candidate)
+										{
+											DrawGestureFrame(Candidate, true);
+											const auto CandidateState = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+												*GestureCanvas, *Embedded);
+											const float DX = Candidate.x - EmptyRouteKnot.x;
+											const float DY = Candidate.y - EmptyRouteKnot.y;
+											if (CandidateState.Active && CandidateState.PointerInCanvasBackground &&
+												DX * DX + DY * DY > 180.0f * 180.0f)
+												ActiveRouteDrop = Candidate;
+										};
+										for (const ImVec2 Candidate : EmptyRouteBackground)
+										{
+											TryRouteDrop(Candidate);
+											if (ActiveRouteDrop) break;
+										}
+										for (float Y = 260.0f; Y <= 1660.0f && !ActiveRouteDrop; Y += 80.0f)
+											for (float X = 260.0f; X <= 1360.0f && !ActiveRouteDrop; X += 80.0f)
+												TryRouteDrop(ImVec2(X, Y));
+										PF_CHECK(Tests, ActiveRouteDrop.has_value());
+										if (ActiveRouteDrop)
+										{
+											DrawGestureFrame(*ActiveRouteDrop);
+											const auto EmptyReleaseState = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+												*GestureCanvas, *Embedded);
+							DrawGestureFrame(*ActiveRouteDrop);
+											const auto OpenEmptySearch = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+												*GestureCanvas, *Embedded);
+							const auto PartialRouteGraph = CanvasGraph();
+										const auto NewRouteNode = std::find_if(PartialRouteGraph.Nodes.begin(), PartialRouteGraph.Nodes.end(),
+											[&BeforeEmptySearchRoute](const auto& Node)
+											{ return std::none_of(BeforeEmptySearchRoute.Nodes.begin(), BeforeEmptySearchRoute.Nodes.end(),
+												[&Node](const auto& Existing) { return Existing.ID == Node.ID; }); });
+										const PulseForge::UUID RouteSearchPin = NewRouteNode == PartialRouteGraph.Nodes.end()
+											? PulseForge::UUID{} : FindPinID(PartialRouteGraph, NewRouteNode->ID, "out");
+										const auto DropInCanvas = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::ScreenToCanvas(
+											*GestureCanvas, *Embedded, { ActiveRouteDrop->x, ActiveRouteDrop->y });
+										const bool EmptySearchRoutePublished = OpenEmptySearch.ContextualSearchOpen &&
+											OpenEmptySearch.SearchActive && OpenEmptySearch.SearchSourcePin == RouteSearchPin &&
+											!OpenEmptySearch.SearchActionTypeKeys.empty() &&
+											OpenEmptySearch.SearchDropScreen.X == ActiveRouteDrop->x &&
+											OpenEmptySearch.SearchDropScreen.Y == ActiveRouteDrop->y &&
+											std::abs(OpenEmptySearch.SearchDropPoint.X - DropInCanvas.X) < 0.1 &&
+											std::abs(OpenEmptySearch.SearchDropPoint.Y - DropInCanvas.Y) < 0.1 &&
+											PartialRouteGraph.Nodes.size() == BeforeEmptySearchRoute.Nodes.size() + 1 &&
+											PartialRouteGraph.Connections.size() == BeforeEmptySearchRoute.Connections.size() + 1;
+										PF_CHECK(Tests, EmptyReleaseState.ReleaseCommitSucceeded &&
+											EmptyReleaseState.SearchActive && EmptySearchRoutePublished);
+										if (OpenEmptySearch.SearchActive)
+										{
+											DrawGestureFrame(*ActiveRouteDrop, false, false, false, true);
+										DrawGestureFrame(*ActiveRouteDrop);
+											const auto DismissedEmptySearch = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+												*GestureCanvas, *Embedded);
+											PF_CHECK(Tests, !DismissedEmptySearch.ContextualSearchOpen && CanvasGraph() == PartialRouteGraph);
+											CheckAdapterPublication();
+											PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+												PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == BeforeEmptySearchRoute);
+											PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+												PulseForgeEditor::EditorDocumentCommand::Redo) && CanvasGraph() == PartialRouteGraph);
+											PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+												PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == BeforeEmptySearchRoute);
+											}
+										else if (EmptyReleaseState.ReleaseCommitSucceeded)
+										{
+											DrawGestureFrame(*ActiveRouteDrop, false, false, false, true);
+											DrawGestureFrame(*ActiveRouteDrop);
+											PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+												PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == BeforeEmptySearchRoute);
+										}
+									}
+								}
+							}
+
+							}
+							// Double-clicking a saved Material wire inserts the domain-typed reroute through
+							// the common controller and preserves the selected downstream link identity.
+							const PulseForge::UUID MaterialDoubleClickLinkID(41, 9);
+							const auto BeforeMaterialDoubleClick = CanvasGraph();
+							const auto MaterialDoubleClickHit = FindMaterialLinkPoint(MaterialDoubleClickLinkID,
+								MaterialPinScreen(FloatReroute, true, 0), MaterialPinScreen(OutputNode, false, 2));
+							PF_CHECK(Tests, MaterialDoubleClickHit.has_value());
+							if (MaterialDoubleClickHit)
+							{
+								DrawGestureFrame(*MaterialDoubleClickHit);
+								DrawGestureFrame(*MaterialDoubleClickHit, true);
+								DrawGestureFrame(*MaterialDoubleClickHit, false);
+								DrawGestureFrame(*MaterialDoubleClickHit);
+								DrawGestureFrame(*MaterialDoubleClickHit, true);
+								DrawGestureFrame(*MaterialDoubleClickHit, false);
+								DrawGestureFrame(*MaterialDoubleClickHit);
+								const auto AfterMaterialDoubleClick = CanvasGraph();
+								const auto PreservedDownstream = std::find_if(AfterMaterialDoubleClick.Connections.begin(),
+									AfterMaterialDoubleClick.Connections.end(), [MaterialDoubleClickLinkID](const auto& Link)
+									{ return Link.ID == MaterialDoubleClickLinkID; });
+								const auto InsertedMaterialReroute = std::find_if(AfterMaterialDoubleClick.Nodes.begin(),
+									AfterMaterialDoubleClick.Nodes.end(), [&BeforeMaterialDoubleClick](const auto& Node)
+									{
+										return Node.TypeKey == "pulseforge.reroute.float" &&
+											std::none_of(BeforeMaterialDoubleClick.Nodes.begin(), BeforeMaterialDoubleClick.Nodes.end(),
+											[&Node](const auto& Existing) { return Existing.ID == Node.ID; });
+									});
+								PF_CHECK(Tests, AfterMaterialDoubleClick.Nodes.size() == BeforeMaterialDoubleClick.Nodes.size() + 1 &&
+									AfterMaterialDoubleClick.Connections.size() == BeforeMaterialDoubleClick.Connections.size() + 1 &&
+									PreservedDownstream != AfterMaterialDoubleClick.Connections.end() &&
+									PreservedDownstream->InputPin == FindPinID(AfterMaterialDoubleClick, OutputNode, "roughness") &&
+									InsertedMaterialReroute != AfterMaterialDoubleClick.Nodes.end() &&
+									std::any_of(AfterMaterialDoubleClick.Connections.begin(), AfterMaterialDoubleClick.Connections.end(),
+										[&](const auto& Link)
+										{
+											return Link.ID != MaterialDoubleClickLinkID &&
+												Link.OutputPin == FindPinID(AfterMaterialDoubleClick, FloatReroute, "out") &&
+												Link.InputPin == FindPinID(AfterMaterialDoubleClick, InsertedMaterialReroute->ID, "in");
+										}));
+								CheckAdapterPublication();
+								PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+									PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == BeforeMaterialDoubleClick);
+								PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+									PulseForgeEditor::EditorDocumentCommand::Redo) && CanvasGraph() == AfterMaterialDoubleClick);
+								CheckAdapterPublication();
+								PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+									PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == BeforeMaterialDoubleClick);
+							}
+
+							// Material UV reroute policy must also survive the common live R-route path.
+							auto* UVRouteDraft = Drafts.FindDraft(ProjectValue, GestureMaterial->ID);
+							const auto BeforeUVRouteSetup = CanvasGraph();
+							const PulseForge::UUID UVTextureLinkID(41, 10);
+							PF_CHECK(Tests, UVRouteDraft && UVRouteDraft->Graph.has_value());
+							if (UVRouteDraft && UVRouteDraft->Graph)
+							{
+								PF_CHECK(Tests, Drafts.BeginEdit(ProjectValue, GestureMaterial->ID, *UVRouteDraft));
+								const auto UVTextureLink = std::find_if(UVRouteDraft->Graph->Connections.begin(),
+									UVRouteDraft->Graph->Connections.end(), [UVTextureLinkID](const auto& Link)
+									{ return Link.ID == UVTextureLinkID; });
+								PF_CHECK(Tests, UVTextureLink != UVRouteDraft->Graph->Connections.end());
+								if (UVTextureLink != UVRouteDraft->Graph->Connections.end())
+									UVRouteDraft->Graph->Connections.erase(UVTextureLink);
+								PF_CHECK(Tests, Documents.MarkEdited(GestureIdentity));
+								Drafts.FinalizePendingEdits(false);
+								DrawGestureFrame(ImVec2(900.0f, 850.0f));
+								const auto BeforeUVRoute = CanvasGraph();
+								const auto UVRouteStartPoint = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::PinScreenPosition(
+									*GestureSession, UVNode, true, 0);
+								const auto UVRouteTargetPoint = PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::PinScreenPosition(
+									*GestureSession, TextureNode, false, 0);
+								PF_CHECK(Tests, UVRouteStartPoint && UVRouteTargetPoint);
+								if (UVRouteStartPoint && UVRouteTargetPoint)
+								{
+									const ImVec2 UVRouteStart((*UVRouteStartPoint)[0], (*UVRouteStartPoint)[1]);
+									const ImVec2 UVRouteTarget((*UVRouteTargetPoint)[0], (*UVRouteTargetPoint)[1]);
+									const ImVec2 UVKnot((UVRouteStart.x + UVRouteTarget.x) * 0.5f + 18.0f,
+										(UVRouteStart.y + UVRouteTarget.y) * 0.5f - 36.0f);
+									DrawGestureFrame(UVRouteStart);
+									DrawGestureFrame(UVRouteStart, true);
+									DrawGestureFrame(UVKnot, true);
+									DrawGestureFrame(UVKnot, true, false, false, false, true);
+									DrawGestureFrame(UVKnot, true, false, false, false, false);
+									DrawGestureFrame(UVRouteTarget);
+									const auto AfterUVRoute = CanvasGraph();
+									const auto UVReroute = std::find_if(AfterUVRoute.Nodes.begin(), AfterUVRoute.Nodes.end(),
+										[&BeforeUVRoute](const auto& Node)
+										{
+											return Node.TypeKey == "pulseforge.reroute.uv" &&
+												std::none_of(BeforeUVRoute.Nodes.begin(), BeforeUVRoute.Nodes.end(),
+												[&Node](const auto& Existing) { return Existing.ID == Node.ID; });
+										});
+									PF_CHECK(Tests, AfterUVRoute.Nodes.size() == BeforeUVRoute.Nodes.size() + 1 &&
+										AfterUVRoute.Connections.size() == BeforeUVRoute.Connections.size() + 2 &&
+										UVReroute != AfterUVRoute.Nodes.end() &&
+										std::any_of(AfterUVRoute.Connections.begin(), AfterUVRoute.Connections.end(),
+											[&](const auto& Link)
+											{
+											return Link.OutputPin == FindPinID(AfterUVRoute, UVNode, "uv") &&
+												Link.InputPin == FindPinID(AfterUVRoute, UVReroute->ID, "in");
+											}) &&
+										std::any_of(AfterUVRoute.Connections.begin(), AfterUVRoute.Connections.end(),
+											[&](const auto& Link)
+											{
+											return Link.OutputPin == FindPinID(AfterUVRoute, UVReroute->ID, "out") &&
+												Link.InputPin == FindPinID(AfterUVRoute, TextureNode, "uv");
+											}));
+									CheckAdapterPublication();
+									PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+										PulseForgeEditor::EditorDocumentCommand::Undo) &&
+										CanvasGraph().Connections.size() == BeforeUVRoute.Connections.size() + 1 &&
+										CanvasGraph().Nodes.size() == BeforeUVRoute.Nodes.size() + 1);
+									PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+										PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == BeforeUVRoute);
+									PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+										PulseForgeEditor::EditorDocumentCommand::Redo) &&
+										EditorRegistry.DispatchFocusedCommand(*GestureSession,
+											PulseForgeEditor::EditorDocumentCommand::Redo) && CanvasGraph() == AfterUVRoute);
+									CheckAdapterPublication();
+									PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+										PulseForgeEditor::EditorDocumentCommand::Undo) &&
+										EditorRegistry.DispatchFocusedCommand(*GestureSession,
+											PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == BeforeUVRoute);
+								}
+								PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+									PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == BeforeUVRouteSetup);
+							}
+							const ImVec2 CommandPoint(1000.0f, 600.0f);
+							const auto PressGraphKey = [&](ImGuiKey Key, bool Control)
+							{
+								FocusGestureHost = true;
+								DrawGestureFrame(CommandPoint);
+								DrawGestureFrame(CommandPoint, false, false, Control, false, false, Key, true);
+								DrawGestureFrame(CommandPoint, false, false, Control, false, false, Key, false);
+								DrawGestureFrame(CommandPoint);
+							};
+
+						// Exercise the common clipboard, deletion and node-move commands through the
+						// registered Material document. Every resulting graph is checked against the
+						// authoritative Material draft rather than a detached graph fixture.
+						PulseForgeEditor::EditorGraphDocumentEditorTestAccess::SetSelectedNodes(*GestureCanvas,
+							*Embedded, {});
+						FocusGestureHost = true;
+						DrawGestureFrame(CommandPoint, true);
+						DrawGestureFrame(CommandPoint, false);
+						PulseForgeEditor::EditorGraphDocumentEditorTestAccess::SetSelectedNodes(*GestureCanvas,
+							*Embedded, { AddNode, MultiplyNode });
+						const auto BeforeClipboard = CanvasGraph();
+						PressGraphKey(ImGuiKey_C, true);
+						const std::string ScalarClipboard = MaterialGraphTestClipboard;
+						PF_CHECK(Tests, ScalarClipboard.find("PulseForgeGraphClipboard") != std::string::npos);
+						PressGraphKey(ImGuiKey_V, true);
+						const auto AfterPaste = CanvasGraph();
+						std::vector<const PulseForgeEditor::EditorGraphNode*> PastedNodes;
+						for (const auto& Node : AfterPaste.Nodes)
+							if (std::none_of(BeforeClipboard.Nodes.begin(), BeforeClipboard.Nodes.end(),
+								[&Node](const auto& Existing) { return Existing.ID == Node.ID; }))
+								PastedNodes.push_back(&Node);
+						PF_CHECK(Tests, PastedNodes.size() == 2 && AfterPaste.Nodes.size() == BeforeClipboard.Nodes.size() + 2 &&
+							AfterPaste.Connections.size() == BeforeClipboard.Connections.size() + 1 &&
+							MaterialGraphTestClipboard == ScalarClipboard);
+						const auto FindPastedType = [&PastedNodes](std::string_view Type)
+						{
+							const auto Node = std::find_if(PastedNodes.begin(), PastedNodes.end(), [Type](const auto* Candidate)
+								{ return Candidate->TypeKey == Type; });
+							return Node == PastedNodes.end() ? static_cast<const PulseForgeEditor::EditorGraphNode*>(nullptr) : *Node;
+						};
+					const auto* PastedAddNode = FindPastedType("pulseforge.material.add");
+					const auto* PastedMultiplyNode = FindPastedType("pulseforge.material.multiply");
+						const auto OriginalClipboardAdd = std::find_if(BeforeClipboard.Nodes.begin(), BeforeClipboard.Nodes.end(),
+							[AddNode](const auto& Node) { return Node.ID == AddNode; });
+						const auto OriginalClipboardMultiply = std::find_if(BeforeClipboard.Nodes.begin(), BeforeClipboard.Nodes.end(),
+							[MultiplyNode](const auto& Node) { return Node.ID == MultiplyNode; });
+						PF_CHECK(Tests, PastedAddNode && PastedMultiplyNode && OriginalClipboardAdd != BeforeClipboard.Nodes.end() &&
+						OriginalClipboardMultiply != BeforeClipboard.Nodes.end() && PastedAddNode->ID != AddNode &&
+						PastedMultiplyNode->ID != MultiplyNode &&
+						std::abs((PastedMultiplyNode->X - PastedAddNode->X) -
+							(OriginalClipboardMultiply->X - OriginalClipboardAdd->X)) < 0.01 &&
+							std::any_of(AfterPaste.Connections.begin(), AfterPaste.Connections.end(), [&, PastedAddNode, PastedMultiplyNode](const auto& Link)
+								{ return Link.OutputPin == FindPinID(AfterPaste, PastedAddNode->ID, "result") &&
+									Link.InputPin == FindPinID(AfterPaste, PastedMultiplyNode->ID, "a"); }));
+						if (!PastedAddNode || !PastedMultiplyNode || OriginalClipboardAdd == BeforeClipboard.Nodes.end() ||
+							OriginalClipboardMultiply == BeforeClipboard.Nodes.end() ||
+							std::abs((PastedMultiplyNode->X - PastedAddNode->X) -
+								(OriginalClipboardMultiply->X - OriginalClipboardAdd->X)) >= 0.01)
+							std::cerr << "Material multi-paste arrangement: add=" << (PastedAddNode ? PastedAddNode->X : -999.0) << ","
+								<< (PastedAddNode ? PastedAddNode->Y : -999.0) << " multiply=" <<
+								(PastedMultiplyNode ? PastedMultiplyNode->X : -999.0) << "," <<
+								(PastedMultiplyNode ? PastedMultiplyNode->Y : -999.0) << " expectedDelta=" <<
+								(OriginalClipboardMultiply != BeforeClipboard.Nodes.end() && OriginalClipboardAdd != BeforeClipboard.Nodes.end()
+									? OriginalClipboardMultiply->X - OriginalClipboardAdd->X : -999.0) << "\n";
+						if (!std::any_of(AfterPaste.Connections.begin(), AfterPaste.Connections.end(), [&, PastedAddNode, PastedMultiplyNode](const auto& Link)
+							{ return PastedAddNode && PastedMultiplyNode && Link.OutputPin == FindPinID(AfterPaste, PastedAddNode->ID, "result") &&
+								Link.InputPin == FindPinID(AfterPaste, PastedMultiplyNode->ID, "a"); }))
+						{
+							std::cerr << "Material pasted internal wire missing: addNode=" << (PastedAddNode ? PastedAddNode->ID.ToString() : "nil")
+								<< " multiplyNode=" << (PastedMultiplyNode ? PastedMultiplyNode->ID.ToString() : "nil") << "\n";
+							for (const auto* Node : PastedNodes)
+							{
+								std::cerr << "  pasted " << Node->TypeKey << " id=" << Node->ID.ToString() << " pos=" << Node->X << "," << Node->Y << " pins=";
+								for (const auto& Pin : Node->Pins) std::cerr << Pin.Key << ":" << Pin.ID.ToString() << " ";
+								std::cerr << "\n";
+							}
+							for (const auto& Link : AfterPaste.Connections)
+								if (Link.ID != PulseForge::UUID(41, 6))
+									std::cerr << "  link=" << Link.ID.ToString() << " output=" << Link.OutputPin.ToString() <<
+										" input=" << Link.InputPin.ToString() << "\n";
+						}
+						CheckAdapterPublication();
+						const std::string ClipboardBeforeDuplicate = MaterialGraphTestClipboard;
+						PressGraphKey(ImGuiKey_D, true);
+						const auto AfterDuplicate = CanvasGraph();
+						PF_CHECK(Tests, AfterDuplicate.Nodes.size() == AfterPaste.Nodes.size() + 2 &&
+							AfterDuplicate.Connections.size() == AfterPaste.Connections.size() + 1 &&
+							MaterialGraphTestClipboard == ClipboardBeforeDuplicate);
+						CheckAdapterPublication();
+						PulseForgeEditor::EditorGraphDocumentEditorTestAccess::SetSelectedNodes(*GestureCanvas,
+							*Embedded, { ScalarA });
+						PressGraphKey(ImGuiKey_X, true);
+						const auto AfterCut = CanvasGraph();
+						PF_CHECK(Tests, std::none_of(AfterCut.Nodes.begin(), AfterCut.Nodes.end(),
+							[ScalarA](const auto& Node) { return Node.ID == ScalarA; }) &&
+							AfterCut.Nodes.size() + 1 == AfterDuplicate.Nodes.size());
+						PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+							PulseForgeEditor::EditorDocumentCommand::Undo));
+						PF_CHECK(Tests, CanvasGraph() == AfterDuplicate);
+						PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+							PulseForgeEditor::EditorDocumentCommand::Redo));
+						PF_CHECK(Tests, CanvasGraph() == AfterCut);
+						PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+							PulseForgeEditor::EditorDocumentCommand::Undo));
+						PF_CHECK(Tests, CanvasGraph() == AfterDuplicate);
+						DrawGestureFrame(CommandPoint); // Rebuild native handles after the document-history publication.
+						PulseForgeEditor::EditorGraphDocumentEditorTestAccess::SetSelectedNodes(*GestureCanvas,
+							*Embedded, { ScalarA });
+						PF_CHECK(Tests, PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetSelectedNodes(
+							*GestureCanvas, *Embedded) == std::vector<PulseForge::UUID>{ ScalarA });
+						PressGraphKey(ImGuiKey_Delete, false);
+						PF_CHECK(Tests, CanvasGraph() == AfterCut);
+						PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+							PulseForgeEditor::EditorDocumentCommand::Undo));
+						PF_CHECK(Tests, CanvasGraph() == AfterDuplicate);
+						DrawGestureFrame(CommandPoint);
+						PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+							PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == AfterPaste);
+						PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+							PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == BeforeClipboard);
+						DrawGestureFrame(CommandPoint);
+						PulseForgeEditor::EditorGraphDocumentEditorTestAccess::SetSelectedNodes(*GestureCanvas, *Embedded, {});
+						if (const auto* DraftBeforeSave = Drafts.FindDraft(ProjectValue, GestureMaterial->ID);
+							DraftBeforeSave && DraftBeforeSave->Graph)
+						{
+							const auto SourceValidation = ValidateMaterialGraphSource(*DraftBeforeSave->Graph);
+							if (!SourceValidation.IsValid())
+								for (const auto& Diagnostic : SourceValidation.Diagnostics)
+								{
+									std::cerr << "Material graph before mixed-history save: node=" << Diagnostic.Node.ToString() <<
+										" pin=" << Diagnostic.Pin.ToString() << " message=" << Diagnostic.Message << "\n";
+								}
+						}
+						PF_CHECK(Tests, EditorRegistry.Save(*GestureSession));
+						PF_CHECK(Tests, !Drafts.IsDirty(ProjectValue, GestureMaterial->ID) && !GestureSession->IsDirty());
+						const auto SavedGraphBeforeMixedHistory = CanvasGraph();
+						auto* const MixedHistoryDraft = Drafts.FindDraft(ProjectValue, GestureMaterial->ID);
+						PF_CHECK(Tests, MixedHistoryDraft != nullptr);
+						if (!MixedHistoryDraft) return;
+						const MaterialAssetDesc SavedMaterialBeforeMixedHistory = *MixedHistoryDraft;
+						const float SavedRoughnessBeforeMixedHistory = MixedHistoryDraft->RoughnessFactor;
+						PF_CHECK(Tests, Drafts.BeginEdit(ProjectValue, GestureMaterial->ID, SavedMaterialBeforeMixedHistory));
+						MixedHistoryDraft->RoughnessFactor = 0.37f;
+						Drafts.FinalizePendingEdits(false);
+						PF_CHECK(Tests, Documents.MarkEdited(GestureIdentity) && Drafts.IsDirty(ProjectValue, GestureMaterial->ID) &&
+							std::abs(Drafts.FindDraft(ProjectValue, GestureMaterial->ID)->RoughnessFactor - 0.37f) < 1.0e-5f);
+						const auto BeforeMixedGraphEdit = CanvasGraph();
+						const auto ScalarFreeOutput = FindPinID(BeforeMixedGraphEdit, ScalarFree, "value");
+						const auto MixedGraphSearch = SearchAndChoose(ScalarFreeOutput, ImVec2(1280.0f, 700.0f),
+							"pulseforge.reroute.float");
+						const auto AfterMixedGraphEdit = CanvasGraph();
+						PF_CHECK(Tests, MixedGraphSearch.Type == "pulseforge.reroute.float" &&
+							AfterMixedGraphEdit.Nodes.size() == BeforeMixedGraphEdit.Nodes.size() + 1 &&
+							AfterMixedGraphEdit.Connections.size() == BeforeMixedGraphEdit.Connections.size() + 1);
+						CheckAdapterPublication();
+						const auto MoveBaseline = CanvasGraph();
+						const auto ColorMoveNode = std::find_if(MoveBaseline.Nodes.begin(), MoveBaseline.Nodes.end(),
+							[&ColorSearch](const auto& Node) { return Node.ID == ColorSearch.NodeID; });
+						PF_CHECK(Tests, ColorMoveNode != MoveBaseline.Nodes.end());
+						if (ColorMoveNode != MoveBaseline.Nodes.end())
+						{
+							const auto KnotCenter = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::CanvasToScreen(
+								*GestureCanvas, *Embedded, { ColorMoveNode->X, ColorMoveNode->Y });
+							const ImVec2 Start(static_cast<float>(KnotCenter.X), static_cast<float>(KnotCenter.Y));
+							const ImVec2 End(Start.x + 65.0f, Start.y + 42.0f);
+							const auto BeforeMove = CanvasGraph();
+							DrawGestureFrame(Start);
+							DrawGestureFrame(Start, true);
+							DrawGestureFrame(Start, false);
+							const auto SelectedKnot = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetSelectedNodes(
+								*GestureCanvas, *Embedded);
+							PF_CHECK(Tests, std::find(SelectedKnot.begin(), SelectedKnot.end(), ColorSearch.NodeID) != SelectedKnot.end());
+							DrawGestureFrame(Start, true);
+							DrawGestureFrame(End, true);
+							DrawGestureFrame(End, true);
+							DrawGestureFrame(End, false);
+							const auto AfterMove = CanvasGraph();
+							const auto MovedNode = std::find_if(AfterMove.Nodes.begin(), AfterMove.Nodes.end(),
+								[&ColorSearch](const auto& Node) { return Node.ID == ColorSearch.NodeID; });
+							const auto BeforeMoveNode = std::find_if(BeforeMove.Nodes.begin(), BeforeMove.Nodes.end(),
+								[&ColorSearch](const auto& Node) { return Node.ID == ColorSearch.NodeID; });
+							PF_CHECK(Tests, MovedNode != AfterMove.Nodes.end() && BeforeMoveNode != BeforeMove.Nodes.end() &&
+								(MovedNode->X != BeforeMoveNode->X || MovedNode->Y != BeforeMoveNode->Y) &&
+								AfterMove.Connections == BeforeMove.Connections);
+							CheckAdapterPublication();
+							if (MovedNode != AfterMove.Nodes.end() && BeforeMoveNode != BeforeMove.Nodes.end() &&
+								(MovedNode->X != BeforeMoveNode->X || MovedNode->Y != BeforeMoveNode->Y))
+							{
+								PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+									PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == BeforeMove);
+								PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+									PulseForgeEditor::EditorDocumentCommand::Redo) && CanvasGraph() == AfterMove);
+								PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+									PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == MoveBaseline &&
+									std::abs(Drafts.FindDraft(ProjectValue, GestureMaterial->ID)->RoughnessFactor - 0.37f) < 1.0e-5f &&
+								Drafts.IsDirty(ProjectValue, GestureMaterial->ID));
+								PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+									PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == BeforeMixedGraphEdit &&
+									std::abs(Drafts.FindDraft(ProjectValue, GestureMaterial->ID)->RoughnessFactor - 0.37f) < 1.0e-5f &&
+									Drafts.IsDirty(ProjectValue, GestureMaterial->ID));
+								PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+									PulseForgeEditor::EditorDocumentCommand::Undo) && CanvasGraph() == SavedGraphBeforeMixedHistory &&
+									std::abs(Drafts.FindDraft(ProjectValue, GestureMaterial->ID)->RoughnessFactor -
+										SavedRoughnessBeforeMixedHistory) < 1.0e-5f &&
+									!Drafts.IsDirty(ProjectValue, GestureMaterial->ID) && !GestureSession->IsDirty());
+								PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+									PulseForgeEditor::EditorDocumentCommand::Redo) && CanvasGraph() == SavedGraphBeforeMixedHistory &&
+									std::abs(Drafts.FindDraft(ProjectValue, GestureMaterial->ID)->RoughnessFactor - 0.37f) < 1.0e-5f);
+								PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+									PulseForgeEditor::EditorDocumentCommand::Redo) && CanvasGraph() == AfterMixedGraphEdit);
+								PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*GestureSession,
+									PulseForgeEditor::EditorDocumentCommand::Redo) && CanvasGraph() == AfterMove &&
+									Drafts.IsDirty(ProjectValue, GestureMaterial->ID) && GestureSession->IsDirty());
+								CheckAdapterPublication();
+								PF_CHECK(Tests, EditorRegistry.Save(*GestureSession) &&
+									!Drafts.IsDirty(ProjectValue, GestureMaterial->ID) && !GestureSession->IsDirty());
+							}
+						}
+							CheckAdapterPublication();
+							const bool GestureSavedByEditor = EditorRegistry.Save(*GestureSession);
+							if (!GestureSavedByEditor) std::cerr << "Registered Material gesture save failed: " << Actions.SaveError << "\n";
+							PF_CHECK(Tests, GestureSavedByEditor);
+						}
+						PF_CHECK(Tests, Documents.Close(GestureIdentity,
+							PulseForgeEditor::EditorDocumentCloseChoice::Discard, {}, [](const auto&) { return true; }) ==
+							PulseForgeEditor::EditorDocumentCloseStatus::Closed);
+					}
+				}
+			}
 			}
 		}
 		}

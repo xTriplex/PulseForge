@@ -142,6 +142,25 @@ namespace PulseForgeEditor
 		m_Drafts.FinalizePendingEdits(HasActiveImGuiItem);
 	}
 
+	void EditorMaterialDraftController::FinalizePendingEdits(
+		const PulseForge::Project& Project, bool HasActiveImGuiItem, EditorDocumentManager& Documents)
+	{
+		m_Drafts.FinalizePendingEdits(HasActiveImGuiItem);
+		if (HasActiveImGuiItem) return;
+
+		// A property edit marks its document session as edited when the widget changes. If bounded history
+		// admission rejected that edit, the draft has been restored to its saved history state; reconcile
+		// that session without adding another revision or marking the restored draft dirty.
+		for (const auto& [Identity, Session] : Documents.GetSessions())
+		{
+			(void)Session;
+			if (Identity.Project != Project.GetDescription().ID || Identity.Kind != EditorDocumentKind::Material) continue;
+			if (!m_Drafts.IsDirty(MakeKey(Project, Identity.Asset)))
+				if (auto* MutableSession = Documents.Find(Identity))
+					MutableSession->SavedRevision = MutableSession->Revision;
+		}
+	}
+
 	std::optional<bool> EditorMaterialDraftController::ApplyHistoryStep(
 		const PulseForge::Project& Project, const PulseForge::AssetID& Asset, bool Redo, EditorDocumentManager& Documents)
 	{

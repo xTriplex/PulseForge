@@ -1292,9 +1292,17 @@ namespace PulseForgeEditor
 		Node.Pins.reserve(Definition->Pins.size());
 		for (const auto& PinDefinition : Definition->Pins)
 		{
-			auto PinID = NewID();
-			if (!PinID) return std::unexpected(PinID.error());
-			Node.Pins.push_back(EditorGraphPin{ *PinID, PinDefinition.Key, PinDefinition.Direction,
+			PulseForge::UUID PinID;
+			if (Schema.PinIdentityPolicy)
+				PinID = Schema.PinIdentityPolicy(Node.ID, Node.TypeKey, PinDefinition.Key, PinDefinition.Direction);
+			else
+			{
+				auto GeneratedPinID = NewID();
+				if (!GeneratedPinID) return std::unexpected(GeneratedPinID.error());
+				PinID = *GeneratedPinID;
+			}
+			if (PinID.IsNil()) return std::unexpected("The graph schema returned an invalid pin identity");
+			Node.Pins.push_back(EditorGraphPin{ PinID, PinDefinition.Key, PinDefinition.Direction,
 				PinDefinition.Type, PinDefinition.Cardinality, PinDefinition.DefaultValue });
 		}
 		return Node;
@@ -1501,6 +1509,14 @@ namespace PulseForgeEditor
 		std::vector<EditorGraphNodeCreationAction> Actions;
 		if (Graph.SchemaKey != Schema.Key || Graph.SchemaVersion != Schema.Version) return Actions;
 		if (Graph.Nodes.size() >= MaximumNodes) return Actions;
+		std::vector<const EditorGraphNodeDefinition*> Definitions;
+		Definitions.reserve(Schema.Nodes.size() + GraphRerouteDefinitions().size());
+		for (const auto& Definition : Schema.Nodes) Definitions.push_back(&Definition);
+		if ((!Schema.ConnectionPolicy && !Schema.GraphValidationPolicy) || Schema.ReroutePolicyAware)
+			for (const auto& Definition : GraphRerouteDefinitions())
+				if (std::find(Schema.RerouteTypes.begin(), Schema.RerouteTypes.end(), Definition.Pins.front().Type) !=
+					Schema.RerouteTypes.end())
+					Definitions.push_back(&Definition);
 		GraphIndex Index;
 		const EditorGraphPin* SourcePin = nullptr;
 		const EditorGraphNode* SourceNode = nullptr;
@@ -1529,8 +1545,9 @@ namespace PulseForgeEditor
 			return *TopologyResults[CacheIndex];
 		};
 
-		for (const auto& Definition : Schema.Nodes)
+		for (const EditorGraphNodeDefinition* DefinitionPointer : Definitions)
 		{
+			const EditorGraphNodeDefinition& Definition = *DefinitionPointer;
 			if (!SourcePinID)
 			{
 				Actions.push_back({ Definition.TypeKey, Definition.Label, std::nullopt, {} });
@@ -1822,7 +1839,15 @@ namespace PulseForgeEditor
 			}
 			EditorGraph Candidate = History.Graph();
 			EditorGraph Copied{ History.Graph().ID, Schema.Key, Schema.Version, Parsed.Nodes, Parsed.Connections };
-			const auto ClipboardDiagnostics = ValidateEditorGraph(Copied, Schema);
+			// A clipboard payload is intentionally a partial subgraph. Domain graph policies
+			// (for example, a Material graph's exactly-one-output rule) apply only after the
+			// nodes have been merged into the authoritative document. Keep the common structural
+			// validation here, then let History.Replace validate the complete candidate with the
+			// full destination schema.
+			EditorGraphSchema ClipboardSchema = Schema;
+			ClipboardSchema.ConnectionPolicy = {};
+			ClipboardSchema.GraphValidationPolicy = {};
+			const auto ClipboardDiagnostics = ValidateEditorGraph(Copied, ClipboardSchema);
 			if (!ClipboardDiagnostics.empty()) return std::unexpected("Clipboard subgraph is invalid: " + ClipboardDiagnostics.front().Message);
 			double MinimumX = Parsed.Nodes.front().X;
 			double MinimumY = Parsed.Nodes.front().Y;
@@ -1844,8 +1869,17 @@ namespace PulseForgeEditor
 				for (auto& PinValue : Node.Pins)
 				{
 					const auto OldPin = PinValue.ID;
-					auto NewPin = NewID(); if (!NewPin) return std::unexpected(NewPin.error());
-					PinRemapped.emplace(OldPin, *NewPin); PinValue.ID = *NewPin;
+					PulseForge::UUID NewPin;
+					if (Schema.PinIdentityPolicy)
+						NewPin = Schema.PinIdentityPolicy(Node.ID, Node.TypeKey, PinValue.Key, PinValue.Direction);
+					else
+					{
+						auto GeneratedPin = NewID();
+						if (!GeneratedPin) return std::unexpected(GeneratedPin.error());
+						NewPin = *GeneratedPin;
+					}
+					if (NewPin.IsNil()) return std::unexpected("The graph schema returned an invalid pin identity");
+					PinRemapped.emplace(OldPin, NewPin); PinValue.ID = NewPin;
 				}
 				Candidate.Nodes.push_back(std::move(Node));
 			}
@@ -1853,8 +1887,12 @@ namespace PulseForgeEditor
 			{
 				auto NewConnection = NewID(); if (!NewConnection) return std::unexpected(NewConnection.error());
 				Connection.ID = *NewConnection;
-				Connection.OutputPin = PinRemapped.at(Connection.OutputPin);
-				Connection.InputPin = PinRemapped.at(Connection.InputPin);
+				const auto Output = PinRemapped.find(Connection.OutputPin);
+				const auto Input = PinRemapped.find(Connection.InputPin);
+				if (Output == PinRemapped.end() || Input == PinRemapped.end())
+					return std::unexpected("Clipboard connection references a pin outside the copied subgraph");
+				Connection.OutputPin = Output->second;
+				Connection.InputPin = Input->second;
 				Candidate.Connections.push_back(Connection);
 			}
 			std::string Error;

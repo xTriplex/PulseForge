@@ -1,5 +1,4 @@
 #pragma once
-
 #include "Editor/EditorDocumentEditorRegistry.h"
 #include "Editor/EditorMaterialPreviewService.h"
 
@@ -16,6 +15,8 @@ namespace PulseForge
 
 namespace PulseForgeEditor
 {
+	class EditorGraphDocumentEditor;
+
 	class EditorAssetSelector;
 	class EditorMaterialDetailsActionSink;
 	class EditorMaterialDetailsPanel;
@@ -69,6 +70,8 @@ namespace PulseForgeEditor
 
 	struct EditorMaterialDocumentEditorTestAccess final
 	{
+		[[nodiscard]] static EditorGraphDocumentEditor* GraphCanvas(EditorDocumentSession& Session);
+		[[nodiscard]] static EditorDocumentSession* EmbeddedGraphSession(EditorDocumentSession& Session);
 		static void EnableCanvasTestCapture(EditorDocumentSession& Session);
 		[[nodiscard]] static uint64_t GraphCanvasDrawCount(const EditorDocumentSession& Session);
 		[[nodiscard]] static std::optional<std::array<float, 2>> PinScreenPosition(

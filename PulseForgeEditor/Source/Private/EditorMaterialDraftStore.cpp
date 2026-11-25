@@ -1,6 +1,8 @@
 #include "Editor/EditorMaterialDraftStore.h"
 
 #include <cstdint>
+#include <limits>
+#include <type_traits>
 #include <utility>
 
 namespace PulseForgeEditor
@@ -11,6 +13,31 @@ namespace PulseForgeEditor
 		{
 			++Revision;
 			if (Revision == 0) ++Revision;
+		}
+
+		size_t AddEstimatedBytes(size_t Total, size_t Amount) noexcept
+		{
+			return Amount > (std::numeric_limits<size_t>::max)() - Total
+				? (std::numeric_limits<size_t>::max)() : Total + Amount;
+		}
+
+		size_t MultiplyEstimatedBytes(size_t Count, size_t ElementSize) noexcept
+		{
+			return Count && ElementSize > (std::numeric_limits<size_t>::max)() / Count
+				? (std::numeric_limits<size_t>::max)() : Count * ElementSize;
+		}
+
+		size_t EstimateMaterialHistorySnapshotBytes(const PulseForge::MaterialAssetDesc& Snapshot) noexcept
+		{
+			size_t Total = sizeof(PulseForge::MaterialAssetDesc);
+			if (!Snapshot.Graph) return Total;
+			Total = AddEstimatedBytes(Total, MultiplyEstimatedBytes(
+				Snapshot.Graph->Nodes.capacity(), sizeof(PulseForge::MaterialGraphNode)));
+			Total = AddEstimatedBytes(Total, MultiplyEstimatedBytes(
+				Snapshot.Graph->Connections.capacity(), sizeof(PulseForge::MaterialGraphConnection)));
+			for (const auto& Node : Snapshot.Graph->Nodes)
+				Total = AddEstimatedBytes(Total, Node.ParameterName.capacity());
+			return Total;
 		}
 	} // namespace
 
@@ -112,6 +139,18 @@ namespace PulseForgeEditor
 		return Found && Found->Draft ? Found->ContentRevision : 0;
 	}
 
+	size_t EditorMaterialDraftStore::GetHistoryStateCount(std::string_view Key) const noexcept
+	{
+		const Entry* const Found = FindEntry(Key);
+		return Found ? Found->History.GetStateCount() : 0;
+	}
+
+	size_t EditorMaterialDraftStore::GetHistoryRetainedBytes(std::string_view Key) const noexcept
+	{
+		const Entry* const Found = FindEntry(Key);
+		return Found ? Found->History.GetRetainedBytes(EstimateMaterialHistorySnapshotBytes) : 0;
+	}
+
 	bool EditorMaterialDraftStore::BeginEdit(std::string_view Key, const PulseForge::MaterialAssetDesc& InitialState)
 	{
 		Entry* const Found = FindEntry(Key);
@@ -132,12 +171,15 @@ namespace PulseForgeEditor
 		if (States.empty()) return {};
 		try
 		{
-			const PulseForge::MaterialAssetDesc FinalState = States.back();
+			static_assert(std::is_nothrow_move_assignable_v<PulseForge::MaterialAssetDesc>,
+				"Material graph history publication requires a no-throw draft move after admission");
+			PulseForge::MaterialAssetDesc FinalState = States.back();
 			EditorSnapshotHistory<PulseForge::MaterialAssetDesc> NextHistory = Found->History;
-			if (!NextHistory.RecordSequence(States))
-				return std::unexpected("The complete graph edit sequence could not be admitted to Material history");
+			if (!NextHistory.RecordBoundedSequence(States, m_HistoryLimits.MaximumStates, m_HistoryLimits.MaximumBytes,
+				m_HistoryLimits.MaximumPreparationBytes, EstimateMaterialHistorySnapshotBytes))
+				return std::unexpected("The complete graph edit sequence exceeds the Material history budget or could not be staged");
 			Found->History = std::move(NextHistory);
-			*Found->Draft = FinalState;
+			*Found->Draft = std::move(FinalState);
 			for (size_t Index = 0; Index < States.size(); ++Index)
 				AdvanceContentRevision(Found->ContentRevision);
 			Found->Dirty = Found->History.IsDirty();
@@ -160,8 +202,19 @@ namespace PulseForgeEditor
 			if (State.Draft)
 			{
 				if (State.History.IsEmpty()) State.History.Reset(*State.EditStart);
-				State.History.Record(*State.Draft);
-				State.Dirty = State.History.IsDirty();
+				if (State.History.RecordBounded(*State.Draft, m_HistoryLimits.MaximumStates, m_HistoryLimits.MaximumBytes,
+					m_HistoryLimits.MaximumPreparationBytes, EstimateMaterialHistorySnapshotBytes))
+				{
+					State.Dirty = State.History.IsDirty();
+					State.Error.reset();
+				}
+				else
+				{
+					*State.Draft = std::move(*State.EditStart);
+					AdvanceContentRevision(State.ContentRevision);
+					State.Dirty = State.History.IsDirty();
+					State.Error = "The Material edit exceeded the bounded history budget; the prior draft value was restored.";
+				}
 			}
 			State.EditStart.reset();
 		}
