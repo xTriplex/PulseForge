@@ -791,11 +791,30 @@ namespace
 			const auto FullRoute = Drafts.RecordSequence(Key, RouteStates);
 			PF_CHECK(Tests, FullRoute && Drafts.GetHistoryStateCount(Key) == 129 &&
 				Drafts.GetHistoryRetainedBytes(Key) <= 32 * 1024 * 1024 && Drafts.IsDirty(Key));
-			for (size_t Step = 0; Step < PulseForgeEditor::EditorGraphCommandHistory::MaximumSnapshots; ++Step)
+			const size_t FullRouteRetainedBytes = Drafts.GetHistoryRetainedBytes(Key);
+			for (size_t Step = PulseForgeEditor::EditorGraphCommandHistory::MaximumSnapshots; Step > 0; --Step)
+			{
+				PF_CHECK(Tests, Drafts.CanUndo(Key));
 				PF_CHECK(Tests, Drafts.ApplyHistoryStep(Key, false).value_or(false));
+				const MaterialAssetDesc* const Current = Drafts.FindDraft(Key);
+				const float ExpectedRoughness = Step == 1 ? Initial.RoughnessFactor : RouteStates[Step - 2].RoughnessFactor;
+				PF_CHECK(Tests, Current && Current->RoughnessFactor == ExpectedRoughness);
+				PF_CHECK(Tests, Drafts.GetHistoryStateCount(Key) == 129 &&
+					Drafts.GetHistoryRetainedBytes(Key) == FullRouteRetainedBytes);
+				PF_CHECK(Tests, Drafts.IsDirty(Key) == (Step != 1));
+			}
+			PF_CHECK(Tests, !Drafts.CanUndo(Key) && !Drafts.IsDirty(Key));
 			PF_CHECK(Tests, Drafts.FindDraft(Key)->RoughnessFactor == Initial.RoughnessFactor && !Drafts.IsDirty(Key));
 			for (size_t Step = 0; Step < PulseForgeEditor::EditorGraphCommandHistory::MaximumSnapshots; ++Step)
+			{
+				PF_CHECK(Tests, Drafts.CanRedo(Key));
 				PF_CHECK(Tests, Drafts.ApplyHistoryStep(Key, true).value_or(false));
+				const MaterialAssetDesc* const Current = Drafts.FindDraft(Key);
+				PF_CHECK(Tests, Current && Current->RoughnessFactor == RouteStates[Step].RoughnessFactor);
+				PF_CHECK(Tests, Drafts.GetHistoryStateCount(Key) == 129 &&
+					Drafts.GetHistoryRetainedBytes(Key) == FullRouteRetainedBytes && Drafts.IsDirty(Key));
+			}
+			PF_CHECK(Tests, !Drafts.CanRedo(Key));
 			PF_CHECK(Tests, Drafts.FindDraft(Key)->RoughnessFactor == RouteStates.back().RoughnessFactor && Drafts.IsDirty(Key));
 			const auto BeforeTooManySteps = *Drafts.FindDraft(Key);
 			const uint64_t BeforeTooManyRevision = Drafts.GetContentRevision(Key);
