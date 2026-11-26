@@ -62,6 +62,14 @@ namespace PulseForgeEditor
 		Always
 	};
 
+	struct EditorGraphNumericEditPolicy
+	{
+		double Step = 0.1;
+		double FastStep = 1.0;
+		std::optional<double> Minimum;
+		std::optional<double> Maximum;
+	};
+
 	enum class EditorGraphCyclePolicy : uint8_t
 	{
 		Reject,
@@ -79,6 +87,7 @@ namespace PulseForgeEditor
 		EditorGraphPinDefaultControl DefaultControl = EditorGraphPinDefaultControl::WhenDisconnected;
 		bool Hideable = true;
 		bool Required = false;
+		std::optional<EditorGraphNumericEditPolicy> NumericEdit;
 	};
 
 	struct EditorGraphNodeDefinition
@@ -108,6 +117,10 @@ namespace PulseForgeEditor
 		std::function<std::optional<std::string>(const EditorGraph&, const EditorGraphConnectionPolicyContext&)>
 			ConnectionPolicy;
 		std::function<std::optional<EditorGraphDiagnostic>(const EditorGraph&)> GraphValidationPolicy;
+		std::function<std::optional<std::string>(const EditorGraph&, std::span<const PulseForge::UUID>)>
+			NodeDeletionPolicy;
+		std::function<std::optional<std::string>(const EditorGraph&, const EditorGraphPin&, const EditorGraphValue&)>
+			PinDefaultValuePolicy;
 		// Domain schemas may expose a narrowly declared implicit connection (for example scalar to base color).
 		// Every other schema keeps the default exact-type rule.
 		std::function<bool(EditorGraphPinType, EditorGraphPinType)> PinTypeCompatibilityPolicy;
@@ -438,6 +451,8 @@ namespace PulseForgeEditor
 		EditorGraphCommandHistory& History, const EditorGraphSchema& Schema,
 		std::string_view TypeKey, std::string_view NewNodePinKey,
 		PulseForge::UUID SourcePinID, double X, double Y);
+	[[nodiscard]] std::expected<void, std::string> CanDeleteEditorGraphNodes(
+		const EditorGraph& Graph, const EditorGraphSchema& Schema, std::span<const PulseForge::UUID> NodeIDs);
 	[[nodiscard]] std::expected<void, std::string> DeleteEditorGraphNodes(
 		EditorGraphCommandHistory& History, const EditorGraphSchema& Schema,
 		const std::vector<PulseForge::UUID>& NodeIDs);

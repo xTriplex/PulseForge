@@ -1356,6 +1356,9 @@ namespace PulseForgeEditor
 				if (!Expected || Expected->Direction != PinValue.Direction || Expected->Type != PinValue.Type ||
 					Expected->Cardinality != PinValue.Cardinality || !IsValueCompatible(PinValue.Type, PinValue.DefaultValue))
 					Add("pin.schema", "Graph pin does not match its stable schema definition", PinValue.ID);
+				if (Schema.PinDefaultValuePolicy)
+					if (auto Reason = Schema.PinDefaultValuePolicy(Graph, PinValue, PinValue.DefaultValue))
+						Add("pin.default", *Reason, PinValue.ID);
 				if (!PinKeys.insert(PinValue.Key).second) Add("pin.duplicate", "Node contains a duplicate pin key", PinValue.ID);
 			}
 		}
@@ -1965,6 +1968,7 @@ namespace PulseForgeEditor
 	std::expected<void, std::string> DeleteEditorGraphNodes(EditorGraphCommandHistory& History, const EditorGraphSchema& Schema,
 		const std::vector<PulseForge::UUID>& NodeIDs)
 	{
+		if (auto Deletion = CanDeleteEditorGraphNodes(History.Graph(), Schema, NodeIDs); !Deletion) return Deletion;
 		std::unordered_set<PulseForge::UUID, PulseForge::UUIDHash> Selected(NodeIDs.begin(), NodeIDs.end());
 		if (Selected.empty()) return {};
 		std::string Error;
@@ -1980,6 +1984,22 @@ namespace PulseForgeEditor
 					{ return Pins.contains(Connection.OutputPin) || Pins.contains(Connection.InputPin); }), Graph.Connections.end());
 				return {};
 			}, Error)) return std::unexpected(Error);
+		return {};
+	}
+
+	std::expected<void, std::string> CanDeleteEditorGraphNodes(
+		const EditorGraph& Graph, const EditorGraphSchema& Schema, std::span<const PulseForge::UUID> NodeIDs)
+	{
+		std::unordered_set<PulseForge::UUID, PulseForge::UUIDHash> Unique;
+		Unique.reserve(NodeIDs.size());
+		for (const PulseForge::UUID ID : NodeIDs)
+		{
+			if (!Unique.insert(ID).second) continue;
+			if (std::none_of(Graph.Nodes.begin(), Graph.Nodes.end(), [ID](const auto& Node) { return Node.ID == ID; }))
+				return std::unexpected("A selected graph node no longer exists");
+		}
+		if (Schema.NodeDeletionPolicy)
+			if (auto Reason = Schema.NodeDeletionPolicy(Graph, NodeIDs)) return std::unexpected(std::move(*Reason));
 		return {};
 	}
 
@@ -2521,6 +2541,9 @@ namespace PulseForgeEditor
 			!IsValidUtf8(std::get<std::string>(Value)))
 			return std::unexpected("String graph defaults must contain valid UTF-8");
 		if (!IsValueCompatible(ExistingPin->Type, Value)) return std::unexpected("Default value does not match the pin's declared type");
+		if (Schema.PinDefaultValuePolicy)
+			if (auto Reason = Schema.PinDefaultValuePolicy(History.Graph(), *ExistingPin, Value))
+				return std::unexpected(std::move(*Reason));
 		std::string Error;
 		if (!History.Execute(Schema, [PinID, Value = std::move(Value)](EditorGraph& Graph) mutable -> std::expected<void, std::string>
 		{

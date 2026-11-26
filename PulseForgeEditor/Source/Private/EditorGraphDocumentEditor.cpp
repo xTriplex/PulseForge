@@ -2636,8 +2636,20 @@ namespace PulseForgeEditor
 				if (Pin.Type == EditorGraphPinType::Float)
 				{
 					double Number = std::get<double>(Value);
-					Changed = ImGui::InputDouble(Widget.c_str(), &Number, 0.1, 1.0, "%.3f");
-					if (Changed) Value = Number;
+					const auto& NumericEdit = Row.Definition->NumericEdit;
+					const double Step = NumericEdit ? NumericEdit->Step : 0.1;
+					const double FastStep = NumericEdit ? NumericEdit->FastStep : 1.0;
+					Changed = ImGui::InputDouble(Widget.c_str(), &Number, Step, FastStep, "%.3f");
+					if (Changed)
+					{
+						if (!std::isfinite(Number)) Number = std::get<double>(Value);
+						else if (NumericEdit)
+						{
+							if (NumericEdit->Minimum) Number = (std::max)(Number, *NumericEdit->Minimum);
+							if (NumericEdit->Maximum) Number = (std::min)(Number, *NumericEdit->Maximum);
+						}
+						Value = Number;
+					}
 				}
 				else if (Pin.Type == EditorGraphPinType::Vector3 || Pin.Type == EditorGraphPinType::Color)
 				{
@@ -2989,14 +3001,29 @@ namespace PulseForgeEditor
 		std::vector<PulseForge::UUID> DeletedNodes;
 		if (!BlockCanvasRequests)
 		{
+			const std::vector<PulseForge::UUID> SelectionAtDelete = CaptureSelectedNodeIDs();
+			std::optional<std::string> SelectionDeleteError;
+			if (!SelectionAtDelete.empty())
+				if (auto CanDelete = CanDeleteEditorGraphNodes(State->History.Graph(), State->Schema, SelectionAtDelete);
+					!CanDelete) SelectionDeleteError = CanDelete.error();
 			NodeEditor::BeginDelete();
 			NodeEditor::LinkId DeletedLink;
 			while (NodeEditor::QueryDeletedLink(&DeletedLink))
 			{
 				if (auto It = State->Identities.find(DeletedLink.Get()); It != State->Identities.end())
 				{
-					DeletedLinks.push_back(It->second);
-					NodeEditor::AcceptDeletedItem();
+					if (SelectionDeleteError)
+					{
+						// Reject links reported as part of a protected-node selection too. Otherwise
+						// the output could remain while its incident wires disappear for one frame.
+						State->Error = *SelectionDeleteError;
+						NodeEditor::RejectDeletedItem();
+					}
+					else
+					{
+						DeletedLinks.push_back(It->second);
+						NodeEditor::AcceptDeletedItem();
+					}
 				}
 				else NodeEditor::RejectDeletedItem();
 			}
@@ -3005,8 +3032,22 @@ namespace PulseForgeEditor
 			{
 				if (auto It = State->Identities.find(DeletedNode.Get()); It != State->Identities.end())
 				{
-					DeletedNodes.push_back(It->second);
-					NodeEditor::AcceptDeletedItem();
+					std::vector<PulseForge::UUID> DeleteCandidate = SelectionAtDelete;
+					if (std::find(DeleteCandidate.begin(), DeleteCandidate.end(), It->second) == DeleteCandidate.end())
+						DeleteCandidate.push_back(It->second);
+					auto CanDelete = SelectionDeleteError
+						? std::expected<void, std::string>(std::unexpected(*SelectionDeleteError))
+						: CanDeleteEditorGraphNodes(State->History.Graph(), State->Schema, DeleteCandidate);
+					if (!CanDelete)
+					{
+						State->Error = CanDelete.error();
+						NodeEditor::RejectDeletedItem();
+					}
+					else
+					{
+						DeletedNodes.push_back(It->second);
+						NodeEditor::AcceptDeletedItem();
+					}
 				}
 				else NodeEditor::RejectDeletedItem();
 			}
@@ -4141,7 +4182,9 @@ namespace PulseForgeEditor
 				else if (State->History.HasOpenTransaction()) State->Error = "Finish the active graph edit before using this shortcut";
 				else if (ShortcutCut && !SelectedNodeIDs.empty())
 				{
-					if (PublishGraphClipboard(SelectedNodeIDs))
+					auto CanDelete = CanDeleteEditorGraphNodes(State->History.Graph(), State->Schema, SelectedNodeIDs);
+					if (!CanDelete) State->Error = CanDelete.error();
+					else if (PublishGraphClipboard(SelectedNodeIDs))
 					{
 						auto Deleted = DeleteEditorGraphNodes(State->History, State->Schema, SelectedNodeIDs);
 						if (!Deleted) State->Error = Deleted.error();

@@ -128,6 +128,18 @@ namespace PulseForgeEditor
 		PulseForge::MaterialAssetDesc* Draft = &Loaded->get();
 		const PulseForge::MaterialAssetDesc MaterialBeforeEdit = *Draft;
 		PulseForge::MaterialAssetDesc& Material = *Draft;
+		if (m_CapturePropertyBoundsForTesting)
+		{
+			m_MetallicControlBoundsForTesting.reset();
+			m_RoughnessControlBoundsForTesting.reset();
+		}
+		const auto CapturePropertyBounds = [this](std::optional<std::array<float, 4>>& Bounds)
+		{
+			if (!m_CapturePropertyBoundsForTesting) return;
+			const ImVec2 Minimum = ImGui::GetItemRectMin();
+			const ImVec2 Maximum = ImGui::GetItemRectMax();
+			Bounds = std::array<float, 4>{ Minimum.x, Minimum.y, Maximum.x, Maximum.y };
+		};
 		bool Changed = false;
 		bool UseTwoColumnLayout = GetMaterialPropertyLayout(ImGui::GetContentRegionAvail().x) == MaterialPropertyLayout::TwoColumn;
 		bool PropertyTableOpen = false;
@@ -214,9 +226,11 @@ namespace PulseForgeEditor
 					const MaterialValuePairLayout PairLayout = GetMaterialValuePairLayout(AvailableWidth, ItemSpacing);
 					ImGui::SetNextItemWidth(PairLayout.FirstWidth);
 					Changed |= ImGui::DragFloat("##MaterialMetallic", &Material.MetallicFactor, 0.01f, 0.0f, 1.0f, "M %.3f");
+					CapturePropertyBounds(m_MetallicControlBoundsForTesting);
 					if (!PairLayout.Stacked) ImGui::SameLine(0.0f, ItemSpacing);
 					ImGui::SetNextItemWidth(PairLayout.SecondWidth);
 					Changed |= ImGui::DragFloat("##MaterialRoughness", &Material.RoughnessFactor, 0.01f, 0.0f, 1.0f, "R %.3f");
+					CapturePropertyBounds(m_RoughnessControlBoundsForTesting);
 				});
 			DrawMaterialPropertyRow("Metallic-Roughness Map",
 				[&]

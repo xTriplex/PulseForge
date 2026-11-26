@@ -133,7 +133,7 @@ namespace PulseForgeEditor
 		if (!Current || !Project || Project->GetDescription().ID != Session.Identity.Project) return false;
 		PulseForge::MaterialAssetDesc* const Draft = m_Drafts.FindDraft(*Project, Session.Identity.Asset);
 		if (!Draft || !Draft->Graph) return true;
-		auto Graph = ToEditorMaterialGraph(*Draft->Graph);
+		auto Graph = ToEditorMaterialGraph(*Draft);
 		if (!Graph)
 		{
 			Current->Error = "Could not adapt the saved Material graph to the shared editor: " + Graph.error();
@@ -231,7 +231,7 @@ namespace PulseForgeEditor
 				const uint64_t DraftRevision = m_Drafts.GetContentRevision(*Project, Session.Identity.Asset);
 				if (!Current->GraphSession || Current->AdaptedDraftRevision != DraftRevision)
 				{
-					auto Adapted = ToEditorMaterialGraph(*Draft->Graph);
+					auto Adapted = ToEditorMaterialGraph(*Draft);
 					if (!Adapted)
 						Current->Error = "Could not adapt the current Material graph: " + Adapted.error();
 					else
@@ -277,7 +277,7 @@ namespace PulseForgeEditor
 							// publishes the new embedded history base.
 							const PulseForge::MaterialAssetDesc* Updated = m_Drafts.FindDraft(*Project, Asset);
 							auto Canonical = Updated && Updated->Graph
-								? ToEditorMaterialGraph(*Updated->Graph)
+								? ToEditorMaterialGraph(*Updated)
 								: std::expected<EditorGraph, std::string>(std::unexpected("The committed Material graph is unavailable"));
 							if (!Canonical || !Current->GraphSession ||
 								!m_GraphCanvas->SetEmbeddedGraph(*Current->GraphSession, std::move(*Canonical)))
@@ -294,7 +294,7 @@ namespace PulseForgeEditor
 							if (!Changed || !*Changed) return false;
 							PulseForge::MaterialAssetDesc* Updated = m_Drafts.FindDraft(*Project, Asset);
 							if (!Updated || !Updated->Graph) return false;
-							auto Adapted = ToEditorMaterialGraph(*Updated->Graph);
+							auto Adapted = ToEditorMaterialGraph(*Updated);
 							if (!Adapted || !Current->GraphSession ||
 								!m_GraphCanvas->SetEmbeddedGraph(*Current->GraphSession, std::move(*Adapted))) return false;
 							Current->AdaptedDraftRevision = m_Drafts.GetContentRevision(*Project, Asset);
@@ -361,7 +361,7 @@ namespace PulseForgeEditor
 		PulseForge::MaterialAssetDesc* Draft = m_Drafts.FindDraft(*Project, Session.Identity.Asset);
 		if (Current && Draft && Draft->Graph && Current->GraphSession)
 		{
-			auto Adapted = ToEditorMaterialGraph(*Draft->Graph);
+			auto Adapted = ToEditorMaterialGraph(*Draft);
 			if (!Adapted || !m_GraphCanvas->SetEmbeddedGraph(*Current->GraphSession, std::move(*Adapted))) return false;
 			Current->AdaptedDraftRevision = m_Drafts.GetContentRevision(*Project, Session.Identity.Asset);
 		}

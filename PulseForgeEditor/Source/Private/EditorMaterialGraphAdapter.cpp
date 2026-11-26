@@ -1,6 +1,7 @@
 #include "Editor/EditorMaterialGraphAdapter.h"
 
 #include <algorithm>
+#include <cmath>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -185,8 +186,28 @@ namespace PulseForgeEditor
 		{
 			return Output == Input || (Output == EditorGraphPinType::Float && Input == EditorGraphPinType::Color);
 		};
+		Schema.NodeDeletionPolicy = [](const EditorGraph& Graph, std::span<const PulseForge::UUID> NodeIDs)
+			-> std::optional<std::string>
+		{
+			for (const PulseForge::UUID ID : NodeIDs)
+				if (std::any_of(Graph.Nodes.begin(), Graph.Nodes.end(), [ID](const auto& Node)
+					{ return Node.ID == ID && Node.TypeKey == "pulseforge.material.pbr-output"; }))
+					return "PBR Output is required and can't be deleted.";
+			return std::nullopt;
+		};
+		Schema.PinDefaultValuePolicy = [](const EditorGraph&, const EditorGraphPin& Pin, const EditorGraphValue& Value)
+			-> std::optional<std::string>
+		{
+			if (Pin.Key != "metallic" && Pin.Key != "roughness") return std::nullopt;
+			if (!std::holds_alternative<double>(Value) || !std::isfinite(std::get<double>(Value)) ||
+				std::get<double>(Value) < 0.0 || std::get<double>(Value) > 1.0)
+				return "Metallic and Roughness defaults must be finite values in the range [0, 1].";
+			return std::nullopt;
+		};
 		Schema.GraphValidationPolicy = [](const EditorGraph& Graph) -> std::optional<EditorGraphDiagnostic>
 		{
+			if (const auto Fallbacks = GetEditorMaterialGraphFallbackValues(Graph); !Fallbacks)
+				return EditorGraphDiagnostic{ "material.fallback", Fallbacks.error(), Graph.ID };
 			const auto Validation = PulseForge::ValidateMaterialGraphSource(ToSourceUnchecked(Graph));
 			const auto Invalid = std::find_if(Validation.Diagnostics.begin(), Validation.Diagnostics.end(),
 				[](const auto& Diagnostic) { return Diagnostic.Kind != MaterialGraphDiagnosticKind::IncompleteAuthoring; });
@@ -224,13 +245,36 @@ namespace PulseForgeEditor
 				  MakePin("roughness", "Roughness", Input, EditorGraphPinType::Float, 1.0,
 					EditorGraphPinDefaultControl::WhenDisconnected, true) } }
 		};
+		auto OutputDefinition = std::find_if(Schema.Nodes.begin(), Schema.Nodes.end(), [](const auto& Node)
+			{ return Node.TypeKey == "pulseforge.material.pbr-output"; });
+		if (OutputDefinition != Schema.Nodes.end())
+			for (auto& Pin : OutputDefinition->Pins)
+				if (Pin.Key == "metallic" || Pin.Key == "roughness")
+					Pin.NumericEdit = EditorGraphNumericEditPolicy{ .Step = 0.01, .FastStep = 0.01,
+						.Minimum = 0.0, .Maximum = 1.0 };
 		return Schema;
 	}
 
 	std::expected<EditorGraph, std::string> ToEditorMaterialGraph(const PulseForge::MaterialGraphSource& Source)
 	{
+		return ToEditorMaterialGraph(Source, {});
+	}
+
+	std::expected<EditorGraph, std::string> ToEditorMaterialGraph(
+		const PulseForge::MaterialAssetDesc& Material)
+	{
+		if (!Material.Graph) return std::unexpected("The Material does not contain a graph source");
+		return ToEditorMaterialGraph(*Material.Graph, { Material.MetallicFactor, Material.RoughnessFactor });
+	}
+
+	std::expected<EditorGraph, std::string> ToEditorMaterialGraph(
+		const PulseForge::MaterialGraphSource& Source, EditorMaterialGraphFallbackValues Fallbacks)
+	{
 		if (Source.Version != PulseForge::MaterialGraphSource::CurrentVersion)
 			return std::unexpected("The Material graph version is not supported by the editor adapter");
+		if (!std::isfinite(Fallbacks.MetallicFactor) || Fallbacks.MetallicFactor < 0.0f || Fallbacks.MetallicFactor > 1.0f ||
+			!std::isfinite(Fallbacks.RoughnessFactor) || Fallbacks.RoughnessFactor < 0.0f || Fallbacks.RoughnessFactor > 1.0f)
+			return std::unexpected("Material Metallic and Roughness factors must be finite values in the range [0, 1]");
 		const auto Schema = MakeMaterialGraphEditorSchema();
 		std::unordered_map<PulseForge::UUID, EditorGraphPinType, PulseForge::UUIDHash> Types;
 		std::unordered_set<PulseForge::UUID, PulseForge::UUIDHash> Visiting;
@@ -260,6 +304,10 @@ namespace PulseForgeEditor
 					if (OutputPin) Value = static_cast<double>(SourceNode.Value);
 				if (SourceNode.Kind == MaterialGraphNodeKind::ColorConstant && OutputPin)
 					Value = EditorGraphVector3{ SourceNode.Color[0], SourceNode.Color[1], SourceNode.Color[2] };
+				if (SourceNode.Kind == MaterialGraphNodeKind::PbrOutput && Pin.Key == "metallic")
+					Value = static_cast<double>(Fallbacks.MetallicFactor);
+				if (SourceNode.Kind == MaterialGraphNodeKind::PbrOutput && Pin.Key == "roughness")
+					Value = static_cast<double>(Fallbacks.RoughnessFactor);
 				Node.Pins.push_back({ PinID, Pin.Key, Pin.Direction, Pin.Type, Pin.Cardinality, std::move(Value) });
 			}
 			Graph.Nodes.push_back(std::move(Node));
@@ -269,6 +317,30 @@ namespace PulseForgeEditor
 			Graph.Connections.push_back({ Link.ID, GetMaterialGraphPinID(Link.OutputNode, true, 0),
 				GetMaterialGraphPinID(Link.InputNode, false, Link.InputSlot) });
 		return Graph;
+	}
+
+	std::expected<EditorMaterialGraphFallbackValues, std::string> GetEditorMaterialGraphFallbackValues(
+		const EditorGraph& Graph)
+	{
+		const auto Output = std::find_if(Graph.Nodes.begin(), Graph.Nodes.end(), [](const auto& Node)
+			{ return Node.TypeKey == "pulseforge.material.pbr-output"; });
+		if (Output == Graph.Nodes.end()) return std::unexpected("The Material graph has no PBR Output node");
+		const auto FindValue = [Output](std::string_view Key) -> std::expected<float, std::string>
+		{
+			const auto Pin = std::find_if(Output->Pins.begin(), Output->Pins.end(), [Key](const auto& Candidate)
+				{ return Candidate.Key == Key; });
+			if (Pin == Output->Pins.end() || !std::holds_alternative<double>(Pin->DefaultValue))
+				return std::unexpected("The PBR Output " + std::string(Key) + " fallback is missing or has the wrong type");
+			const double Value = std::get<double>(Pin->DefaultValue);
+			if (!std::isfinite(Value) || Value < 0.0 || Value > 1.0)
+				return std::unexpected("The PBR Output " + std::string(Key) + " fallback must be finite and in the range [0, 1]");
+			return static_cast<float>(Value);
+		};
+		auto Metallic = FindValue("metallic");
+		if (!Metallic) return std::unexpected(Metallic.error());
+		auto Roughness = FindValue("roughness");
+		if (!Roughness) return std::unexpected(Roughness.error());
+		return EditorMaterialGraphFallbackValues{ *Metallic, *Roughness };
 	}
 
 	std::expected<PulseForge::MaterialGraphSource, std::string> FromEditorMaterialGraph(const EditorGraph& Graph)

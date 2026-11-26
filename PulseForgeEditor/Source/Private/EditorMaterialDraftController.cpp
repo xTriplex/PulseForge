@@ -131,6 +131,12 @@ namespace PulseForgeEditor
 		return m_Drafts.GetContentRevision(MakeKey(Project, Asset));
 	}
 
+	size_t EditorMaterialDraftController::GetHistoryStateCount(
+		const PulseForge::Project& Project, const PulseForge::AssetID& Asset) const
+	{
+		return m_Drafts.GetHistoryStateCount(MakeKey(Project, Asset));
+	}
+
 	bool EditorMaterialDraftController::BeginEdit(
 		const PulseForge::Project& Project, const PulseForge::AssetID& Asset, const PulseForge::MaterialAssetDesc& InitialState)
 	{
@@ -196,10 +202,16 @@ namespace PulseForgeEditor
 			PulseForge::MaterialAssetDesc Previous = *Current;
 			for (const EditorGraph& Graph : GraphStates)
 			{
+				auto Fallbacks = GetEditorMaterialGraphFallbackValues(Graph);
+				if (!Fallbacks) return std::unexpected(Fallbacks.error());
 				auto MaterialGraph = FromEditorMaterialGraph(Graph);
 				if (!MaterialGraph) return std::unexpected(MaterialGraph.error());
-				if (Previous.Graph && *Previous.Graph == *MaterialGraph) continue;
+				if (Previous.Graph && *Previous.Graph == *MaterialGraph &&
+					Previous.MetallicFactor == Fallbacks->MetallicFactor &&
+					Previous.RoughnessFactor == Fallbacks->RoughnessFactor) continue;
 				Previous.Graph = std::move(*MaterialGraph);
+				Previous.MetallicFactor = Fallbacks->MetallicFactor;
+				Previous.RoughnessFactor = Fallbacks->RoughnessFactor;
 				Snapshots.push_back(Previous);
 			}
 		}
