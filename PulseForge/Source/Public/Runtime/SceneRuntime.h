@@ -264,8 +264,14 @@ namespace PulseForge
 
 	private:
 		friend struct SceneRuntimeTimerTestAccess;
+		friend struct SceneRuntimeSkeletalTestAccess;
 		void SetNextBlueprintDispatchBudgetForTesting(uint32_t Budget) noexcept;
 		[[nodiscard]] size_t GetPendingBlueprintTimerCountForTesting() const noexcept;
+		void SetSkeletalProductByteLimitForTesting(size_t Limit) noexcept;
+		[[nodiscard]] size_t GetSkeletalProductByteCountForTesting() const noexcept;
+		[[nodiscard]] size_t GetSkeletalProductCountForTesting() const noexcept;
+		[[nodiscard]] size_t GetSkeletalProductLoadCountForTesting() const noexcept;
+		[[nodiscard]] size_t GetSkeletalInstanceCountForTesting() const noexcept;
 
 		struct Impl;
 #if !defined(PF_COOKED_RUNTIME_ONLY)

@@ -8,6 +8,7 @@
 #include "Assets/CookedProductCodec.h"
 #include "Runtime/CookedContentProvider.h"
 #include "Runtime/PlayerSession.h"
+#include "Runtime/SceneRuntime.h"
 #include "Scene/Components/AudioSourceComponent.h"
 #include "Scene/Components/BlueprintComponent.h"
 #include "Scene/Components/BoxColliderComponent.h"
@@ -25,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -32,8 +34,57 @@
 #include <utility>
 #include <vector>
 
+namespace PulseForge
+{
+	struct SceneRuntimeSkeletalTestAccess final
+	{
+		static void SetProductByteLimit(SceneRuntime& Runtime, size_t Limit)
+		{
+			Runtime.SetSkeletalProductByteLimitForTesting(Limit);
+		}
+
+		[[nodiscard]] static size_t ProductBytes(const SceneRuntime& Runtime)
+		{
+			return Runtime.GetSkeletalProductByteCountForTesting();
+		}
+
+		[[nodiscard]] static size_t ProductCount(const SceneRuntime& Runtime)
+		{
+			return Runtime.GetSkeletalProductCountForTesting();
+		}
+
+		[[nodiscard]] static size_t ProductLoads(const SceneRuntime& Runtime)
+		{
+			return Runtime.GetSkeletalProductLoadCountForTesting();
+		}
+
+		[[nodiscard]] static size_t InstanceCount(const SceneRuntime& Runtime)
+		{
+			return Runtime.GetSkeletalInstanceCountForTesting();
+		}
+	};
+}
+
 namespace
 {
+	PulseForge::UUID MakeSkeletalRuntimeTestEntityID(uint64_t Sequence)
+	{
+		return { 0x7a00000000004000ull, Sequence };
+	}
+
+	PulseForge::MeshRendererComponent MakeSkeletalRuntimeTestComponent(
+		const PulseForge::AssetID& Asset,
+		std::string_view ProductKey,
+		std::string_view ClipKey)
+	{
+		PulseForge::MeshRendererComponent Component;
+		Component.MeshAsset = Asset;
+		Component.SkeletalProductKey = std::string(ProductKey);
+		Component.AnimationClipKey = std::string(ClipKey);
+		Component.AnimationLooping = true;
+		return Component;
+	}
+
 	std::vector<std::byte> MakeCookedSilentWave()
 	{
 		// One mono PCM16 sample at 44.1 kHz is sufficient to exercise the production decoder.
@@ -107,6 +158,411 @@ namespace
 			}
 		}
 		return Result;
+	}
+
+	void TestSkeletalRuntimeInstanceReconciliation(
+		TestRunner& Tests,
+		const std::shared_ptr<const PulseForge::CookedContentProvider>& Provider,
+		const PulseForge::AssetID& Asset,
+		std::string_view ProductKey,
+		std::string_view ClipKey)
+	{
+		using namespace PulseForge;
+		constexpr size_t InstanceLimit = 256;
+		const auto RunSwap = [&](bool AddedEntityVisitedFirst, bool RemoveWholeComponent)
+		{
+			Scene Source;
+			const UUID AddedID = MakeSkeletalRuntimeTestEntityID(AddedEntityVisitedFirst ? 1 : 2000);
+			const UUID RemovedID = MakeSkeletalRuntimeTestEntityID(AddedEntityVisitedFirst ? 1000 + InstanceLimit - 1 : 1000);
+			std::vector<UUID> InstanceIDs;
+			InstanceIDs.reserve(InstanceLimit);
+			if (AddedEntityVisitedFirst)
+			{
+				auto AddedActor = Source.CreateEntityWithUUID(AddedID, "Skeletal replacement actor");
+				PF_CHECK(Tests, AddedActor.has_value());
+				if (!AddedActor) return;
+			}
+			for (size_t Index = 0; Index < InstanceLimit; ++Index)
+			{
+				const UUID ID = MakeSkeletalRuntimeTestEntityID(1000 + Index);
+				auto Actor = Source.CreateEntityWithUUID(ID, "Skeletal capacity actor");
+				PF_CHECK(Tests, Actor.has_value());
+				if (!Actor) return;
+				PF_CHECK(Tests, Actor->SetMeshRenderer(MakeSkeletalRuntimeTestComponent(Asset, ProductKey, ClipKey)).has_value());
+				InstanceIDs.push_back(ID);
+			}
+			if (!AddedEntityVisitedFirst)
+			{
+				auto AddedActor = Source.CreateEntityWithUUID(AddedID, "Skeletal replacement actor");
+				PF_CHECK(Tests, AddedActor.has_value());
+				if (!AddedActor) return;
+			}
+			const std::vector<Entity> VisitOrder = Source.GetEntities();
+			PF_CHECK(Tests, VisitOrder.size() == InstanceLimit + 1);
+			if (AddedEntityVisitedFirst)
+				PF_CHECK(Tests, !VisitOrder.empty() && VisitOrder.front().GetUUID() == AddedID &&
+					VisitOrder.back().GetUUID() == RemovedID);
+			else
+				PF_CHECK(Tests, !VisitOrder.empty() && VisitOrder.front().GetUUID() == RemovedID &&
+					VisitOrder.back().GetUUID() == AddedID);
+
+			SceneRuntimeDesc Description;
+			Description.Audio.OutputBackend = AudioOutputBackend::Null;
+			SceneRuntime Runtime(Provider, Description);
+			PF_CHECK(Tests, Runtime.Start(Source).has_value());
+			const auto InitialAdvance = Runtime.Advance(Source, Timestep(0.1));
+			PF_CHECK(Tests, InitialAdvance.has_value());
+			PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::InstanceCount(Runtime) == InstanceLimit);
+			PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::ProductCount(Runtime) == 1);
+			PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::ProductLoads(Runtime) == 1);
+			const UUID UnchangedID = InstanceIDs[InstanceLimit / 2];
+			const auto UnchangedBefore = Source.FindEntity(UnchangedID);
+			PF_CHECK(Tests, UnchangedBefore.has_value());
+			const auto PlaybackBefore = UnchangedBefore ? Runtime.GetSkeletalAnimationPlayback(*UnchangedBefore) : std::nullopt;
+			PF_CHECK(Tests, PlaybackBefore && PlaybackBefore->ProductKey == ProductKey && !PlaybackBefore->Paused);
+			PF_CHECK(Tests, Source.GetRuntimeSkeletalPose(RemovedID).has_value());
+
+			const auto CurrentAddedActor = Source.FindEntity(AddedID);
+			auto RemovedActor = Source.FindEntity(RemovedID);
+			PF_CHECK(Tests, CurrentAddedActor.has_value() && RemovedActor.has_value());
+			if (!CurrentAddedActor || !RemovedActor) return;
+			PF_CHECK(Tests, CurrentAddedActor->SetMeshRenderer(MakeSkeletalRuntimeTestComponent(Asset, ProductKey, ClipKey)).has_value());
+			if (RemoveWholeComponent)
+				PF_CHECK(Tests, RemovedActor->RemoveMeshRenderer().has_value());
+			else
+			{
+				auto Component = RemovedActor->GetMeshRenderer();
+				PF_CHECK(Tests, Component.has_value() && Component->has_value());
+				if (!Component || !*Component) return;
+				(**Component).SkeletalProductKey.reset();
+				(**Component).AnimationClipKey.reset();
+				PF_CHECK(Tests, RemovedActor->SetMeshRenderer(**Component).has_value());
+			}
+
+			const auto SwappedAdvance = Runtime.Advance(Source, Timestep(0.1));
+			if (!SwappedAdvance) std::cerr << "Full-capacity skeletal swap failed: " << SwappedAdvance.error().Message << '\n';
+			PF_CHECK(Tests, SwappedAdvance.has_value());
+			if (!SwappedAdvance)
+			{
+				Runtime.Stop();
+				return;
+			}
+			PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::InstanceCount(Runtime) == InstanceLimit);
+			PF_CHECK(Tests, !Source.GetRuntimeSkeletalPose(RemovedID).has_value());
+			PF_CHECK(Tests, Source.GetRuntimeSkeletalPose(AddedID).has_value());
+			const auto UnchangedAfter = Source.FindEntity(UnchangedID);
+			const auto PlaybackAfter = UnchangedAfter ? Runtime.GetSkeletalAnimationPlayback(*UnchangedAfter) : std::nullopt;
+			PF_CHECK(Tests, PlaybackAfter && PlaybackBefore && PlaybackAfter->CurrentClipKey == PlaybackBefore->CurrentClipKey &&
+				PlaybackAfter->TimeSeconds > PlaybackBefore->TimeSeconds && PlaybackAfter->ProductKey == ProductKey);
+			PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::ProductCount(Runtime) == 1);
+			PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::ProductLoads(Runtime) == 1);
+			Runtime.Stop();
+		};
+
+		// Both traversal orders keep demand at exactly 256. The first ordering adds before the old
+		// binding is removed; the second removes first and exercises loss of the optional key.
+		RunSwap(true, true);
+		RunSwap(false, false);
+
+		Scene OverflowScene;
+		std::vector<UUID> OverflowIDs;
+		OverflowIDs.reserve(InstanceLimit + 1);
+		for (size_t Index = 0; Index < InstanceLimit; ++Index)
+		{
+			const UUID ID = MakeSkeletalRuntimeTestEntityID(4000 + Index);
+			auto Actor = OverflowScene.CreateEntityWithUUID(ID, "Skeletal overflow actor");
+			PF_CHECK(Tests, Actor.has_value());
+			if (!Actor) return;
+			PF_CHECK(Tests, Actor->SetMeshRenderer(MakeSkeletalRuntimeTestComponent(Asset, ProductKey, ClipKey)).has_value());
+			OverflowIDs.push_back(ID);
+		}
+		SceneRuntimeDesc OverflowDescription;
+		OverflowDescription.Audio.OutputBackend = AudioOutputBackend::Null;
+		SceneRuntime OverflowRuntime(Provider, OverflowDescription);
+		PF_CHECK(Tests, OverflowRuntime.Start(OverflowScene).has_value());
+		const UUID ExcessID = MakeSkeletalRuntimeTestEntityID(5000);
+		auto ExcessActor = OverflowScene.CreateEntityWithUUID(ExcessID, "Skeletal overflow actor");
+		PF_CHECK(Tests, ExcessActor.has_value());
+		if (!ExcessActor) return;
+		PF_CHECK(Tests, ExcessActor->SetMeshRenderer(MakeSkeletalRuntimeTestComponent(Asset, ProductKey, ClipKey)).has_value());
+		OverflowIDs.push_back(ExcessID);
+		const auto Overflow = OverflowRuntime.Advance(OverflowScene, Timestep(0.01));
+		if (Overflow) std::cerr << "Skeletal 257-instance fixture unexpectedly advanced successfully\n";
+		PF_CHECK(Tests, !Overflow && Overflow.error().Message.find("256-instance") != std::string::npos);
+		PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::InstanceCount(OverflowRuntime) == InstanceLimit);
+		PF_CHECK(Tests, !OverflowScene.GetRuntimeSkeletalPose(OverflowIDs.back()).has_value());
+		PF_CHECK(Tests, OverflowScene.GetRuntimeSkeletalPose(OverflowIDs.front()).has_value());
+		const auto CurrentExcessActor = OverflowScene.FindEntity(OverflowIDs.back());
+		PF_CHECK(Tests, CurrentExcessActor.has_value());
+		if (!CurrentExcessActor) return;
+		PF_CHECK(Tests, CurrentExcessActor->RemoveMeshRenderer().has_value());
+		const auto Recovered = OverflowRuntime.Advance(OverflowScene, Timestep(0.01));
+		if (!Recovered) std::cerr << "Skeletal 256-instance recovery failed: " << Recovered.error().Message << '\n';
+		PF_CHECK(Tests, Recovered.has_value());
+		PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::InstanceCount(OverflowRuntime) == InstanceLimit);
+		PF_CHECK(Tests, !OverflowScene.GetRuntimeSkeletalPose(OverflowIDs.back()).has_value());
+		OverflowRuntime.Stop();
+	}
+
+	void TestSkeletalRuntimeProductReconciliation(
+		TestRunner& Tests,
+		const std::shared_ptr<const PulseForge::CookedContentProvider>& Provider,
+		const PulseForge::AssetID& AssetA,
+		const PulseForge::AssetID& AssetB,
+		std::string_view ProductKeyA,
+		std::string_view ProductKeyB,
+		std::string_view ClipKey)
+	{
+		using namespace PulseForge;
+		SceneRuntimeDesc Description;
+		Description.Audio.OutputBackend = AudioOutputBackend::Null;
+		const UUID ReplacingID = MakeSkeletalRuntimeTestEntityID(5000);
+		Scene ReplacingScene;
+		auto ReplacingActor = ReplacingScene.CreateEntityWithUUID(ReplacingID, "Skeletal product replacement actor");
+		PF_CHECK(Tests, ReplacingActor.has_value());
+		if (!ReplacingActor) return;
+		PF_CHECK(Tests, ReplacingActor->SetMeshRenderer(MakeSkeletalRuntimeTestComponent(AssetA, ProductKeyA, ClipKey)).has_value());
+		SceneRuntime ReplacingRuntime(Provider, Description);
+		PF_CHECK(Tests, ReplacingRuntime.Start(ReplacingScene).has_value());
+		PF_CHECK(Tests, ReplacingRuntime.Advance(ReplacingScene, Timestep(0.1)).has_value());
+		const size_t ProductABytes = SceneRuntimeSkeletalTestAccess::ProductBytes(ReplacingRuntime);
+		PF_CHECK(Tests, ProductABytes > 0 && ProductABytes < std::numeric_limits<size_t>::max() / 2);
+		PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::ProductCount(ReplacingRuntime) == 1 &&
+			SceneRuntimeSkeletalTestAccess::ProductLoads(ReplacingRuntime) == 1);
+		if (ProductABytes == 0 || ProductABytes >= std::numeric_limits<size_t>::max() / 2) return;
+		const size_t ReplacementBudget = ProductABytes * 2 - 1;
+		PF_CHECK(Tests, ProductABytes < ReplacementBudget);
+		SceneRuntimeSkeletalTestAccess::SetProductByteLimit(ReplacingRuntime, ReplacementBudget);
+
+		// B is a distinct key over the same encoded mesh, so the production capacity estimator gives
+		// it the same measured size. Prove B fits alone before testing A-to-B replacement.
+		Scene SingleBScene;
+		const UUID SingleBID = MakeSkeletalRuntimeTestEntityID(5100);
+		auto SingleBActor = SingleBScene.CreateEntityWithUUID(SingleBID, "Single B product actor");
+		PF_CHECK(Tests, SingleBActor.has_value());
+		if (!SingleBActor) return;
+		PF_CHECK(Tests, SingleBActor->SetMeshRenderer(MakeSkeletalRuntimeTestComponent(AssetA, ProductKeyB, ClipKey)).has_value());
+		SceneRuntime SingleBRuntime(Provider, Description);
+		SceneRuntimeSkeletalTestAccess::SetProductByteLimit(SingleBRuntime, ProductABytes);
+		PF_CHECK(Tests, SingleBRuntime.Start(SingleBScene).has_value());
+		const auto SingleBAdvance = SingleBRuntime.Advance(SingleBScene, Timestep(0.1));
+		if (!SingleBAdvance) std::cerr << "Single skeletal product B did not fit its measured byte budget: " <<
+			SingleBAdvance.error().Message << '\n';
+		PF_CHECK(Tests, SingleBAdvance.has_value());
+		PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::ProductBytes(SingleBRuntime) == ProductABytes &&
+			SceneRuntimeSkeletalTestAccess::ProductCount(SingleBRuntime) == 1);
+		SingleBRuntime.Stop();
+
+		auto CurrentReplacingActor = ReplacingScene.FindEntity(ReplacingID);
+		PF_CHECK(Tests, CurrentReplacingActor.has_value());
+		if (!CurrentReplacingActor) return;
+		PF_CHECK(Tests, CurrentReplacingActor->SetMeshRenderer(MakeSkeletalRuntimeTestComponent(AssetA, ProductKeyB, ClipKey)).has_value());
+		const auto ReplacedProductAdvance = ReplacingRuntime.Advance(ReplacingScene, Timestep(0.1));
+		if (!ReplacedProductAdvance) std::cerr << "Last-owner skeletal product replacement failed: " <<
+			ReplacedProductAdvance.error().Message << '\n';
+		PF_CHECK(Tests, ReplacedProductAdvance.has_value());
+		if (!ReplacedProductAdvance)
+		{
+			ReplacingRuntime.Stop();
+			return;
+		}
+		const auto ReplacedPlayback = ReplacingRuntime.GetSkeletalAnimationPlayback(*CurrentReplacingActor);
+		PF_CHECK(Tests, ReplacedPlayback && ReplacedPlayback->ProductKey == ProductKeyB);
+		PF_CHECK(Tests, ReplacingScene.GetRuntimeSkeletalPose(ReplacingID).has_value());
+		PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::ProductBytes(ReplacingRuntime) == ProductABytes &&
+			SceneRuntimeSkeletalTestAccess::ProductCount(ReplacingRuntime) == 1 &&
+			SceneRuntimeSkeletalTestAccess::ProductLoads(ReplacingRuntime) == 2);
+		PF_CHECK(Tests, ReplacingRuntime.Advance(ReplacingScene, Timestep(0.1)).has_value());
+		PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::ProductBytes(ReplacingRuntime) == ProductABytes &&
+			SceneRuntimeSkeletalTestAccess::ProductLoads(ReplacingRuntime) == 2);
+
+		// Changing only the mesh asset must reconcile the prior source binding too.
+		CurrentReplacingActor = ReplacingScene.FindEntity(ReplacingID);
+		PF_CHECK(Tests, CurrentReplacingActor.has_value());
+		if (!CurrentReplacingActor) return;
+		PF_CHECK(Tests, CurrentReplacingActor->SetMeshRenderer(MakeSkeletalRuntimeTestComponent(AssetB, ProductKeyA, ClipKey)).has_value());
+		const auto ReplacedAssetAdvance = ReplacingRuntime.Advance(ReplacingScene, Timestep(0.1));
+		if (!ReplacedAssetAdvance) std::cerr << "Last-owner skeletal asset replacement failed: " <<
+			ReplacedAssetAdvance.error().Message << '\n';
+		PF_CHECK(Tests, ReplacedAssetAdvance.has_value());
+		PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::ProductBytes(ReplacingRuntime) == ProductABytes &&
+			SceneRuntimeSkeletalTestAccess::ProductCount(ReplacingRuntime) == 1 &&
+			SceneRuntimeSkeletalTestAccess::ProductLoads(ReplacingRuntime) == 3);
+		ReplacingRuntime.Stop();
+
+		// A different live entity can release the final A owner before a new entity admits B in the
+		// same scene traversal. The old implementation left A cache-only until the pass ended.
+		Scene TransferScene;
+		const UUID TransferReleasingID = MakeSkeletalRuntimeTestEntityID(5180);
+		const UUID TransferAcquiringID = MakeSkeletalRuntimeTestEntityID(5181);
+		auto TransferReleasingActor = TransferScene.CreateEntityWithUUID(TransferReleasingID, "Releasing product A actor");
+		auto TransferAcquiringActor = TransferScene.CreateEntityWithUUID(TransferAcquiringID, "Acquiring product B actor");
+		PF_CHECK(Tests, TransferReleasingActor.has_value() && TransferAcquiringActor.has_value());
+		if (!TransferReleasingActor || !TransferAcquiringActor) return;
+		PF_CHECK(Tests, TransferReleasingActor->SetMeshRenderer(
+			MakeSkeletalRuntimeTestComponent(AssetA, ProductKeyA, ClipKey)).has_value());
+		SceneRuntime TransferRuntime(Provider, Description);
+		PF_CHECK(Tests, TransferRuntime.Start(TransferScene).has_value());
+		PF_CHECK(Tests, TransferRuntime.Advance(TransferScene, Timestep(0.1)).has_value());
+		const size_t TransferProductBytes = SceneRuntimeSkeletalTestAccess::ProductBytes(TransferRuntime);
+		SceneRuntimeSkeletalTestAccess::SetProductByteLimit(TransferRuntime, TransferProductBytes);
+		PF_CHECK(Tests, TransferReleasingActor->RemoveMeshRenderer().has_value());
+		PF_CHECK(Tests, TransferAcquiringActor->SetMeshRenderer(
+			MakeSkeletalRuntimeTestComponent(AssetA, ProductKeyB, ClipKey)).has_value());
+		const auto TransferAdvance = TransferRuntime.Advance(TransferScene, Timestep(0.1));
+		if (!TransferAdvance) std::cerr << "Cross-entity skeletal product handoff failed: " <<
+			TransferAdvance.error().Message << '\n';
+		PF_CHECK(Tests, TransferAdvance.has_value());
+		PF_CHECK(Tests, !TransferScene.GetRuntimeSkeletalPose(TransferReleasingID).has_value() &&
+			TransferScene.GetRuntimeSkeletalPose(TransferAcquiringID).has_value());
+		PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::ProductBytes(TransferRuntime) == TransferProductBytes &&
+			SceneRuntimeSkeletalTestAccess::ProductCount(TransferRuntime) == 1 &&
+			SceneRuntimeSkeletalTestAccess::ProductLoads(TransferRuntime) == 2);
+		TransferRuntime.Stop();
+
+		// A surviving actor retains A's ownership. B is individually valid, but A plus B exceeds
+		// the configured test budget; after A's final binding is removed, B must fit on retry.
+		Scene SharedScene;
+		const UUID OwnerAID = MakeSkeletalRuntimeTestEntityID(5200);
+		const UUID SwitchingID = MakeSkeletalRuntimeTestEntityID(5201);
+		auto OwnerA = SharedScene.CreateEntityWithUUID(OwnerAID, "Surviving product A owner");
+		auto SwitchingActor = SharedScene.CreateEntityWithUUID(SwitchingID, "Switching product actor");
+		PF_CHECK(Tests, OwnerA.has_value() && SwitchingActor.has_value());
+		if (!OwnerA || !SwitchingActor) return;
+		PF_CHECK(Tests, OwnerA->SetMeshRenderer(MakeSkeletalRuntimeTestComponent(AssetA, ProductKeyA, ClipKey)).has_value());
+		PF_CHECK(Tests, SwitchingActor->SetMeshRenderer(MakeSkeletalRuntimeTestComponent(AssetA, ProductKeyA, ClipKey)).has_value());
+		SceneRuntime SharedRuntime(Provider, Description);
+		PF_CHECK(Tests, SharedRuntime.Start(SharedScene).has_value());
+		PF_CHECK(Tests, SharedRuntime.Advance(SharedScene, Timestep(0.1)).has_value());
+		const size_t SharedABytes = SceneRuntimeSkeletalTestAccess::ProductBytes(SharedRuntime);
+		const auto OwnerPlaybackBeforeOverflow = SharedRuntime.GetSkeletalAnimationPlayback(*OwnerA);
+		PF_CHECK(Tests, OwnerPlaybackBeforeOverflow && OwnerPlaybackBeforeOverflow->ProductKey == ProductKeyA);
+		PF_CHECK(Tests, SharedABytes == ProductABytes && SceneRuntimeSkeletalTestAccess::ProductLoads(SharedRuntime) == 1);
+		SceneRuntimeSkeletalTestAccess::SetProductByteLimit(SharedRuntime, SharedABytes * 2 - 1);
+		auto CurrentSwitchingActor = SharedScene.FindEntity(SwitchingID);
+		PF_CHECK(Tests, CurrentSwitchingActor.has_value());
+		if (!CurrentSwitchingActor) return;
+		PF_CHECK(Tests, CurrentSwitchingActor->SetMeshRenderer(MakeSkeletalRuntimeTestComponent(AssetA, ProductKeyB, ClipKey)).has_value());
+		const auto GenuineOverflow = SharedRuntime.Advance(SharedScene, Timestep(0.1));
+		if (GenuineOverflow) std::cerr << "A plus B unexpectedly fit the constrained skeletal product budget\n";
+		PF_CHECK(Tests, !GenuineOverflow && GenuineOverflow.error().Message.find("retention budget") != std::string::npos);
+		PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::ProductBytes(SharedRuntime) == SharedABytes &&
+			SceneRuntimeSkeletalTestAccess::ProductCount(SharedRuntime) == 1 &&
+			SceneRuntimeSkeletalTestAccess::InstanceCount(SharedRuntime) == 1);
+		PF_CHECK(Tests, SharedScene.GetRuntimeSkeletalPose(OwnerAID).has_value());
+		PF_CHECK(Tests, !SharedScene.GetRuntimeSkeletalPose(SwitchingID).has_value());
+		const auto OwnerPlaybackAfterOverflow = SharedRuntime.GetSkeletalAnimationPlayback(*OwnerA);
+		PF_CHECK(Tests, OwnerPlaybackBeforeOverflow && OwnerPlaybackAfterOverflow &&
+			OwnerPlaybackAfterOverflow->ProductKey == ProductKeyA &&
+			OwnerPlaybackAfterOverflow->TimeSeconds > OwnerPlaybackBeforeOverflow->TimeSeconds);
+		PF_CHECK(Tests, !SharedRuntime.GetSkeletalAnimationPlayback(*CurrentSwitchingActor).has_value());
+		PF_CHECK(Tests, OwnerA->RemoveMeshRenderer().has_value());
+		const auto ReleasedAAdvance = SharedRuntime.Advance(SharedScene, Timestep(0.1));
+		if (!ReleasedAAdvance) std::cerr << "Product B was not admitted after the final A owner retired: " <<
+			ReleasedAAdvance.error().Message << '\n';
+		PF_CHECK(Tests, ReleasedAAdvance.has_value());
+		if (!ReleasedAAdvance)
+		{
+			SharedRuntime.Stop();
+			return;
+		}
+		PF_CHECK(Tests, !SharedScene.GetRuntimeSkeletalPose(OwnerAID).has_value());
+		PF_CHECK(Tests, SharedScene.GetRuntimeSkeletalPose(SwitchingID).has_value());
+		PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::ProductBytes(SharedRuntime) == SharedABytes &&
+			SceneRuntimeSkeletalTestAccess::ProductCount(SharedRuntime) == 1 &&
+			SceneRuntimeSkeletalTestAccess::InstanceCount(SharedRuntime) == 1);
+		PF_CHECK(Tests, SharedRuntime.Advance(SharedScene, Timestep(0.1)).has_value());
+		PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::ProductBytes(SharedRuntime) == SharedABytes &&
+			SceneRuntimeSkeletalTestAccess::ProductLoads(SharedRuntime) == 3);
+		SharedRuntime.Stop();
+
+		// A new same-key user in this update prevents pruning a cache-only product during the
+		// ownership handoff, so it reuses the existing decoded product and byte charge.
+		Scene ReuseScene;
+		const UUID ReleasingID = MakeSkeletalRuntimeTestEntityID(5300);
+		const UUID AcquiringID = MakeSkeletalRuntimeTestEntityID(5301);
+		auto ReleasingActor = ReuseScene.CreateEntityWithUUID(ReleasingID, "Releasing skeletal owner");
+		auto AcquiringActor = ReuseScene.CreateEntityWithUUID(AcquiringID, "New skeletal cache user");
+		PF_CHECK(Tests, ReleasingActor.has_value() && AcquiringActor.has_value());
+		if (!ReleasingActor || !AcquiringActor) return;
+		PF_CHECK(Tests, ReleasingActor->SetMeshRenderer(MakeSkeletalRuntimeTestComponent(AssetA, ProductKeyA, ClipKey)).has_value());
+		SceneRuntime ReuseRuntime(Provider, Description);
+		PF_CHECK(Tests, ReuseRuntime.Start(ReuseScene).has_value());
+		PF_CHECK(Tests, ReuseRuntime.Advance(ReuseScene, Timestep(0.1)).has_value());
+		const size_t ReuseBytes = SceneRuntimeSkeletalTestAccess::ProductBytes(ReuseRuntime);
+		PF_CHECK(Tests, ReleasingActor->RemoveMeshRenderer().has_value());
+		PF_CHECK(Tests, AcquiringActor->SetMeshRenderer(MakeSkeletalRuntimeTestComponent(AssetA, ProductKeyA, ClipKey)).has_value());
+		PF_CHECK(Tests, ReuseRuntime.Advance(ReuseScene, Timestep(0.1)).has_value());
+		PF_CHECK(Tests, SceneRuntimeSkeletalTestAccess::ProductLoads(ReuseRuntime) == 1 &&
+			SceneRuntimeSkeletalTestAccess::ProductCount(ReuseRuntime) == 1 &&
+			SceneRuntimeSkeletalTestAccess::ProductBytes(ReuseRuntime) == ReuseBytes);
+		PF_CHECK(Tests, !ReuseScene.GetRuntimeSkeletalPose(ReleasingID).has_value() &&
+			ReuseScene.GetRuntimeSkeletalPose(AcquiringID).has_value());
+		ReuseRuntime.Stop();
+	}
+
+	void TestSkeletalRuntimeInvalidationRetiresEvents(
+		TestRunner& Tests,
+		const std::shared_ptr<const PulseForge::CookedContentProvider>& Provider,
+		const PulseForge::AssetID& AssetA,
+		const PulseForge::AssetID& AssetB,
+		std::string_view ProductKey,
+		std::string_view ClipKey)
+	{
+		using namespace PulseForge;
+		Scene Source;
+		std::array<Entity, 4> Actors;
+		for (size_t Index = 0; Index < Actors.size(); ++Index)
+		{
+			auto Created = Source.CreateEntityWithUUID(MakeSkeletalRuntimeTestEntityID(6000 + Index), "Skeletal event actor");
+			PF_CHECK(Tests, Created.has_value());
+			if (!Created) return;
+			PF_CHECK(Tests, Created->SetMeshRenderer(MakeSkeletalRuntimeTestComponent(AssetA, ProductKey, ClipKey)).has_value());
+			Actors[Index] = *Created;
+		}
+		SceneRuntimeDesc Description;
+		Description.Audio.OutputBackend = AudioOutputBackend::Null;
+		SceneRuntime Runtime(Provider, Description);
+		PF_CHECK(Tests, Runtime.Start(Source).has_value());
+		PF_CHECK(Tests, Runtime.Advance(Source, Timestep(0.91)).has_value());
+		PF_CHECK(Tests, Actors[0].RemoveMeshRenderer().has_value());
+		auto KeylessComponent = Actors[1].GetMeshRenderer();
+		PF_CHECK(Tests, KeylessComponent.has_value() && KeylessComponent->has_value());
+		if (!KeylessComponent || !*KeylessComponent) return;
+		(**KeylessComponent).SkeletalProductKey.reset();
+		(**KeylessComponent).AnimationClipKey.reset();
+		PF_CHECK(Tests, Actors[1].SetMeshRenderer(**KeylessComponent).has_value());
+		PF_CHECK(Tests, Actors[2].SetMeshRenderer(MakeSkeletalRuntimeTestComponent(AssetB, ProductKey, ClipKey)).has_value());
+		PF_CHECK(Tests, Runtime.Advance(Source, Timestep(0.01)).has_value());
+		PF_CHECK(Tests, !Source.GetRuntimeSkeletalPose(Actors[0].GetUUID()).has_value() &&
+			!Source.GetRuntimeSkeletalPose(Actors[1].GetUUID()).has_value());
+		PF_CHECK(Tests, Source.GetRuntimeSkeletalPose(Actors[2].GetUUID()).has_value() &&
+			Source.GetRuntimeSkeletalPose(Actors[3].GetUUID()).has_value());
+		const std::vector<SkeletalAnimationEvent> Events = Runtime.TakeSkeletalAnimationEvents();
+		PF_CHECK(Tests, Events.size() == 1 && Events.front().Target == Actors[3] &&
+			Events.front().SourceAsset == AssetA && Events.front().ProductKey == ProductKey && Events.front().Name == "FirstClipEnd");
+		Runtime.Stop();
+
+		// Reusing a UUID with a new entity incarnation retires the old binding's queued event and pose.
+		Scene RecreatedScene;
+		const UUID RecreatedID = MakeSkeletalRuntimeTestEntityID(6100);
+		auto OldActor = RecreatedScene.CreateEntityWithUUID(RecreatedID, "Old skeletal incarnation");
+		PF_CHECK(Tests, OldActor.has_value());
+		if (!OldActor) return;
+		PF_CHECK(Tests, OldActor->SetMeshRenderer(MakeSkeletalRuntimeTestComponent(AssetA, ProductKey, ClipKey)).has_value());
+		SceneRuntime RecreatedRuntime(Provider, Description);
+		PF_CHECK(Tests, RecreatedRuntime.Start(RecreatedScene).has_value());
+		PF_CHECK(Tests, RecreatedRuntime.Advance(RecreatedScene, Timestep(0.91)).has_value());
+		PF_CHECK(Tests, RecreatedScene.GetRuntimeSkeletalPose(RecreatedID).has_value());
+		PF_CHECK(Tests, RecreatedScene.DestroyEntity(*OldActor).has_value());
+		auto NewActor = RecreatedScene.CreateEntityWithUUID(RecreatedID, "New skeletal incarnation");
+		PF_CHECK(Tests, NewActor.has_value());
+		if (!NewActor) return;
+		PF_CHECK(Tests, NewActor->SetMeshRenderer(MakeSkeletalRuntimeTestComponent(AssetB, ProductKey, ClipKey)).has_value());
+		PF_CHECK(Tests, RecreatedRuntime.Advance(RecreatedScene, Timestep(0.01)).has_value());
+		PF_CHECK(Tests, RecreatedScene.GetRuntimeSkeletalPose(RecreatedID).has_value());
+		PF_CHECK(Tests, RecreatedRuntime.TakeSkeletalAnimationEvents().empty());
+		RecreatedRuntime.Stop();
 	}
 
 	std::string ReadFile(const std::filesystem::path& Path)
@@ -684,7 +1140,11 @@ namespace
 		const AssetID SkeletalAssetIdentifier = UUID::Generate().value_or(UUID{});
 		PF_CHECK(Tests, !SkeletalAssetIdentifier.IsNil());
 		if (SkeletalAssetIdentifier.IsNil()) return;
+		const AssetID AlternateSkeletalAssetIdentifier = UUID::Generate().value_or(UUID{});
+		PF_CHECK(Tests, !AlternateSkeletalAssetIdentifier.IsNil() && AlternateSkeletalAssetIdentifier != SkeletalAssetIdentifier);
+		if (AlternateSkeletalAssetIdentifier.IsNil() || AlternateSkeletalAssetIdentifier == SkeletalAssetIdentifier) return;
 		constexpr std::string_view SkeletalProductKey = "skeletal/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+		constexpr std::string_view AlternateSkeletalProductKey = "skeletal/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 		constexpr std::string_view AnimationClipKey = "animation/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 		MeshRendererComponent SkeletalComponent;
 		SkeletalComponent.MeshAsset = SkeletalAssetIdentifier;
@@ -778,6 +1238,18 @@ namespace
 				static_cast<std::streamsize>(SkeletalProductBytes->size()));
 			PF_CHECK(Tests, static_cast<bool>(Output));
 		}
+		{
+			std::ofstream Output(Root / "products" / "character-alt-key.skeletal.bin", std::ios::binary | std::ios::trunc);
+			Output.write(reinterpret_cast<const char*>(SkeletalProductBytes->data()),
+				static_cast<std::streamsize>(SkeletalProductBytes->size()));
+			PF_CHECK(Tests, static_cast<bool>(Output));
+		}
+		{
+			std::ofstream Output(Root / "products" / "character-alt-asset.skeletal.bin", std::ios::binary | std::ios::trunc);
+			Output.write(reinterpret_cast<const char*>(SkeletalProductBytes->data()),
+				static_cast<std::streamsize>(SkeletalProductBytes->size()));
+			PF_CHECK(Tests, static_cast<bool>(Output));
+		}
 		const CookedAssetDigest Digest = CookedAssetCatalog::ComputePayloadDigest(Payload);
 		CookedAssetEntry Entry{ *SceneIdentifier, CookedAssetProductKind::Scene, {}, "products/startup.scene", 1,
 			Payload.size(), Digest.Algorithm, Digest.Value, {} };
@@ -786,6 +1258,16 @@ namespace
 			"skeletal/runtime-fixture", "products/character.skeletal.bin", Detail::SkeletalMeshProductSchemaVersion,
 			SkeletalProductBytes->size(), SkeletalDigest.Algorithm, SkeletalDigest.Value, {} };
 		SkeletalEntry.StableProductKey = std::string(SkeletalProductKey);
+		CookedAssetEntry AlternateProductEntry{ SkeletalAssetIdentifier, CookedAssetProductKind::SkeletalMesh,
+			"skeletal/runtime-fixture-alt-key", "products/character-alt-key.skeletal.bin",
+			Detail::SkeletalMeshProductSchemaVersion, SkeletalProductBytes->size(), SkeletalDigest.Algorithm,
+			SkeletalDigest.Value, {} };
+		AlternateProductEntry.StableProductKey = std::string(AlternateSkeletalProductKey);
+		CookedAssetEntry AlternateAssetEntry{ AlternateSkeletalAssetIdentifier, CookedAssetProductKind::SkeletalMesh,
+			"skeletal/runtime-fixture", "products/character-alt-asset.skeletal.bin",
+			Detail::SkeletalMeshProductSchemaVersion, SkeletalProductBytes->size(), SkeletalDigest.Algorithm,
+			SkeletalDigest.Value, {} };
+		AlternateAssetEntry.StableProductKey = std::string(SkeletalProductKey);
 		const std::string Script =
 			"function OnCreate() assert(entity:play_audio()) end\n"
 			"function OnUpdate(dt) assert(entity:set_translation(dt, 0, 0)) end\n";
@@ -837,7 +1319,7 @@ namespace
 		auto Manifest = CookedAssetCatalog::SerializeManifest(
 			*ProjectIdentifier, *SceneIdentifier, Compatibility, {},
 			{ std::move(Entry), std::move(ScriptEntry), std::move(AudioEntry), std::move(BlueprintEntry),
-				std::move(SkeletalEntry) });
+				std::move(SkeletalEntry), std::move(AlternateProductEntry), std::move(AlternateAssetEntry) });
 		PF_CHECK(Tests, Manifest.has_value());
 		if (!Manifest) return;
 		{
@@ -848,6 +1330,13 @@ namespace
 		auto Provider = CookedContentProvider::Open(Root, Compatibility);
 		PF_CHECK(Tests, Provider.has_value());
 		if (!Provider) return;
+
+		TestSkeletalRuntimeInstanceReconciliation(
+			Tests, *Provider, SkeletalAssetIdentifier, SkeletalProductKey, AnimationClipKey);
+		TestSkeletalRuntimeProductReconciliation(Tests, *Provider, SkeletalAssetIdentifier,
+			AlternateSkeletalAssetIdentifier, SkeletalProductKey, AlternateSkeletalProductKey, AnimationClipKey);
+		TestSkeletalRuntimeInvalidationRetiresEvents(Tests, *Provider, SkeletalAssetIdentifier,
+			AlternateSkeletalAssetIdentifier, SkeletalProductKey, AnimationClipKey);
 
 		ScriptObservationBuffer ScriptObservations;
 		uint64_t BlueprintProgramGeneration = 1;

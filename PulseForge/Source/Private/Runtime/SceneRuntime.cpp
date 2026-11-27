@@ -28,6 +28,7 @@
 #include <limits>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace PulseForge
 {
@@ -358,6 +359,8 @@ namespace PulseForge
 		std::unordered_map<std::string, std::shared_ptr<const CachedSkeletalProduct>> SkeletalProducts;
 		std::deque<SkeletalAnimationEvent> PendingSkeletalAnimationEvents;
 		size_t SkeletalProductBytes = 0;
+		size_t SkeletalProductByteLimitForTesting = MaximumRuntimeSkeletalProductBytes;
+		size_t SkeletalProductLoadCountForTesting = 0;
 		std::unordered_map<UUID, BlueprintEventStates, UUIDHash> BlueprintEvents;
 		std::unordered_map<UUID, std::unordered_map<AssetID, BlueprintInstanceState, UUIDHash>, UUIDHash> BlueprintInstances;
 		std::unordered_map<UUID, std::unordered_map<AssetID, BlueprintInitialScalarDefaults, UUIDHash>, UUIDHash>
@@ -400,53 +403,94 @@ namespace PulseForge
 			const Project* SourceProject,
 			const std::shared_ptr<const CookedContentProvider>& CookedAssets)
 		{
-			std::erase_if(SkeletalInstances, [&](const auto& Entry)
+			struct EntitySkeletalBinding final
 			{
-				const auto Current = SceneValue.FindEntity(Entry.first);
-				if (Current && *Current == Entry.second.BoundEntity) return false;
-				SceneValue.ClearRuntimeSkeletalPose(Entry.first);
-				return true;
-			});
-			PruneSkeletalProducts();
-			std::vector<UUID> LiveSkeletalEntities;
-			LiveSkeletalEntities.reserve(std::min(SceneValue.GetEntityCount(), MaximumRuntimeSkeletalInstances));
-			size_t SkinnedVerticesThisFrame = 0;
-			for (const Entity& EntityValue : SceneValue.GetEntities())
+				Entity Target;
+				std::optional<MeshRendererComponent> MeshRenderer;
+				std::string ProductCacheKey;
+			};
+
+			// Snapshot component state and validate every read before changing runtime ownership. This
+			// makes the reconciliation boundary deterministic for this update and avoids admitting
+			// replacement work while a stale binding still owns an instance or product.
+			const std::vector<Entity> SceneEntities = SceneValue.GetEntities();
+			std::vector<EntitySkeletalBinding> CurrentBindings;
+			CurrentBindings.reserve(SceneEntities.size());
+			std::unordered_map<UUID, size_t, UUIDHash> BindingIndices;
+			BindingIndices.reserve(SceneEntities.size());
+			std::unordered_set<std::string> RequiredProductKeys;
+			for (const Entity& EntityValue : SceneEntities)
 			{
 				auto MeshRenderer = EntityValue.GetMeshRenderer();
-				if (!MeshRenderer) return std::unexpected("Could not inspect skeletal mesh component: " + MeshRenderer.error().Message);
-				if (!MeshRenderer->has_value() || !(**MeshRenderer).SkeletalProductKey)
+				if (!MeshRenderer)
+					return std::unexpected("Could not inspect skeletal mesh component: " + MeshRenderer.error().Message);
+
+				EntitySkeletalBinding Binding;
+				Binding.Target = EntityValue;
+				if (MeshRenderer->has_value())
 				{
-					SkeletalInstances.erase(EntityValue.GetUUID());
+					Binding.MeshRenderer = **MeshRenderer;
+					if (Binding.MeshRenderer->SkeletalProductKey)
+					{
+						Binding.ProductCacheKey = Binding.MeshRenderer->MeshAsset.ToString() + "\n" +
+							*Binding.MeshRenderer->SkeletalProductKey;
+						RequiredProductKeys.insert(Binding.ProductCacheKey);
+					}
+				}
+				BindingIndices.emplace(EntityValue.GetUUID(), CurrentBindings.size());
+				CurrentBindings.push_back(std::move(Binding));
+			}
+
+			std::erase_if(SkeletalInstances, [&](const auto& Entry)
+			{
+				const auto BindingIndex = BindingIndices.find(Entry.first);
+				if (BindingIndex != BindingIndices.end())
+				{
+					const EntitySkeletalBinding& Binding = CurrentBindings[BindingIndex->second];
+					if (Binding.Target == Entry.second.BoundEntity && Binding.MeshRenderer &&
+						Binding.MeshRenderer->SkeletalProductKey &&
+						Binding.MeshRenderer->MeshAsset == Entry.second.SourceAsset &&
+						*Binding.MeshRenderer->SkeletalProductKey == Entry.second.ProductKey)
+						return false;
+				}
+
+				SceneValue.ClearRuntimeSkeletalPose(Entry.first);
+				std::erase_if(PendingSkeletalAnimationEvents, [&](const SkeletalAnimationEvent& Event)
+					{ return Event.Target.GetUUID() == Entry.first; });
+				return true;
+			});
+
+			// A cache-only product can still be reused if another current binding requests it later in
+			// this same traversal. Everything else is reclaimable before any new product is charged.
+			PruneSkeletalProducts(&RequiredProductKeys);
+			size_t SkinnedVerticesThisFrame = 0;
+			for (const EntitySkeletalBinding& Binding : CurrentBindings)
+			{
+				const Entity& EntityValue = Binding.Target;
+				if (!Binding.MeshRenderer || !Binding.MeshRenderer->SkeletalProductKey)
+				{
 					SceneValue.ClearRuntimeSkeletalPose(EntityValue.GetUUID());
 					continue;
 				}
 
-				const MeshRendererComponent& Component = **MeshRenderer;
+				const MeshRendererComponent& Component = *Binding.MeshRenderer;
 				const std::string ProductContext = "Skeletal asset " + Component.MeshAsset.ToString() +
 					" product " + *Component.SkeletalProductKey + ": ";
 				if (SkeletalInstances.size() >= MaximumRuntimeSkeletalInstances &&
 					!SkeletalInstances.contains(EntityValue.GetUUID()))
 					return std::unexpected(ProductContext + "scene exceeds the 256-instance skeletal animation runtime limit");
 				auto Found = SkeletalInstances.find(EntityValue.GetUUID());
-				if (Found != SkeletalInstances.end() &&
-					(Found->second.BoundEntity != EntityValue || Found->second.SourceAsset != Component.MeshAsset ||
-					Found->second.ProductKey != *Component.SkeletalProductKey))
-				{
-					std::erase_if(PendingSkeletalAnimationEvents, [&](const SkeletalAnimationEvent& Event)
-						{ return Event.Target == EntityValue; });
-					SkeletalInstances.erase(Found);
-					Found = SkeletalInstances.end();
-				}
 				if (Found == SkeletalInstances.end())
 				{
-					const std::string ProductCacheKey = Component.MeshAsset.ToString() + "\n" + *Component.SkeletalProductKey;
+					const std::string& ProductCacheKey = Binding.ProductCacheKey;
 					auto Cached = SkeletalProducts.find(ProductCacheKey);
 					if (Cached == SkeletalProducts.end())
 					{
 						auto Product = LoadRuntimeSkeletalProduct(
 							SourceProject, CookedAssets, Component.MeshAsset, *Component.SkeletalProductKey);
 						if (!Product) return std::unexpected(ProductContext + Product.error());
+						if (SkeletalProductLoadCountForTesting != std::numeric_limits<size_t>::max())
+							++SkeletalProductLoadCountForTesting;
 						if (Product->SkeletonNodes.empty() || Product->SkeletonNodes.size() > MaximumRuntimeSkeletalNodes)
 							return std::unexpected(ProductContext + "product node count is empty or exceeds the runtime limit");
 						auto ValidatedClips = ValidateGltfAnimationProduct(*Product);
@@ -456,9 +500,16 @@ namespace PulseForge
 						const size_t RestPoseBytes = Product->SkeletonNodes.size() * sizeof(GltfAnimationNodePose);
 						const size_t RetainedBytes = ProductBytes > std::numeric_limits<size_t>::max() - RestPoseBytes
 							? std::numeric_limits<size_t>::max() : ProductBytes + RestPoseBytes;
-						if (RetainedBytes > MaximumRuntimeSkeletalProductBytes - SkeletalProductBytes)
-							return std::unexpected(ProductContext +
-								"loaded skeletal products exceed the 512 MiB runtime retention budget");
+						if (SkeletalProductBytes > SkeletalProductByteLimitForTesting ||
+							RetainedBytes > SkeletalProductByteLimitForTesting - SkeletalProductBytes)
+						{
+							const std::string BudgetError = SkeletalProductByteLimitForTesting ==
+								MaximumRuntimeSkeletalProductBytes
+								? "loaded skeletal products exceed the 512 MiB runtime retention budget"
+								: "loaded skeletal products exceed the configured runtime retention budget (" +
+									std::to_string(SkeletalProductByteLimitForTesting) + " bytes)";
+							return std::unexpected(ProductContext + BudgetError);
+						}
 						auto SharedProduct = std::make_shared<CachedSkeletalProduct>();
 						SharedProduct->Mesh = std::move(*Product);
 						SharedProduct->ValidatedClips = std::move(*ValidatedClips);
@@ -565,25 +616,19 @@ namespace PulseForge
 					LocalTransforms.push_back(ComposeSkeletalTransform(NodePose));
 				if (auto Published = SceneValue.SetRuntimeSkeletalPose(EntityValue.GetUUID(), std::move(LocalTransforms)); !Published)
 					return std::unexpected(ProductContext + "could not publish runtime pose: " + Published.error().Message);
-				LiveSkeletalEntities.push_back(EntityValue.GetUUID());
 			}
 
-			std::erase_if(SkeletalInstances, [&](const auto& Entry)
-			{
-				if (std::find(LiveSkeletalEntities.begin(), LiveSkeletalEntities.end(), Entry.first) != LiveSkeletalEntities.end())
-					return false;
-				SceneValue.ClearRuntimeSkeletalPose(Entry.first);
-				return true;
-			});
 			PruneSkeletalProducts();
 			return {};
 		}
 
-		void PruneSkeletalProducts() noexcept
+		void PruneSkeletalProducts(const std::unordered_set<std::string>* RequiredProductKeys = nullptr) noexcept
 		{
 			std::erase_if(SkeletalProducts, [&](const auto& Entry)
 			{
-				if (Entry.second.use_count() != 1) return false;
+				if (Entry.second.use_count() != 1 ||
+					(RequiredProductKeys && RequiredProductKeys->contains(Entry.first)))
+					return false;
 				SkeletalProductBytes -= std::min(SkeletalProductBytes, Entry.second->RetainedBytes);
 				return true;
 			});
@@ -1451,6 +1496,31 @@ namespace PulseForge
 	size_t SceneRuntime::GetPendingBlueprintTimerCountForTesting() const noexcept
 	{
 		return m_Impl ? m_Impl->PendingBlueprintTimers.size() : 0;
+	}
+
+	void SceneRuntime::SetSkeletalProductByteLimitForTesting(size_t Limit) noexcept
+	{
+		if (m_Impl) m_Impl->SkeletalProductByteLimitForTesting = (std::min)(Limit, MaximumRuntimeSkeletalProductBytes);
+	}
+
+	size_t SceneRuntime::GetSkeletalProductByteCountForTesting() const noexcept
+	{
+		return m_Impl ? m_Impl->SkeletalProductBytes : 0;
+	}
+
+	size_t SceneRuntime::GetSkeletalProductCountForTesting() const noexcept
+	{
+		return m_Impl ? m_Impl->SkeletalProducts.size() : 0;
+	}
+
+	size_t SceneRuntime::GetSkeletalProductLoadCountForTesting() const noexcept
+	{
+		return m_Impl ? m_Impl->SkeletalProductLoadCountForTesting : 0;
+	}
+
+	size_t SceneRuntime::GetSkeletalInstanceCountForTesting() const noexcept
+	{
+		return m_Impl ? m_Impl->SkeletalInstances.size() : 0;
 	}
 
 	std::expected<void, SceneRuntimeError> SceneRuntime::Start(Scene& Source, bool DeferAudioActivation)
