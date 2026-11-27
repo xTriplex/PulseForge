@@ -2988,12 +2988,16 @@ namespace
 						if (!Bounds) return;
 						const std::array<float, 2> Point{ ((*Bounds)[0] + (*Bounds)[2]) * 0.5f,
 							((*Bounds)[1] + (*Bounds)[3]) * 0.5f };
+						// Replay the Windows Ctrl-click gesture on all CI hosts.
+						const bool RestoreMacBehavior = FallbackIO.ConfigMacOSXBehaviors;
+						FallbackIO.ConfigMacOSXBehaviors = false;
 						DrawFallbackFrame(Point, false, true);
 						DrawFallbackFrame(Point, true, true);
 						DrawFallbackFrame(Point, false);
 						DrawFallbackFrame(Point, false, false, ImGuiKey_None, false, Typed);
 						DrawFallbackFrame(Point, false, false, ImGuiKey_Enter, true);
 						DrawFallbackFrame(Point, false, false, ImGuiKey_Enter, false);
+						FallbackIO.ConfigMacOSXBehaviors = RestoreMacBehavior;
 						Drafts.FinalizePendingEdits(ProjectValue, false, Documents);
 						DrawFallbackFrame();
 					};
