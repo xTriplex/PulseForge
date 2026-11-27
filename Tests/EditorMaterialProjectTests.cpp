@@ -87,6 +87,112 @@ namespace
 		return Subscription.Poll().Status == Status;
 	}
 
+	void TestMaterialPreviewCompletedBudget(TestRunner& Tests)
+	{
+		using namespace PulseForge;
+		using namespace PulseForgeEditor;
+		auto MakeCode = [](std::string Recipe)
+		{
+			auto Code = std::make_shared<MaterialGraphCompiledCode>();
+			Code->RecipeFingerprint = std::move(Recipe);
+			Code->SpirV.resize(256);
+			return Code;
+		};
+		const auto FirstCode = MakeCode("preview-a");
+		const auto NextCode = MakeCode("preview-b");
+		const size_t Bytes = FirstCode->GetRetainedCapacityBytes();
+		const size_t NextBytes = NextCode->GetRetainedCapacityBytes();
+		const size_t CompletedLimit = (std::max)(Bytes, NextBytes);
+		PF_CHECK(Tests, Bytes + NextBytes > CompletedLimit);
+
+		for (const bool KeepOldSubscription : { true, false })
+		{
+			MaterialPreviewWorkGate NextGate;
+			std::atomic_size_t ProcessorCalls = 0;
+			AssetPreparationService Service({ .MaximumWorkers = 1, .MaximumCompletedPayloadBytes = CompletedLimit });
+			MaterialGraphCompiledCodeCache Cache({ .MaximumEntries = 2, .MaximumRetainedCapacityBytes = CompletedLimit * 3 });
+			EditorMaterialPreviewCompileState First, Shared, Next;
+			EditorMaterialPreviewPublication FirstFrame, NextFrame;
+			std::shared_ptr<const MaterialGraphCompiledCode> FirstLease, SharedLease, NextLease;
+			std::string Error;
+			const PulseForge::UUID Project(0x1, 0x2);
+			const auto Submit = [&](std::shared_ptr<const MaterialGraphCompiledCode> Code, MaterialPreviewWorkGate* Gate = nullptr)
+			{
+				auto Identity = MakeEditorMaterialPreviewCompileRequestIdentity(Project, 1, Code->RecipeFingerprint);
+				return Service.Request(std::move(Identity), AssetPreparationPriority::Interactive, 1,
+					[Code = std::move(Code), Gate, &ProcessorCalls](std::stop_token)
+					{
+						++ProcessorCalls;
+						if (Gate) Gate->EnterAndWait();
+						return std::expected<AssetPreparationService::CpuPayload, AssetPreparationError>(
+							MakeAssetPreparationValue(Code, Code->GetRetainedCapacityBytes()));
+					});
+			};
+			auto FirstSub = Submit(FirstCode);
+			auto SharedSub = Submit(FirstCode);
+			PF_CHECK(Tests, FirstSub && SharedSub);
+			if (!FirstSub || !SharedSub) return;
+			PF_CHECK(Tests, First.Request(1) && Shared.Request(1) && Next.Request(2));
+			PF_CHECK(Tests, WaitForMaterialPreviewStatus(*FirstSub, AssetPreparationStatus::CpuReady));
+			if (KeepOldSubscription)
+			{
+				// Reproduce the old adoption: consume the code without releasing the subscription.
+				using Payload = AssetPreparationValue<std::shared_ptr<const MaterialGraphCompiledCode>>;
+				const auto Completed = std::dynamic_pointer_cast<const Payload>(FirstSub->Poll().CpuPayload);
+				PF_CHECK(Tests, Completed && First.Complete(1, true));
+				if (!Completed) return;
+				FirstLease = Completed->Get();
+				SharedSub->Cancel();
+				PF_CHECK(Tests, Service.GetStats().CompletedRetainedPayloadBytes == Bytes);
+			}
+			else
+			{
+				PollEditorMaterialPreviewCompile(*FirstSub, First, 1, "preview-a", Cache, FirstLease, Error);
+				PF_CHECK(Tests, !*FirstSub && Service.GetStats().CompletedRetainedPayloadBytes == Bytes);
+				PollEditorMaterialPreviewCompile(*SharedSub, Shared, 1, "preview-a", Cache, SharedLease, Error);
+				PF_CHECK(Tests, Shared.IsCurrent(1) && SharedLease == FirstLease && !*SharedSub);
+			}
+			PF_CHECK(Tests, First.IsCurrent(1) && FirstLease == FirstCode);
+			PF_CHECK(Tests, FirstFrame.PublishCandidate(1, 1, 1, 1, 1, true, true, 1));
+
+			auto NextSub = Submit(NextCode, &NextGate);
+			PF_CHECK(Tests, NextSub.has_value());
+			if (!NextSub) return;
+			PF_CHECK(Tests, NextGate.WaitUntilEntered());
+			NextGate.Release();
+			if (KeepOldSubscription)
+			{
+				const auto Deadline = std::chrono::steady_clock::now() + 50ms;
+				while (std::chrono::steady_clock::now() < Deadline &&
+					NextSub->Poll().Status == AssetPreparationStatus::Processing)
+					std::this_thread::yield();
+				PF_CHECK(Tests, NextSub->Poll().Status == AssetPreparationStatus::Processing &&
+					Service.GetStats().CompletedRetainedPayloadBytes == Bytes);
+				FirstSub->Cancel();
+				// Transfer the first lease to the cache for the common admission-pressure checks below.
+				PF_CHECK(Tests, Cache.Adopt(FirstLease).has_value());
+			}
+			PF_CHECK(Tests, WaitForMaterialPreviewStatus(*NextSub, AssetPreparationStatus::CpuReady));
+			PollEditorMaterialPreviewCompile(*NextSub, Next, 2, "preview-b", Cache, NextLease, Error);
+			PF_CHECK(Tests, Next.IsCurrent(2) && NextLease == NextCode && !*NextSub && Error.empty());
+			PF_CHECK(Tests, NextFrame.PublishCandidate(2, 1, 1, 1, 1, true, true, 1));
+			PF_CHECK(Tests, FirstFrame.IsCurrent(1, 1) && NextFrame.IsCurrent(2, 1) && ProcessorCalls == 2);
+			const auto Stats = Cache.GetStats();
+			PF_CHECK(Tests, Service.GetStats().CompletedRetainedPayloadBytes == 0 &&
+				Stats.Entries == 2 && Stats.ActiveLeaseEntries == 2 &&
+				Stats.RetainedCapacityBytes >= Bytes + NextBytes && Stats.RetainedCapacityBytes <= CompletedLimit * 3);
+			auto ExcessSub = Submit(MakeCode("preview-c"));
+			PF_CHECK(Tests, ExcessSub && Next.Request(3));
+			if (!ExcessSub) return;
+			PF_CHECK(Tests, WaitForMaterialPreviewStatus(*ExcessSub, AssetPreparationStatus::CpuReady));
+			std::shared_ptr<const MaterialGraphCompiledCode> ExcessLease;
+			PollEditorMaterialPreviewCompile(*ExcessSub, Next, 3, "preview-c", Cache, ExcessLease, Error);
+			PF_CHECK(Tests, !ExcessLease && !*ExcessSub && Next.HasFailed(3) && !Error.empty() &&
+				NextFrame.IsCurrent(2, 1) && Service.GetStats().CompletedRetainedPayloadBytes == 0 &&
+				Cache.GetStats().RetainedCapacityBytes == Stats.RetainedCapacityBytes);
+		}
+	}
+
 	void TestMaterialPreviewRequestScheduling(TestRunner& Tests)
 	{
 		using namespace PulseForge;
@@ -630,6 +736,7 @@ namespace
 	{
 		using namespace PulseForge;
 		TestMaterialPreviewRequestScheduling(Tests);
+		TestMaterialPreviewCompletedBudget(Tests);
 		{
 			PulseForgeEditor::EditorMaterialPreviewCompileState Compilation;
 			PF_CHECK(Tests, Compilation.Request(41) && Compilation.IsPending(41));

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Assets/AssetPreparationService.h"
+#include "Assets/CookedProductCodec.h"
 #include "Core/Core.h"
 #include "Renderer/Graphics.h"
 #include "Renderer/AssetCache/AssetCacheInventoryStats.h"
@@ -46,7 +47,7 @@ namespace PulseForge
 	class CookedContentProvider;
 	struct GraphMaterialRuntime;
 	struct GraphMaterialShaderRuntime;
-	struct CookedGraphMaterialProduct;
+	struct MaterialGraphCompiledCode;
 	struct ImportedGltfSkeletalMesh;
 
 	using PreparedMeshResourceMap = std::unordered_map<UUID, const Mesh*, UUIDHash>;
@@ -215,6 +216,10 @@ namespace PulseForge
 		[[nodiscard]] std::expected<void, SceneRendererError> SetTransientGraphMaterialOverride(
 			const AssetID& Material, const MaterialAssetDesc& Description,
 			const CookedGraphMaterialProduct& Product, uint64_t Revision);
+		[[nodiscard]] std::expected<void, SceneRendererError> SetTransientGraphMaterialOverride(
+			const AssetID& Material, const MaterialAssetDesc& Description,
+			std::shared_ptr<const MaterialGraphCompiledCode> Code,
+			std::vector<CookedGraphMaterialProduct::Parameter> Parameters, uint64_t Revision);
 		void SetTransientPreviewMesh(const AssetID& Identity, const Mesh* Geometry) noexcept;
 		void ClearTransientMaterialOverride() noexcept;
 		void ClearTransientGraphMaterialOverride() noexcept;

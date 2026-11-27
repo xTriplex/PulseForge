@@ -3,6 +3,7 @@
 #include "Assets/AssetPreparationService.h"
 #include "Assets/MaterialAsset.h"
 #include "Assets/MaterialGraphCompiler.h"
+#include "Assets/MaterialGraphCompiledCodeCache.h"
 #include "Scene/UUID.h"
 
 #include <cstdint>
@@ -23,11 +24,19 @@ namespace PulseForge
 namespace PulseForgeEditor
 {
 	class EditorTextureRegistry;
+	class EditorMaterialPreviewCompileState;
 
 	// Preview graph jobs share immutable compiler work within the active project asset generation.
 	// The recipe is a semantic compiler identity; document-specific values remain in each preview entry.
 	[[nodiscard]] PulseForge::AssetPreparationRequestIdentity MakeEditorMaterialPreviewCompileRequestIdentity(
 		const PulseForge::UUID& Project, uint64_t ProjectAssetGeneration, std::string_view RecipeFingerprint);
+
+	// Consume a terminal job on the editor thread. Its subscription charge ends at adoption;
+	// successful code stays capacity-accounted by the cache for the lifetime of its leases.
+	void PollEditorMaterialPreviewCompile(PulseForge::AssetPreparationService::Subscription& Subscription,
+		EditorMaterialPreviewCompileState& State, uint64_t Fingerprint, std::string_view Recipe,
+		PulseForge::MaterialGraphCompiledCodeCache& Cache,
+		std::shared_ptr<const PulseForge::MaterialGraphCompiledCode>& Code, std::string& Error);
 
 	class EditorMaterialPreviewService final
 	{
@@ -37,7 +46,7 @@ namespace PulseForgeEditor
 		EditorMaterialPreviewService& operator=(const EditorMaterialPreviewService&) = delete;
 		~EditorMaterialPreviewService();
 
-		void BeginFrame() noexcept;
+		void BeginFrame();
 		void Clear() noexcept;
 		void RefreshProjectAssets() noexcept;
 		void RefreshCompilerToolchain() noexcept;
@@ -55,6 +64,7 @@ namespace PulseForgeEditor
 			PulseForge::Project& Project, const PulseForge::UUID& Material, uint64_t SessionGeneration,
 			const std::filesystem::path& CompiledShaderDirectory);
 
+		PulseForge::MaterialGraphCompiledCodeCache m_GraphCodeCache;
 		std::unordered_map<uint64_t, std::unique_ptr<Entry>> m_Entries;
 		std::shared_ptr<PulseForge::DerivedDataArtifactStore> m_GraphArtifacts;
 		PulseForge::AssetPreparationService m_ToolchainPreparation;

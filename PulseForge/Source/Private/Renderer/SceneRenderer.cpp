@@ -145,7 +145,8 @@ namespace PulseForge
 	{
 		AssetID Material;
 		MaterialAssetDesc Description;
-		std::optional<CookedGraphMaterialProduct> GraphProduct;
+		std::shared_ptr<const MaterialGraphCompiledCode> GraphCode;
+		std::vector<CookedGraphMaterialProduct::Parameter> GraphParameters;
 		uint64_t Revision = 0;
 	};
 
@@ -1451,7 +1452,7 @@ namespace PulseForge
 			const bool HasTransientMaterial = Instance.MaterialAsset && m_TransientMaterialOverride &&
 				m_TransientMaterialOverride->Material == *Instance.MaterialAsset;
 			const bool HasTransientGraph = Instance.MaterialAsset && m_TransientMaterialOverride &&
-				m_TransientMaterialOverride->Material == *Instance.MaterialAsset && m_TransientMaterialOverride->GraphProduct;
+				m_TransientMaterialOverride->Material == *Instance.MaterialAsset && m_TransientMaterialOverride->GraphCode;
 			const MaterialAssetDesc* SourceDescription = nullptr;
 			bool HasSourceGraph = false;
 #if !defined(PF_COOKED_RUNTIME_ONLY)
@@ -1555,9 +1556,7 @@ namespace PulseForge
 				{
 					std::optional<CookedGraphMaterialProduct> LoadedProduct;
 					const CookedGraphMaterialProduct* Product = nullptr;
-					if (HasTransientGraph)
-						Product = &*m_TransientMaterialOverride->GraphProduct;
-					else if (m_ProjectAssetCaches->CookedContent)
+					if (!HasTransientGraph && m_ProjectAssetCaches->CookedContent)
 					{
 						auto Loaded = m_ProjectAssetCaches->CookedContent->LoadGraphMaterialProduct(*Instance.MaterialAsset);
 						if (!Loaded)
@@ -1566,7 +1565,7 @@ namespace PulseForge
 						LoadedProduct.emplace(std::move(*Loaded));
 						Product = &*LoadedProduct;
 					}
-					else
+					else if (!HasTransientGraph)
 					{
 #if !defined(PF_COOKED_RUNTIME_ONLY)
 						if (SourceIdentity && SourceDescription && SourceDescription->Graph)
@@ -1714,16 +1713,21 @@ namespace PulseForge
 #endif
 					}
 
-					if (Product)
+					if (HasTransientGraph || Product)
 					{
-					auto ShaderResources = m_GraphMaterialShaderResources[Product->RecipeFingerprint].lock();
+					const auto& Recipe = HasTransientGraph ? m_TransientMaterialOverride->GraphCode->RecipeFingerprint
+						: Product->RecipeFingerprint;
+					const auto& SpirV = HasTransientGraph ? m_TransientMaterialOverride->GraphCode->SpirV : Product->SpirV;
+					const auto& ParametersSource = HasTransientGraph ? m_TransientMaterialOverride->GraphParameters
+						: Product->Parameters;
+					auto ShaderResources = m_GraphMaterialShaderResources[Recipe].lock();
 					if (!ShaderResources)
 					{
 						ShaderDesc ShaderDescription;
 						ShaderDescription.Stage = ShaderStage::Fragment;
 						ShaderDescription.EntryPoint = "PSMain";
-						ShaderDescription.DebugName = "PulseForge graph material " + Product->RecipeFingerprint;
-						auto Shader = m_Runtime.CreateShader(ShaderDescription, Product->SpirV);
+						ShaderDescription.DebugName = "PulseForge graph material " + Recipe;
+						auto Shader = m_Runtime.CreateShader(ShaderDescription, SpirV);
 						if (!Shader)
 							return std::unexpected(MakeResourceError("Could not create cooked graph material shader: " + Shader.error().Message));
 						++m_GraphMaterialShaderCreations;
@@ -1749,15 +1753,15 @@ namespace PulseForge
 						}
 
 						ShaderResources = std::make_shared<GraphMaterialShaderRuntime>();
-						ShaderResources->RecipeFingerprint = Product->RecipeFingerprint;
+						ShaderResources->RecipeFingerprint = Recipe;
 						ShaderResources->FragmentShader = std::move(*Shader);
 						ShaderResources->MaterialLayout = m_GraphMaterialLayout;
 						std::erase_if(m_GraphMaterialShaderResources,
 							[](const auto& Entry) { return Entry.second.expired(); });
-						m_GraphMaterialShaderResources.insert_or_assign(Product->RecipeFingerprint, ShaderResources);
+						m_GraphMaterialShaderResources.insert_or_assign(Recipe, ShaderResources);
 					}
 
-					auto Parameters = Product->Parameters;
+					auto Parameters = ParametersSource;
 					std::ranges::sort(Parameters, {}, &CookedGraphMaterialProduct::Parameter::Name);
 					const size_t RegisterCount = (std::max)(size_t{ 1 }, (Parameters.size() + 3) / 4);
 					std::vector<std::byte> ParameterBytes(RegisterCount * 16, std::byte{ 0 });
@@ -1773,7 +1777,7 @@ namespace PulseForge
 							ParameterBuffer.error().Message));
 					++m_GraphMaterialParameterBufferCreations;
 					auto RuntimeMaterial = std::make_shared<GraphMaterialRuntime>();
-					RuntimeMaterial->RecipeFingerprint = Product->RecipeFingerprint;
+					RuntimeMaterial->RecipeFingerprint = Recipe;
 					RuntimeMaterial->ShaderResources = std::move(ShaderResources);
 					RuntimeMaterial->ParameterBuffer = std::move(*ParameterBuffer);
 					RuntimeMaterial->ParameterBytes = std::move(ParameterBytes);
@@ -1784,7 +1788,7 @@ namespace PulseForge
 									#if !defined(PF_COOKED_RUNTIME_ONLY)
 									if (const auto State = m_GraphMaterialCompileStates.find(*Instance.MaterialAsset);
 										State != m_GraphMaterialCompileStates.end() && State->second && State->second->CompiledCode &&
-										State->second->RecipeFingerprint == Product->RecipeFingerprint)
+										State->second->RecipeFingerprint == Recipe)
 										State->second->CompiledCode.reset();
 									#endif
 					}
@@ -2161,16 +2165,38 @@ namespace PulseForge
 				"A transient graph preview requires a valid material, artifact and nonzero draft revision" });
 		try
 		{
+			auto Code = std::make_shared<MaterialGraphCompiledCode>();
+			Code->RecipeFingerprint = Product.RecipeFingerprint;
+			Code->SpirV = Product.SpirV;
+			return SetTransientGraphMaterialOverride(Material, Description, std::move(Code), Product.Parameters, Revision);
+		}
+		catch (const std::exception& Exception)
+		{
+			return std::unexpected(MakeResourceError(std::string("Could not copy the transient graph product: ") + Exception.what()));
+		}
+	}
+
+	std::expected<void, SceneRendererError> SceneRenderer::SetTransientGraphMaterialOverride(
+		const AssetID& Material, const MaterialAssetDesc& Description,
+		std::shared_ptr<const MaterialGraphCompiledCode> Code,
+		std::vector<CookedGraphMaterialProduct::Parameter> Parameters, uint64_t Revision)
+	{
+		if (Material.IsNil() || Revision == 0 || !Code || Code->RecipeFingerprint.size() != 32 || Code->SpirV.empty())
+			return std::unexpected(SceneRendererError{ SceneRendererErrorCode::AssetLoadFailed, {}, Material,
+				"A transient graph preview requires a valid material, artifact and nonzero draft revision" });
+		try
+		{
 			auto Replacement = std::make_unique<TransientMaterialOverride>();
 			Replacement->Material = Material;
 			Replacement->Description = Description;
-			Replacement->GraphProduct = Product;
+			Replacement->GraphCode = std::move(Code);
+			Replacement->GraphParameters = std::move(Parameters);
 			Replacement->Revision = Revision;
 			const auto Existing = m_GraphMaterialResources.find(Material);
 			if (Existing != m_GraphMaterialResources.end())
 			{
-				const std::vector<std::byte> ParameterBytes = BuildGraphParameterBytes(Product.Parameters);
-				if (Existing->second->RecipeFingerprint == Product.RecipeFingerprint && Existing->second->ParameterBuffer &&
+				const std::vector<std::byte> ParameterBytes = BuildGraphParameterBytes(Replacement->GraphParameters);
+				if (Existing->second->RecipeFingerprint == Replacement->GraphCode->RecipeFingerprint && Existing->second->ParameterBuffer &&
 					Existing->second->ParameterBuffer->GetDescription().ByteSize == ParameterBytes.size())
 					Existing->second->PendingParameterBytes = ParameterBytes;
 				else
@@ -2206,7 +2232,7 @@ namespace PulseForge
 
 	void SceneRenderer::ClearTransientGraphMaterialOverride() noexcept
 	{
-		if (!m_TransientMaterialOverride || !m_TransientMaterialOverride->GraphProduct) return;
+		if (!m_TransientMaterialOverride || !m_TransientMaterialOverride->GraphCode) return;
 		const AssetID Material = m_TransientMaterialOverride->Material;
 		m_TransientMaterialOverride.reset();
 		m_PreparedSnapshot.reset();
