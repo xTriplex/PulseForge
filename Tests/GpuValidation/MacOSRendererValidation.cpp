@@ -154,6 +154,7 @@ namespace
 		GraphMaterialCompileRetryFrame,
 		SourceGraphParityFrame,
 		CookedGraphMaterialFrame,
+		TransientGraphFallbackFrame,
 		GraphMaterialFrame,
 		SkinnedPoseFrame,
 		WaitForResize,
@@ -421,7 +422,7 @@ namespace
 						GraphMaterialStats.GraphMaterialShaderCreations - GraphBaseline.GraphMaterialShaderCreations != 1 ||
 						GraphMaterialStats.GraphMaterialDxcProcessLaunches - GraphBaseline.GraphMaterialDxcProcessLaunches != 1 ||
 						GraphMaterialStats.GraphMaterialShaderResources - GraphBaseline.GraphMaterialShaderResources != 1 ||
-						GraphMaterialStats.GraphMaterialBindingLayoutCreations - GraphBaseline.GraphMaterialBindingLayoutCreations != 1 ||
+						GraphMaterialStats.GraphMaterialBindingLayoutCreations != 1 ||
 						GraphMaterialStats.GraphMaterialParameterBufferCreations -
 							GraphBaseline.GraphMaterialParameterBufferCreations < 2 ||
 						GraphMaterialStats.GraphMaterialResources < 2 ||
@@ -831,6 +832,34 @@ namespace
 					}
 					PF_INFO("MACOS_COOKED_GRAPH_MATERIAL_RENDER=PASS; asset_id={}; changed_pixels={}; source_cooked_difference={}",
 						m_GraphValidationMaterial->ToString(), ChangedPixels, SourceCookedDifference);
+					m_TransientGraphBaseline = m_SceneRenderer->GetResourceCacheStats();
+					m_Phase = ValidationPhase::TransientGraphFallbackFrame;
+					ApplyTransientGraphFallbackEdit();
+					return;
+				}
+				if (m_Phase == ValidationPhase::TransientGraphFallbackFrame)
+				{
+					const auto Stats = m_SceneRenderer->GetResourceCacheStats();
+					const auto Recipe = m_SceneRenderer->GetPreparedGraphMaterialRecipeForValidation(*m_GraphValidationEntity);
+					if (!Recipe || *Recipe != m_GraphValidationProduct->RecipeFingerprint || m_CapturedGeometryDraws == 0 ||
+						Stats.GraphMaterialBindingLayoutCreations != m_TransientGraphBaseline.GraphMaterialBindingLayoutCreations ||
+						Stats.GraphMaterialPipelineCreations != m_TransientGraphBaseline.GraphMaterialPipelineCreations ||
+						Stats.GraphMaterialDxcProcessLaunches != m_TransientGraphBaseline.GraphMaterialDxcProcessLaunches ||
+						(m_TransientGraphEdit == 3
+							? Stats.GraphMaterialShaderCreations != m_TransientGraphBaseline.GraphMaterialShaderCreations + 1
+							: Stats.GraphMaterialShaderCreations != m_TransientGraphBaseline.GraphMaterialShaderCreations))
+					{
+						Fail("Transient graph fallback edits did not reuse the recipe pipeline across runtime replacement");
+						return;
+					}
+					if (m_TransientGraphEdit < 3)
+					{
+						ApplyTransientGraphFallbackEdit();
+						return;
+					}
+					PF_INFO("MACOS_TRANSIENT_GRAPH_FALLBACK_LAYOUT_REUSE=PASS; edits={}; recipe={}; geometry_draws={}",
+						m_TransientGraphEdit, *Recipe, m_CapturedGeometryDraws);
+					m_SceneRenderer->ClearTransientGraphMaterialOverride();
 					BeginSkinnedPoseFrame();
 					return;
 				}
@@ -961,7 +990,8 @@ namespace
 				m_Phase == ValidationPhase::GraphMaterialCompileFailureFrame ||
 				m_Phase == ValidationPhase::GraphMaterialCompileRetryFrame ||
 				m_Phase == ValidationPhase::SourceGraphParityFrame ||
-				m_Phase == ValidationPhase::CookedGraphMaterialFrame || m_Phase == ValidationPhase::GraphMaterialFrame ||
+				m_Phase == ValidationPhase::CookedGraphMaterialFrame || m_Phase == ValidationPhase::TransientGraphFallbackFrame ||
+				m_Phase == ValidationPhase::GraphMaterialFrame ||
 				m_Phase == ValidationPhase::SkinnedPoseFrame ||
 				m_Phase == ValidationPhase::ResizedFrame ||
 				m_Phase == ValidationPhase::ExposureFrame)
@@ -1070,6 +1100,22 @@ namespace
 				}
 				m_ScenePrepared = true;
 			}
+		}
+
+		void ApplyTransientGraphFallbackEdit()
+		{
+			++m_TransientGraphEdit;
+			auto Draft = m_GraphValidationDescription;
+			Draft.MetallicFactor = 0.2f * static_cast<float>(m_TransientGraphEdit);
+			Draft.RoughnessFactor = 1.0f - Draft.MetallicFactor;
+			if (m_TransientGraphEdit == 3)
+			{
+				// Release the recipe runtime while its pipeline survives, then install the same recipe again.
+				m_SceneRenderer->ClearTransientGraphMaterialOverride();
+			}
+			if (auto Result = m_SceneRenderer->SetTransientGraphMaterialOverride(*m_GraphValidationMaterial,
+					Draft, *m_GraphValidationProduct, m_TransientGraphEdit); !Result)
+				Fail("Could not apply a transient graph fallback edit: " + Result.error().Message);
 		}
 
 		void OnRender() override
@@ -1990,6 +2036,8 @@ namespace
 		std::optional<PulseForge::Entity> m_SkinnedValidationEntity;
 		PulseForge::MaterialAssetDesc m_GraphValidationDescription;
 		std::optional<PulseForge::CookedGraphMaterialProduct> m_GraphValidationProduct;
+		PulseForge::SceneRendererResourceCacheStats m_TransientGraphBaseline;
+		uint64_t m_TransientGraphEdit = 0;
 		PulseForge::RenderTargetHandle m_OutputTarget;
 		const PulseForge::Texture* m_CapturedHdrColor = nullptr;
 		const PulseForge::Texture* m_CapturedHdrDepth = nullptr;

@@ -8,6 +8,8 @@
 #include "Editor/EditorMaterialPropertyLayoutPolicy.h"
 #include "Editor/EditorStyle.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cfloat>
 #include <cctype>
 #include <filesystem>
@@ -20,6 +22,18 @@ namespace PulseForgeEditor
 		{
 			const std::u8string Encoded = Path.u8string();
 			return std::string(reinterpret_cast<const char*>(Encoded.data()), Encoded.size());
+		}
+
+		bool DrawUnitMaterialFactor(const char* Label, float& Factor, const char* Format)
+		{
+			float Candidate = Factor;
+			if (!ImGui::DragFloat(Label, &Candidate, 0.01f, 0.0f, 1.0f, Format) ||
+				!std::isfinite(Candidate))
+				return false;
+			Candidate = std::clamp(Candidate, 0.0f, 1.0f);
+			if (Candidate == Factor) return false;
+			Factor = Candidate;
+			return true;
 		}
 
 	} // namespace
@@ -225,11 +239,11 @@ namespace PulseForgeEditor
 					const float ItemSpacing = ImGui::GetStyle().ItemSpacing.x;
 					const MaterialValuePairLayout PairLayout = GetMaterialValuePairLayout(AvailableWidth, ItemSpacing);
 					ImGui::SetNextItemWidth(PairLayout.FirstWidth);
-					Changed |= ImGui::DragFloat("##MaterialMetallic", &Material.MetallicFactor, 0.01f, 0.0f, 1.0f, "M %.3f");
+					Changed |= DrawUnitMaterialFactor("##MaterialMetallic", Material.MetallicFactor, "M %.3f");
 					CapturePropertyBounds(m_MetallicControlBoundsForTesting);
 					if (!PairLayout.Stacked) ImGui::SameLine(0.0f, ItemSpacing);
 					ImGui::SetNextItemWidth(PairLayout.SecondWidth);
-					Changed |= ImGui::DragFloat("##MaterialRoughness", &Material.RoughnessFactor, 0.01f, 0.0f, 1.0f, "R %.3f");
+					Changed |= DrawUnitMaterialFactor("##MaterialRoughness", Material.RoughnessFactor, "R %.3f");
 					CapturePropertyBounds(m_RoughnessControlBoundsForTesting);
 				});
 			DrawMaterialPropertyRow("Metallic-Roughness Map",

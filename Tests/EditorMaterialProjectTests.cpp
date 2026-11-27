@@ -749,6 +749,8 @@ namespace
 			PF_CHECK(Tests, FingerprintC != FingerprintB && RevisionC != RevisionB);
 			PF_CHECK(Tests, !Publication.PublishCandidate(FingerprintB, 1, 1, RevisionB, RevisionC, true, true, 1));
 			PF_CHECK(Tests, Publication.GetDisplayedSlot() == DisplayedA && Publication.HasPublishedFrame());
+			PF_CHECK(Tests, !Publication.PublishCandidate(FingerprintC, 1, 1, RevisionC, RevisionC, true, false, 0));
+			PF_CHECK(Tests, Publication.GetDisplayedSlot() == DisplayedA && !Publication.IsCurrent(FingerprintC, 1));
 			PF_CHECK(Tests, Publication.PublishCandidate(FingerprintC, 1, 1, RevisionC, RevisionC, true, true, 1));
 			const size_t DisplayedC = Publication.GetDisplayedSlot();
 			PF_CHECK(Tests, DisplayedC != DisplayedA && Publication.IsCurrent(FingerprintC, 1));
@@ -2873,8 +2875,9 @@ namespace
 						bool FallbackMouseDown = false;
 						const auto DrawFallbackFrame = [&](std::optional<std::array<float, 2>> Pointer = std::nullopt,
 							std::optional<bool> LeftDown = std::nullopt, bool Control = false,
-							ImGuiKey Key = ImGuiKey_None, bool KeyDown = false)
+							ImGuiKey Key = ImGuiKey_None, bool KeyDown = false, const char* Typed = nullptr)
 						{
+							if (Typed) FallbackIO.AddInputCharactersUTF8(Typed);
 							if (Pointer) FallbackIO.AddMousePosEvent((*Pointer)[0], (*Pointer)[1]);
 							if (LeftDown)
 							{
@@ -2974,6 +2977,54 @@ namespace
 						!Drafts.CanUndo(ProjectValue, FallbackAsset->ID) &&
 						Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID) == InitialFallbackRevision &&
 						FallbackSession->Revision == InitialFallbackSessionRevision);
+
+
+					const auto TypeDetailsFactor = [&](bool Metallic, const char* Typed)
+					{
+						const auto Bounds = Metallic
+							? PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::MetallicControlBounds(MaterialPanel)
+							: PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::RoughnessControlBounds(MaterialPanel);
+						PF_CHECK(Tests, Bounds.has_value());
+						if (!Bounds) return;
+						const std::array<float, 2> Point{ ((*Bounds)[0] + (*Bounds)[2]) * 0.5f,
+							((*Bounds)[1] + (*Bounds)[3]) * 0.5f };
+						DrawFallbackFrame(Point, false, true);
+						DrawFallbackFrame(Point, true, true);
+						DrawFallbackFrame(Point, false);
+						DrawFallbackFrame(Point, false, false, ImGuiKey_None, false, Typed);
+						DrawFallbackFrame(Point, false, false, ImGuiKey_Enter, true);
+						DrawFallbackFrame(Point, false, false, ImGuiKey_Enter, false);
+						Drafts.FinalizePendingEdits(ProjectValue, false, Documents);
+						DrawFallbackFrame();
+					};
+					for (const bool Metallic : { true, false })
+					{
+						const char* Key = Metallic ? "metallic" : "roughness";
+						const auto Factor = [&]
+						{
+							const auto* Draft = Drafts.FindDraft(ProjectValue, FallbackAsset->ID);
+							return Metallic ? Draft->MetallicFactor : Draft->RoughnessFactor;
+						};
+						const float Original = Factor();
+						const auto Revision = [&] { return Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID); };
+						TypeDetailsFactor(Metallic, "-0.25");
+						PF_CHECK(Tests, Factor() == 0.0f && PinDefault(Key) == 0.0);
+						TypeDetailsFactor(Metallic, "1.25");
+						PF_CHECK(Tests, Factor() == 1.0f && PinDefault(Key) == 1.0);
+						const auto AtUpperBound = Revision();
+						TypeDetailsFactor(Metallic, "1.25");
+						PF_CHECK(Tests, Revision() == AtUpperBound && Factor() == 1.0f);
+						(void)Drafts.ApplyHistoryStep(ProjectValue, FallbackAsset->ID, false, Documents);
+						DrawFallbackFrame();
+						PF_CHECK(Tests, Factor() == 0.0f && PinDefault(Key) == 0.0);
+						(void)Drafts.ApplyHistoryStep(ProjectValue, FallbackAsset->ID, true, Documents);
+						DrawFallbackFrame();
+						PF_CHECK(Tests, Factor() == 1.0f && PinDefault(Key) == 1.0);
+						(void)Drafts.ApplyHistoryStep(ProjectValue, FallbackAsset->ID, false, Documents);
+						(void)Drafts.ApplyHistoryStep(ProjectValue, FallbackAsset->ID, false, Documents);
+						DrawFallbackFrame();
+						PF_CHECK(Tests, Factor() == Original && !Drafts.IsDirty(ProjectValue, FallbackAsset->ID));
+					}
 
 					// The actual Details widgets edit the same values displayed on the shared canvas pins.
 					DragDetailsControl(PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::MetallicControlBounds(MaterialPanel), 10.0f);

@@ -1728,24 +1728,30 @@ namespace PulseForge
 							return std::unexpected(MakeResourceError("Could not create cooked graph material shader: " + Shader.error().Message));
 						++m_GraphMaterialShaderCreations;
 
-						BindingLayoutDesc GraphLayoutDescription;
-						GraphLayoutDescription.Visibility = ShaderVisibility::Fragment;
-						GraphLayoutDescription.ShaderRegisterSpace = 3;
-						GraphLayoutDescription.Items = {
-							{ BindingResourceType::TextureCube, 0 }, { BindingResourceType::TextureCube, 1 },
-							{ BindingResourceType::Sampler, 0 }, { BindingResourceType::ConstantBuffer, 0 }
-						};
-						GraphLayoutDescription.DebugName = "PulseForge graph material and point-shadow resources (space3)";
-						auto GraphLayout = m_Runtime.CreateBindingLayout(GraphLayoutDescription);
-						if (!GraphLayout)
-							return std::unexpected(MakeResourceError("Could not create graph-material binding layout: " +
-							GraphLayout.error().Message));
-						++m_GraphMaterialBindingLayoutCreations;
+						// Cached pipelines can outlive an individual recipe runtime. Keep their space-3
+						// layout identical to the layout used by any later bindings on this renderer.
+						if (!m_GraphMaterialLayout)
+						{
+							BindingLayoutDesc GraphLayoutDescription;
+							GraphLayoutDescription.Visibility = ShaderVisibility::Fragment;
+							GraphLayoutDescription.ShaderRegisterSpace = 3;
+							GraphLayoutDescription.Items = {
+								{ BindingResourceType::TextureCube, 0 }, { BindingResourceType::TextureCube, 1 },
+								{ BindingResourceType::Sampler, 0 }, { BindingResourceType::ConstantBuffer, 0 }
+							};
+							GraphLayoutDescription.DebugName = "PulseForge graph material and point-shadow resources (space3)";
+							auto GraphLayout = m_Runtime.CreateBindingLayout(GraphLayoutDescription);
+							if (!GraphLayout)
+								return std::unexpected(MakeResourceError("Could not create graph-material binding layout: " +
+								GraphLayout.error().Message));
+							m_GraphMaterialLayout = std::move(*GraphLayout);
+							++m_GraphMaterialBindingLayoutCreations;
+						}
 
 						ShaderResources = std::make_shared<GraphMaterialShaderRuntime>();
 						ShaderResources->RecipeFingerprint = Product->RecipeFingerprint;
 						ShaderResources->FragmentShader = std::move(*Shader);
-						ShaderResources->MaterialLayout = std::move(*GraphLayout);
+						ShaderResources->MaterialLayout = m_GraphMaterialLayout;
 						std::erase_if(m_GraphMaterialShaderResources,
 							[](const auto& Entry) { return Entry.second.expired(); });
 						m_GraphMaterialShaderResources.insert_or_assign(Product->RecipeFingerprint, ShaderResources);

@@ -404,6 +404,7 @@ namespace PulseForge
 		// Presence distinguishes a frozen fallback (null) from an unresolved material identity.
 		std::unordered_map<AssetID, std::shared_ptr<GraphMaterialRuntime>, UUIDHash> m_PreparedGraphMaterialResolutions;
 		std::unordered_map<AssetID, std::shared_ptr<GraphMaterialRuntime>, UUIDHash> m_GraphMaterialResources;
+		BindingLayoutHandle m_GraphMaterialLayout;
 		std::unordered_map<std::string, std::weak_ptr<GraphMaterialShaderRuntime>> m_GraphMaterialShaderResources;
 #if !defined(PF_COOKED_RUNTIME_ONLY)
 		std::unordered_map<AssetID, std::unique_ptr<GraphMaterialCompileState>, UUIDHash> m_GraphMaterialCompileStates;
