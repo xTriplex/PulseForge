@@ -11,9 +11,27 @@
 
 #include <algorithm>
 #include <array>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 using namespace PulseForge;
+
+namespace PulseForge
+{
+	struct SceneRuntimeTimerTestAccess final
+	{
+		static void LimitNextAdvance(SceneRuntime& Runtime, uint32_t Budget) noexcept
+		{
+			Runtime.SetNextBlueprintDispatchBudgetForTesting(Budget);
+		}
+
+		[[nodiscard]] static size_t PendingTimers(const SceneRuntime& Runtime) noexcept
+		{
+			return Runtime.GetPendingBlueprintTimerCountForTesting();
+		}
+	};
+}
 
 namespace
 {
@@ -1228,11 +1246,13 @@ namespace
 		};
 		SceneRuntime IsolatedRevisionRuntime(*ProjectResult, {}, IsolatedRevisionServices);
 		PF_CHECK(Tests, IsolatedRevisionRuntime.Start(IsolatedRevisionScene).has_value());
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(IsolatedRevisionRuntime) == 1);
 		PF_CHECK(Tests, IsolatedRevisionRuntime.Advance(IsolatedRevisionScene, Timestep(0.02)).has_value());
 		++IsolatedAssetRevisions[OtherBlueprintAsset];
 		++IsolatedCatalogGeneration;
 		PF_CHECK(Tests, IsolatedRevisionRuntime.Advance(IsolatedRevisionScene, Timestep(0.04)).has_value());
 		PF_CHECK(Tests, IsolatedTimerTransactions == 1);
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(IsolatedRevisionRuntime) == 0);
 		PF_CHECK(Tests, IsolatedRevisionRuntime.GetBlueprintDiagnostics().empty());
 		IsolatedRevisionRuntime.Stop();
 
@@ -1290,15 +1310,19 @@ namespace
 		};
 		SceneRuntime ReplacedTimerRuntime(*ProjectResult, {}, TimerServices);
 		PF_CHECK(Tests, ReplacedTimerRuntime.Start(ReplacedTimerScene).has_value());
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(ReplacedTimerRuntime) == 1);
 		PF_CHECK(Tests, ReplacedTimerRuntime.Advance(ReplacedTimerScene, Timestep(0.01)).has_value());
 		PF_CHECK(Tests, ReplacedTimerScene.DestroyEntity(CurrentTimerEntity).has_value());
+		PF_CHECK(Tests, ReplacedTimerRuntime.Advance(ReplacedTimerScene, Timestep(0.04)).has_value());
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(ReplacedTimerRuntime) == 0);
 		const auto ReplacementTimerEntity = ReplacedTimerScene.CreateEntityWithUUID(TimerTarget, "Replacement timer incarnation");
 		PF_CHECK(Tests, ReplacementTimerEntity.has_value() && *ReplacementTimerEntity != CurrentTimerEntity);
 		if (!ReplacementTimerEntity) return;
 		CurrentTimerEntity = *ReplacementTimerEntity;
-		PF_CHECK(Tests, ReplacedTimerRuntime.Advance(ReplacedTimerScene, Timestep(0.04)).has_value());
-		PF_CHECK(Tests, ReplacementTimerTransactions == 0);
 		PF_CHECK(Tests, ReplacedTimerRuntime.Advance(ReplacedTimerScene, Timestep(0.02)).has_value());
+		PF_CHECK(Tests, ReplacementTimerTransactions == 0);
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(ReplacedTimerRuntime) == 1);
+		PF_CHECK(Tests, ReplacedTimerRuntime.Advance(ReplacedTimerScene, Timestep(0.06)).has_value());
 		PF_CHECK(Tests, ReplacementTimerTransactions == 1 && ReplacedTimerRuntime.GetBlueprintDiagnostics().empty());
 		ReplacedTimerRuntime.Stop();
 
@@ -1534,6 +1558,466 @@ namespace
 		}
 		BudgetRuntime.Stop();
 	}
+
+	void TestBlueprintTimerOwnershipAndCapacity(TestRunner& Tests)
+	{
+		const auto Identifier = UUID::Generate();
+		PF_CHECK(Tests, Identifier.has_value());
+		if (!Identifier) return;
+		std::error_code Error;
+		const auto Root = std::filesystem::temp_directory_path(Error) /
+			("PulseForge Blueprint Timer Ownership " + Identifier->ToString());
+		PF_CHECK(Tests, !Error);
+		if (Error) return;
+		struct DirectoryCleanup final
+		{
+			std::filesystem::path Path;
+			~DirectoryCleanup()
+			{
+				std::error_code Ignore;
+				std::filesystem::remove_all(Path, Ignore);
+			}
+		} Cleanup{ Root };
+		auto ProjectResult = Project::Create(Root / "TimerOwnership.pfproj", "Timer Ownership");
+		PF_CHECK(Tests, ProjectResult.has_value());
+		if (!ProjectResult) return;
+
+		const auto Verify = [&](BlueprintProgramSource Source)
+			-> std::shared_ptr<const VerifiedBlueprintProgram>
+		{
+			auto Result = VerifyBlueprintProgram(std::move(Source));
+			PF_CHECK(Tests, Result.has_value());
+			if (!Result) return {};
+			return std::make_shared<const VerifiedBlueprintProgram>(std::move(*Result));
+		};
+
+		// The second timer must remain queued while the first requests a transition. Rejecting that
+		// boundary resumes this same runtime, where the preserved timer gets its one callback.
+		const UUID BoundaryTarget{ 0x7400000000004000ull, 0x8000000000000001ull };
+		const AssetID BoundaryProgramAsset{ 0x7400000000004000ull, 0x8000000000000002ull };
+		const AssetID MissingDestination{ 0x7400000000004000ull, 0xdeadbeefull };
+		BlueprintProgramSource ScheduleBoundaryTimers;
+		ScheduleBoundaryTimers.Constants = { 0.05f };
+		ScheduleBoundaryTimers.ScalarPropertyIds = { "transition_effect", "deferred_effect" };
+		ScheduleBoundaryTimers.TimerNames = { "request_transition", "deferred_effect" };
+		ScheduleBoundaryTimers.Instructions = {
+			{ BlueprintOpcode::RequestTimerSelf, 0, 0, UUID(0x74, 1) },
+			{ BlueprintOpcode::RequestTimerSelf, 1, 0, UUID(0x74, 2) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x74, 3) }
+		};
+		const auto BoundaryCreateProgram = Verify(std::move(ScheduleBoundaryTimers));
+		BlueprintProgramSource BoundaryTimerCallbacks;
+		BoundaryTimerCallbacks.Constants = { 1.0f, 2.0f };
+		BoundaryTimerCallbacks.ScalarPropertyIds = { "transition_effect", "deferred_effect" };
+		BoundaryTimerCallbacks.TimerNames = { "request_transition", "deferred_effect" };
+		BoundaryTimerCallbacks.SceneTransitionAssets = { MissingDestination };
+		BoundaryTimerCallbacks.Instructions = {
+			{ BlueprintOpcode::JumpIfTimer, 0, 3, UUID(0x75, 1) },
+			{ BlueprintOpcode::JumpIfTimer, 1, 7, UUID(0x75, 2) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x75, 3) },
+			{ BlueprintOpcode::PushConstant, 0, 0, UUID(0x75, 4) },
+			{ BlueprintOpcode::WriteScalarProperty, 0, 0, UUID(0x75, 5) },
+			{ BlueprintOpcode::RequestSceneTransition, 0, 0, UUID(0x75, 6) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x75, 7) },
+			{ BlueprintOpcode::PushConstant, 1, 0, UUID(0x75, 8) },
+			{ BlueprintOpcode::WriteScalarProperty, 1, 0, UUID(0x75, 9) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x75, 10) }
+		};
+		const auto BoundaryTimerProgram = Verify(std::move(BoundaryTimerCallbacks));
+		PF_CHECK(Tests, BoundaryCreateProgram && BoundaryTimerProgram);
+		if (!BoundaryCreateProgram || !BoundaryTimerProgram) return;
+		Scene BoundaryScene;
+		const auto BoundaryEntity = BoundaryScene.CreateEntityWithUUID(BoundaryTarget, "Timer boundary target");
+		PF_CHECK(Tests, BoundaryEntity.has_value());
+		if (!BoundaryEntity) return;
+		std::vector<std::string> BoundaryEffects;
+		SceneRuntimeServices BoundaryServices;
+		BoundaryServices.ResolveBlueprintProgram = [&](const Entity& Target, BlueprintEventKind Event)
+			-> std::optional<BlueprintProgramBinding>
+		{
+			if (Target != *BoundaryEntity) return std::nullopt;
+			if (Event == BlueprintEventKind::OnCreate)
+				return BlueprintProgramBinding{ BoundaryProgramAsset, 1, BoundaryCreateProgram };
+			if (Event == BlueprintEventKind::OnTimer)
+				return BlueprintProgramBinding{ BoundaryProgramAsset, 1, BoundaryTimerProgram };
+			return std::nullopt;
+		};
+		BoundaryServices.QueueSceneTransition = [](const AssetID&) { return true; };
+		BoundaryServices.ApplyBlueprintPropertyWrites = [&](const Entity&,
+			std::span<const BlueprintScalarPropertyWrite> Writes)
+		{
+			if (Writes.size() != 1) return false;
+			BoundaryEffects.push_back(Writes.front().PropertyId);
+			return true;
+		};
+		SceneRuntime BoundaryRuntime(*ProjectResult, {}, BoundaryServices);
+		PF_CHECK(Tests, BoundaryRuntime.Start(BoundaryScene).has_value());
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(BoundaryRuntime) == 2);
+		PF_CHECK(Tests, BoundaryRuntime.Advance(BoundaryScene, Timestep(0.1)).has_value());
+		const auto RejectedRequest = BoundaryRuntime.GetPendingBoundaryRequest();
+		PF_CHECK(Tests, RejectedRequest && RejectedRequest->Kind == SceneRuntimeBoundaryRequestKind::SceneTransition);
+		PF_CHECK(Tests, BoundaryEffects == std::vector<std::string>{ "transition_effect" });
+		if (RejectedRequest)
+			PF_CHECK(Tests, BoundaryRuntime.ResolveBoundaryRequest(
+				*RejectedRequest, SceneRuntimeBoundaryResolution::Rejected));
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(BoundaryRuntime) == 1);
+		PF_CHECK(Tests, BoundaryRuntime.Advance(BoundaryScene, Timestep(1.0 / 60.0)).has_value());
+		PF_CHECK(Tests, BoundaryEffects == (std::vector<std::string>{ "transition_effect", "deferred_effect" }));
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(BoundaryRuntime) == 0);
+		PF_CHECK(Tests, BoundaryRuntime.Advance(BoundaryScene, Timestep(1.0 / 60.0)).has_value());
+		PF_CHECK(Tests, BoundaryEffects.size() == 2);
+		BoundaryRuntime.Stop();
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(BoundaryRuntime) == 0);
+
+		// A committed boundary retires the old runtime's remaining timers when that session stops.
+		BoundaryEffects.clear();
+		SceneRuntime CommittedBoundaryRuntime(*ProjectResult, {}, BoundaryServices);
+		PF_CHECK(Tests, CommittedBoundaryRuntime.Start(BoundaryScene).has_value());
+		PF_CHECK(Tests, CommittedBoundaryRuntime.Advance(BoundaryScene, Timestep(0.1)).has_value());
+		const auto CommittedRequest = CommittedBoundaryRuntime.GetPendingBoundaryRequest();
+		PF_CHECK(Tests, CommittedRequest && SceneRuntimeTimerTestAccess::PendingTimers(CommittedBoundaryRuntime) == 1);
+		if (CommittedRequest)
+			PF_CHECK(Tests, CommittedBoundaryRuntime.ResolveBoundaryRequest(
+				*CommittedRequest, SceneRuntimeBoundaryResolution::Committed));
+		PF_CHECK(Tests, BoundaryEffects == std::vector<std::string>{ "transition_effect" });
+		CommittedBoundaryRuntime.Stop();
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(CommittedBoundaryRuntime) == 0);
+		SceneRuntime ReplacementRuntime(*ProjectResult, {});
+		PF_CHECK(Tests, ReplacementRuntime.Start(BoundaryScene).has_value());
+		PF_CHECK(Tests, ReplacementRuntime.Advance(BoundaryScene, Timestep(1.0)).has_value());
+		PF_CHECK(Tests, BoundaryEffects == std::vector<std::string>{ "transition_effect" });
+		ReplacementRuntime.Stop();
+
+		// A callback may rearm its own one-shot. The old occurrence is consumed before callback
+		// execution, and the newly scheduled occurrence is outside this frame's due snapshot.
+		const UUID RearmTarget{ 0x7500000000004000ull, 0x8000000000000001ull };
+		const AssetID RearmProgramAsset{ 0x7500000000004000ull, 0x8000000000000002ull };
+		BlueprintProgramSource RearmCreateSource;
+		RearmCreateSource.Constants = { BlueprintMinimumTimerDelaySeconds };
+		RearmCreateSource.ScalarPropertyIds = { "rearm_tick" };
+		RearmCreateSource.TimerNames = { "self_rearm" };
+		RearmCreateSource.Instructions = {
+			{ BlueprintOpcode::RequestTimerSelf, 0, 0, UUID(0x75, 11) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x75, 12) }
+		};
+		BlueprintProgramSource RearmCallbackSource;
+		RearmCallbackSource.Constants = { BlueprintMinimumTimerDelaySeconds, 1.0f };
+		RearmCallbackSource.ScalarPropertyIds = { "rearm_tick" };
+		RearmCallbackSource.TimerNames = { "self_rearm" };
+		RearmCallbackSource.Instructions = {
+			{ BlueprintOpcode::JumpIfTimer, 0, 2, UUID(0x75, 13) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x75, 14) },
+			{ BlueprintOpcode::PushConstant, 1, 0, UUID(0x75, 15) },
+			{ BlueprintOpcode::WriteScalarProperty, 0, 0, UUID(0x75, 16) },
+			{ BlueprintOpcode::RequestTimerSelf, 0, 0, UUID(0x75, 17) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x75, 18) }
+		};
+		const auto RearmCreateProgram = Verify(std::move(RearmCreateSource));
+		const auto RearmCallbackProgram = Verify(std::move(RearmCallbackSource));
+		PF_CHECK(Tests, RearmCreateProgram && RearmCallbackProgram);
+		if (!RearmCreateProgram || !RearmCallbackProgram) return;
+		BlueprintProgramSource ZeroDelaySource;
+		ZeroDelaySource.Constants = { 0.0f };
+		ZeroDelaySource.TimerNames = { "zero_delay" };
+		ZeroDelaySource.Instructions = {
+			{ BlueprintOpcode::RequestTimerSelf, 0, 0, UUID(0x75, 19) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x75, 20) }
+		};
+		const auto ZeroDelayProgram = VerifyBlueprintProgram(std::move(ZeroDelaySource));
+		PF_CHECK(Tests, !ZeroDelayProgram && ZeroDelayProgram.error().Code == BlueprintProgramErrorCode::InvalidOperand);
+		Scene RearmScene;
+		const auto RearmEntity = RearmScene.CreateEntityWithUUID(RearmTarget, "Blueprint self rearm target");
+		PF_CHECK(Tests, RearmEntity.has_value());
+		if (!RearmEntity) return;
+		uint32_t RearmCallbacks = 0;
+		SceneRuntimeServices RearmServices;
+		RearmServices.ResolveBlueprintProgram = [&](const Entity& Target, BlueprintEventKind Event)
+			-> std::optional<BlueprintProgramBinding>
+		{
+			if (Target != *RearmEntity) return std::nullopt;
+			if (Event == BlueprintEventKind::OnCreate)
+				return BlueprintProgramBinding{ RearmProgramAsset, 1, RearmCreateProgram };
+			if (Event == BlueprintEventKind::OnTimer)
+				return BlueprintProgramBinding{ RearmProgramAsset, 1, RearmCallbackProgram };
+			return std::nullopt;
+		};
+		RearmServices.ApplyBlueprintPropertyWrites = [&](const Entity&, std::span<const BlueprintScalarPropertyWrite> Writes)
+		{
+			if (Writes.size() == 1 && Writes.front().PropertyId == "rearm_tick") ++RearmCallbacks;
+			return Writes.size() == 1;
+		};
+		SceneRuntime RearmRuntime(*ProjectResult, {}, RearmServices);
+		PF_CHECK(Tests, RearmRuntime.Start(RearmScene).has_value());
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(RearmRuntime) == 1);
+		PF_CHECK(Tests, RearmRuntime.Advance(RearmScene, Timestep(0.02)).has_value());
+		PF_CHECK(Tests, RearmCallbacks == 1 && SceneRuntimeTimerTestAccess::PendingTimers(RearmRuntime) == 1);
+		PF_CHECK(Tests, RearmRuntime.Advance(RearmScene, Timestep(0.02)).has_value());
+		PF_CHECK(Tests, RearmCallbacks == 2 && SceneRuntimeTimerTestAccess::PendingTimers(RearmRuntime) == 1);
+		RearmRuntime.Stop();
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(RearmRuntime) == 0);
+
+		// A reschedule of an undispatched key gets a new occurrence identity. The old due snapshot
+		// cannot deliver it, and the replacement retains its new deadline for a later frame.
+		const UUID ReplacementTarget{ 0x7550000000004000ull, 0x8000000000000001ull };
+		const AssetID ReplacementProgramAsset{ 0x7550000000004000ull, 0x8000000000000002ull };
+		BlueprintProgramSource ReplacementCreateSource;
+		ReplacementCreateSource.Constants = { BlueprintMinimumTimerDelaySeconds };
+		ReplacementCreateSource.ScalarPropertyIds = { "replacement_callback", "target_callback" };
+		ReplacementCreateSource.TimerNames = { "replace_first", "replace_second" };
+		ReplacementCreateSource.Instructions = {
+			{ BlueprintOpcode::RequestTimerSelf, 0, 0, UUID(0x75, 21) },
+			{ BlueprintOpcode::RequestTimerSelf, 1, 0, UUID(0x75, 22) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x75, 23) }
+		};
+		BlueprintProgramSource ReplacementCallbackSource;
+		ReplacementCallbackSource.Constants = { 1.0f, 2.0f, 0.05f };
+		ReplacementCallbackSource.ScalarPropertyIds = { "replacement_callback", "target_callback" };
+		ReplacementCallbackSource.TimerNames = { "replace_first", "replace_second" };
+		ReplacementCallbackSource.Instructions = {
+			{ BlueprintOpcode::JumpIfTimer, 0, 3, UUID(0x75, 24) },
+			{ BlueprintOpcode::JumpIfTimer, 1, 7, UUID(0x75, 25) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x75, 26) },
+			{ BlueprintOpcode::PushConstant, 0, 0, UUID(0x75, 27) },
+			{ BlueprintOpcode::WriteScalarProperty, 0, 0, UUID(0x75, 28) },
+			{ BlueprintOpcode::RequestTimerSelf, 1, 2, UUID(0x75, 29) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x75, 30) },
+			{ BlueprintOpcode::PushConstant, 1, 0, UUID(0x75, 31) },
+			{ BlueprintOpcode::WriteScalarProperty, 1, 0, UUID(0x75, 32) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x75, 33) }
+		};
+		const auto ReplacementCreateProgram = Verify(std::move(ReplacementCreateSource));
+		const auto ReplacementCallbackProgram = Verify(std::move(ReplacementCallbackSource));
+		PF_CHECK(Tests, ReplacementCreateProgram && ReplacementCallbackProgram);
+		if (!ReplacementCreateProgram || !ReplacementCallbackProgram) return;
+		Scene ReplacementScene;
+		const auto ReplacementEntity = ReplacementScene.CreateEntityWithUUID(ReplacementTarget, "Blueprint replacement target");
+		PF_CHECK(Tests, ReplacementEntity.has_value());
+		if (!ReplacementEntity) return;
+		std::vector<std::string> ReplacementEffects;
+		SceneRuntimeServices ReplacementServices;
+		ReplacementServices.ResolveBlueprintProgram = [&](const Entity& Target, BlueprintEventKind Event)
+			-> std::optional<BlueprintProgramBinding>
+		{
+			if (Target != *ReplacementEntity) return std::nullopt;
+			if (Event == BlueprintEventKind::OnCreate)
+				return BlueprintProgramBinding{ ReplacementProgramAsset, 1, ReplacementCreateProgram };
+			if (Event == BlueprintEventKind::OnTimer)
+				return BlueprintProgramBinding{ ReplacementProgramAsset, 1, ReplacementCallbackProgram };
+			return std::nullopt;
+		};
+		ReplacementServices.ApplyBlueprintPropertyWrites = [&](const Entity&,
+			std::span<const BlueprintScalarPropertyWrite> Writes)
+		{
+			if (Writes.size() != 1) return false;
+			ReplacementEffects.push_back(Writes.front().PropertyId);
+			return true;
+		};
+		SceneRuntime ReplacementKeyRuntime(*ProjectResult, {}, ReplacementServices);
+		PF_CHECK(Tests, ReplacementKeyRuntime.Start(ReplacementScene).has_value());
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(ReplacementKeyRuntime) == 2);
+		PF_CHECK(Tests, ReplacementKeyRuntime.Advance(ReplacementScene, Timestep(0.02)).has_value());
+		PF_CHECK(Tests, ReplacementEffects == std::vector<std::string>{ "replacement_callback" });
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(ReplacementKeyRuntime) == 1);
+		PF_CHECK(Tests, ReplacementKeyRuntime.Advance(ReplacementScene, Timestep(0.02)).has_value());
+		PF_CHECK(Tests, ReplacementEffects == std::vector<std::string>{ "replacement_callback" });
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(ReplacementKeyRuntime) == 1);
+		PF_CHECK(Tests, ReplacementKeyRuntime.Advance(ReplacementScene, Timestep(0.04)).has_value());
+		PF_CHECK(Tests, ReplacementEffects == (std::vector<std::string>{ "replacement_callback", "target_callback" }));
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(ReplacementKeyRuntime) == 0);
+		ReplacementKeyRuntime.Stop();
+
+		// Fill the production 1,024 timer limit. On the first due callback, a 32-timer batch must
+		// be rejected atomically because only the consumed one-shot's slot is free. A one-dispatch
+		// test budget leaves the other 1,023 due occurrences in the runtime for the next frame.
+		constexpr size_t TimedActors = 32;
+		constexpr size_t TimersPerActor = 32;
+		static_assert(TimedActors * TimersPerActor == BlueprintMaximumScheduledTimers);
+		const AssetID CapacityProgramAsset{ 0x7600000000004000ull, 0x8000000000000001ull };
+		std::vector<std::string> DueNames;
+		std::vector<std::string> ReplacementNames;
+		for (size_t Index = 0; Index < TimersPerActor; ++Index)
+		{
+			DueNames.push_back("due_" + std::to_string(Index));
+			ReplacementNames.push_back("extra_" + std::to_string(Index));
+		}
+		BlueprintProgramSource CapacitySchedule;
+		CapacitySchedule.Constants = { 0.01f };
+		CapacitySchedule.TimerNames = DueNames;
+		for (size_t Index = 0; Index < TimersPerActor; ++Index)
+			CapacitySchedule.ScalarPropertyIds.push_back("due_effect_" + std::to_string(Index));
+		for (size_t Index = 0; Index < TimersPerActor; ++Index)
+			CapacitySchedule.Instructions.push_back({ BlueprintOpcode::RequestTimerSelf,
+				static_cast<uint32_t>(Index), 0, UUID(0x76, Index + 1) });
+		CapacitySchedule.Instructions.push_back({ BlueprintOpcode::Return, 0, 0, UUID(0x76, 100) });
+		const auto CapacityCreateProgram = Verify(std::move(CapacitySchedule));
+		BlueprintProgramSource CapacityCallbacks;
+		CapacityCallbacks.TimerNames = DueNames;
+		CapacityCallbacks.TimerNames.insert(CapacityCallbacks.TimerNames.end(),
+			ReplacementNames.begin(), ReplacementNames.end());
+		CapacityCallbacks.ScalarPropertyIds.reserve(TimersPerActor);
+		CapacityCallbacks.Constants.reserve(TimersPerActor + 1);
+		for (size_t Index = 0; Index < TimersPerActor; ++Index)
+		{
+			CapacityCallbacks.ScalarPropertyIds.push_back("due_effect_" + std::to_string(Index));
+			CapacityCallbacks.Constants.push_back(static_cast<float>(Index));
+			CapacityCallbacks.Instructions.push_back({ BlueprintOpcode::JumpIfTimer,
+				static_cast<uint32_t>(Index), 0, UUID(0x77, Index + 1) });
+		}
+		CapacityCallbacks.Constants.push_back(0.01f);
+		CapacityCallbacks.Instructions.push_back({ BlueprintOpcode::Return, 0, 0, UUID(0x77, 100) });
+		for (size_t Index = 0; Index < TimersPerActor; ++Index)
+		{
+			CapacityCallbacks.Instructions[Index].Target = static_cast<uint32_t>(CapacityCallbacks.Instructions.size());
+			CapacityCallbacks.Instructions.push_back({ BlueprintOpcode::PushConstant,
+				static_cast<uint32_t>(Index), 0, UUID(0x78, Index * 40 + 1) });
+			CapacityCallbacks.Instructions.push_back({ BlueprintOpcode::WriteScalarProperty,
+				static_cast<uint32_t>(Index), 0, UUID(0x78, Index * 40 + 2) });
+			if (Index == 0)
+				for (size_t Extra = 0; Extra < TimersPerActor; ++Extra)
+					CapacityCallbacks.Instructions.push_back({ BlueprintOpcode::RequestTimerSelf,
+						static_cast<uint32_t>(TimersPerActor + Extra), static_cast<uint32_t>(TimersPerActor),
+						UUID(0x78, Extra + 10) });
+			CapacityCallbacks.Instructions.push_back({ BlueprintOpcode::Return, 0, 0, UUID(0x79, Index + 1) });
+		}
+		BlueprintProgramSource CapacityCallbacksWithoutBatch = CapacityCallbacks;
+		std::vector<size_t> RemovedTimerInstructions;
+		for (size_t Index = 0; Index < CapacityCallbacksWithoutBatch.Instructions.size(); ++Index)
+			if (CapacityCallbacksWithoutBatch.Instructions[Index].Opcode == BlueprintOpcode::RequestTimerSelf)
+				RemovedTimerInstructions.push_back(Index);
+		std::erase_if(CapacityCallbacksWithoutBatch.Instructions,
+			[](const BlueprintInstruction& Instruction) { return Instruction.Opcode == BlueprintOpcode::RequestTimerSelf; });
+		for (BlueprintInstruction& Instruction : CapacityCallbacksWithoutBatch.Instructions)
+			if (Instruction.Opcode == BlueprintOpcode::JumpIfTimer)
+				Instruction.Target -= static_cast<uint32_t>(std::count_if(RemovedTimerInstructions.begin(),
+					RemovedTimerInstructions.end(), [&](size_t RemovedIndex) { return RemovedIndex < Instruction.Target; }));
+		BlueprintProgramSource CapacityCallbacksOneForOne = CapacityCallbacksWithoutBatch;
+		const auto FirstTimerBranch = std::find_if(CapacityCallbacksOneForOne.Instructions.begin(),
+			CapacityCallbacksOneForOne.Instructions.end(), [](const BlueprintInstruction& Instruction)
+			{
+				return Instruction.Opcode == BlueprintOpcode::JumpIfTimer && Instruction.Operand == 0;
+			});
+		PF_CHECK(Tests, FirstTimerBranch != CapacityCallbacksOneForOne.Instructions.end());
+		if (FirstTimerBranch == CapacityCallbacksOneForOne.Instructions.end()) return;
+		const size_t RearmInstructionIndex = FirstTimerBranch->Target + 2;
+		CapacityCallbacksOneForOne.Instructions.insert(CapacityCallbacksOneForOne.Instructions.begin() + RearmInstructionIndex,
+			{ BlueprintOpcode::RequestTimerSelf, static_cast<uint32_t>(TimersPerActor),
+				static_cast<uint32_t>(TimersPerActor), UUID(0x78, 900) });
+		for (BlueprintInstruction& Instruction : CapacityCallbacksOneForOne.Instructions)
+			if (Instruction.Opcode == BlueprintOpcode::JumpIfTimer && Instruction.Target >= RearmInstructionIndex)
+				++Instruction.Target;
+		const auto CapacityTimerProgram = Verify(std::move(CapacityCallbacks));
+		const auto CapacityTimerProgramWithoutBatch = Verify(std::move(CapacityCallbacksWithoutBatch));
+		const auto CapacityTimerProgramOneForOne = Verify(std::move(CapacityCallbacksOneForOne));
+		PF_CHECK(Tests, CapacityCreateProgram && CapacityTimerProgram && CapacityTimerProgramWithoutBatch &&
+			CapacityTimerProgramOneForOne);
+		if (!CapacityCreateProgram || !CapacityTimerProgram || !CapacityTimerProgramWithoutBatch ||
+			!CapacityTimerProgramOneForOne) return;
+		Scene CapacityScene;
+		std::vector<Entity> CapacityEntities;
+		CapacityEntities.reserve(TimedActors);
+		for (size_t ActorIndex = 0; ActorIndex < TimedActors; ++ActorIndex)
+		{
+			const UUID ActorID{ 0x7600000000004000ull, static_cast<uint64_t>(ActorIndex + 2) };
+			auto Actor = CapacityScene.CreateEntityWithUUID(ActorID, "Timer capacity target");
+			PF_CHECK(Tests, Actor.has_value());
+			if (!Actor) return;
+			CapacityEntities.push_back(*Actor);
+		}
+		std::vector<std::pair<UUID, float>> CapacityEffects;
+		SceneRuntimeServices CapacityServices;
+		CapacityServices.ResolveBlueprintProgram = [&](const Entity& Target, BlueprintEventKind Event)
+			-> std::optional<BlueprintProgramBinding>
+		{
+			if (std::none_of(CapacityEntities.begin(), CapacityEntities.end(),
+				[&](const Entity& Candidate) { return Candidate == Target; })) return std::nullopt;
+			if (Event == BlueprintEventKind::OnCreate)
+				return BlueprintProgramBinding{ CapacityProgramAsset, 1, CapacityCreateProgram };
+			if (Event == BlueprintEventKind::OnTimer)
+				return BlueprintProgramBinding{ CapacityProgramAsset, 1,
+					Target == CapacityEntities.front() ? CapacityTimerProgram : CapacityTimerProgramWithoutBatch };
+			return std::nullopt;
+		};
+		CapacityServices.ApplyBlueprintPropertyWrites = [&](const Entity& Target,
+			std::span<const BlueprintScalarPropertyWrite> Writes)
+		{
+			if (Writes.size() != 1) return false;
+			CapacityEffects.emplace_back(Target.GetUUID(), Writes.front().Value);
+			return true;
+		};
+		SceneRuntime CapacityRuntime(*ProjectResult, {}, CapacityServices);
+		PF_CHECK(Tests, CapacityRuntime.Start(CapacityScene).has_value());
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(CapacityRuntime) == BlueprintMaximumScheduledTimers);
+		SceneRuntimeTimerTestAccess::LimitNextAdvance(CapacityRuntime, 1);
+		PF_CHECK(Tests, CapacityRuntime.Advance(CapacityScene, Timestep(0.02)).has_value());
+		const size_t AfterExhaustedPass = SceneRuntimeTimerTestAccess::PendingTimers(CapacityRuntime);
+		PF_CHECK(Tests, AfterExhaustedPass == BlueprintMaximumScheduledTimers - 1);
+		PF_CHECK(Tests, AfterExhaustedPass <= BlueprintMaximumScheduledTimers);
+		PF_CHECK(Tests, CapacityEffects.empty());
+		const auto CapacityDiagnostics = CapacityRuntime.GetBlueprintDiagnostics();
+		PF_CHECK(Tests, std::any_of(CapacityDiagnostics.begin(), CapacityDiagnostics.end(),
+			[](const BlueprintRuntimeDiagnostic& Diagnostic)
+			{
+				return Diagnostic.Code == BlueprintProgramErrorCode::HostRejectedDeferredCall &&
+					Diagnostic.Event == BlueprintEventKind::OnTimer;
+			}));
+		PF_CHECK(Tests, CapacityRuntime.Advance(CapacityScene, Timestep(1.0 / 60.0)).has_value());
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(CapacityRuntime) == 0);
+		PF_CHECK(Tests, CapacityEffects.size() == (TimedActors - 1) * TimersPerActor);
+		for (size_t ActorIndex = 1; ActorIndex < TimedActors; ++ActorIndex)
+		{
+			std::vector<float> Values;
+			for (const auto& [TargetID, Value] : CapacityEffects)
+				if (TargetID == CapacityEntities[ActorIndex].GetUUID()) Values.push_back(Value);
+			PF_CHECK(Tests, Values.size() == TimersPerActor);
+			for (size_t TimerIndex = 0; TimerIndex < Values.size(); ++TimerIndex)
+				PF_CHECK(Tests, Values[TimerIndex] == static_cast<float>(TimerIndex));
+		}
+		if (CapacityEffects.size() == (TimedActors - 1) * TimersPerActor)
+		{
+			size_t ExpectedEffectIndex = 0;
+			for (size_t ActorIndex = 1; ActorIndex < TimedActors; ++ActorIndex)
+				for (size_t TimerIndex = 0; TimerIndex < TimersPerActor; ++TimerIndex)
+				{
+					PF_CHECK(Tests, CapacityEffects[ExpectedEffectIndex].first == CapacityEntities[ActorIndex].GetUUID());
+					PF_CHECK(Tests, CapacityEffects[ExpectedEffectIndex].second == static_cast<float>(TimerIndex));
+					++ExpectedEffectIndex;
+				}
+		}
+		CapacityRuntime.Stop();
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(CapacityRuntime) == 0);
+
+		// At saturation, consuming one due occurrence frees exactly one slot. A single distinct
+		// callback rearm can use it without exceeding the global limit.
+		CapacityEffects.clear();
+		CapacityServices.ResolveBlueprintProgram = [&](const Entity& Target, BlueprintEventKind Event)
+			-> std::optional<BlueprintProgramBinding>
+		{
+			if (std::none_of(CapacityEntities.begin(), CapacityEntities.end(),
+				[&](const Entity& Candidate) { return Candidate == Target; })) return std::nullopt;
+			if (Event == BlueprintEventKind::OnCreate)
+				return BlueprintProgramBinding{ CapacityProgramAsset, 1, CapacityCreateProgram };
+			if (Event == BlueprintEventKind::OnTimer)
+				return BlueprintProgramBinding{ CapacityProgramAsset, 1,
+					Target == CapacityEntities.front() ? CapacityTimerProgramOneForOne : CapacityTimerProgramWithoutBatch };
+			return std::nullopt;
+		};
+		SceneRuntime CapacityRearmRuntime(*ProjectResult, {}, CapacityServices);
+		PF_CHECK(Tests, CapacityRearmRuntime.Start(CapacityScene).has_value());
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(CapacityRearmRuntime) == BlueprintMaximumScheduledTimers);
+		SceneRuntimeTimerTestAccess::LimitNextAdvance(CapacityRearmRuntime, 1);
+		PF_CHECK(Tests, CapacityRearmRuntime.Advance(CapacityScene, Timestep(0.02)).has_value());
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(CapacityRearmRuntime) == BlueprintMaximumScheduledTimers);
+		PF_CHECK(Tests, CapacityEffects.size() == 1 && CapacityEffects.front().first == CapacityEntities.front().GetUUID() &&
+			CapacityEffects.front().second == 0.0f);
+		const auto CapacityRearmDiagnostics = CapacityRearmRuntime.GetBlueprintDiagnostics();
+		PF_CHECK(Tests, std::none_of(CapacityRearmDiagnostics.begin(), CapacityRearmDiagnostics.end(),
+			[](const BlueprintRuntimeDiagnostic& Diagnostic)
+			{
+				return Diagnostic.Code == BlueprintProgramErrorCode::HostRejectedDeferredCall;
+			}));
+		CapacityRearmRuntime.Stop();
+		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(CapacityRearmRuntime) == 0);
+	}
 }
 
 void RunBlueprintSceneRuntimeTests(TestRunner& Tests)
@@ -1543,4 +2027,5 @@ void RunBlueprintSceneRuntimeTests(TestRunner& Tests)
 	TestSceneRuntimeBlueprintContactEvents(Tests);
 	TestSceneRuntimeBlueprintDeferredStop(Tests);
 	TestSceneRuntimeBlueprintPhysicsRaycastParity(Tests);
+	TestBlueprintTimerOwnershipAndCapacity(Tests);
 }

@@ -263,6 +263,10 @@ namespace PulseForge
 			Timestep FrameDelta);
 
 	private:
+		friend struct SceneRuntimeTimerTestAccess;
+		void SetNextBlueprintDispatchBudgetForTesting(uint32_t Budget) noexcept;
+		[[nodiscard]] size_t GetPendingBlueprintTimerCountForTesting() const noexcept;
+
 		struct Impl;
 #if !defined(PF_COOKED_RUNTIME_ONLY)
 		const Project* m_Project = nullptr;

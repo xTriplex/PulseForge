@@ -301,6 +301,7 @@ namespace PulseForge
 			UUID SourceNode;
 			uint64_t SessionGeneration = 0;
 			uint64_t ProgramGeneration = 0;
+			uint64_t Occurrence = 0;
 		};
 		struct PendingBlueprintEntitySpawn final
 		{
@@ -365,6 +366,8 @@ namespace PulseForge
 		std::deque<Entity> PendingEntityDestructions;
 		std::deque<PendingBlueprintPhysicsForce> PendingBlueprintPhysicsForces;
 		std::vector<PendingBlueprintTimer> PendingBlueprintTimers;
+		uint64_t NextBlueprintTimerOccurrence = 0;
+		std::optional<uint32_t> NextBlueprintDispatchBudgetForTesting;
 		std::deque<PendingBlueprintEntitySpawn> PendingBlueprintEntitySpawns;
 		std::deque<PhysicsContactEvent> PendingContactEvents;
 		std::vector<BlueprintRuntimeDiagnostic> BlueprintDiagnostics;
@@ -642,18 +645,21 @@ namespace PulseForge
 			return Current && *Current == Target;
 		}
 
-		bool QueueBlueprintTimers(
+		bool CanPrepareBlueprintTimerBatch(
 			const Entity& Target,
 			const BlueprintProgramBinding& Binding,
-			std::span<const BlueprintTimerRequest> Requests)
+			std::span<const BlueprintTimerRequest> Requests,
+			size_t& AdditionalTimers) const
 		{
+			AdditionalTimers = 0;
 			if (Requests.empty()) return true;
 			if ((State != Lifecycle::Starting && State != Lifecycle::Active) || !Source || !Target.IsValid() ||
-				Requests.size() > BlueprintMaximumTimersPerEvent)
+				Requests.size() > BlueprintMaximumTimersPerEvent ||
+				PendingBlueprintTimers.size() > BlueprintMaximumScheduledTimers)
 				return false;
 			const auto Current = Source->FindEntity(Target.GetUUID());
 			if (!Current || *Current != Target) return false;
-			size_t AdditionalTimers = 0;
+			const size_t AvailableTimers = BlueprintMaximumScheduledTimers - PendingBlueprintTimers.size();
 			for (size_t RequestIndex = 0; RequestIndex < Requests.size(); ++RequestIndex)
 			{
 				const BlueprintTimerRequest& Request = Requests[RequestIndex];
@@ -664,25 +670,69 @@ namespace PulseForge
 					});
 				const bool AlreadyCounted = std::any_of(Requests.begin(), Requests.begin() + RequestIndex,
 					[&](const BlueprintTimerRequest& Earlier) { return Earlier.Name == Request.Name; });
-				if (Existing == PendingBlueprintTimers.end() && !AlreadyCounted) ++AdditionalTimers;
+				if (Existing == PendingBlueprintTimers.end() && !AlreadyCounted)
+				{
+					if (AdditionalTimers == AvailableTimers) return false;
+					++AdditionalTimers;
+				}
 			}
-			if (AdditionalTimers > BlueprintMaximumScheduledTimers - PendingBlueprintTimers.size()) return false;
+			return AdditionalTimers <= AvailableTimers;
+		}
+
+		bool QueueBlueprintTimers(
+			const Entity& Target,
+			const BlueprintProgramBinding& Binding,
+			std::span<const BlueprintTimerRequest> Requests)
+		{
+			size_t AdditionalTimers = 0;
+			if (!CanPrepareBlueprintTimerBatch(Target, Binding, Requests, AdditionalTimers)) return false;
+			if (Requests.empty()) return true;
+
 			const uint64_t ProgramRevision = GetBlueprintQueueRevision(Binding);
+			std::vector<PendingBlueprintTimer> StagedTimers;
+			StagedTimers.reserve(Requests.size());
+			uint64_t NextOccurrence = NextBlueprintTimerOccurrence;
+			const auto AllocateOccurrence = [&]() -> std::optional<uint64_t>
+			{
+				const size_t MaximumAttempts = PendingBlueprintTimers.size() + StagedTimers.size() + 2;
+				for (size_t Attempt = 0; Attempt < MaximumAttempts; ++Attempt)
+				{
+					if (++NextOccurrence == 0) ++NextOccurrence;
+					const bool UsedByPending = std::any_of(PendingBlueprintTimers.begin(), PendingBlueprintTimers.end(),
+						[&](const PendingBlueprintTimer& Timer) { return Timer.Occurrence == NextOccurrence; });
+					const bool UsedByStaged = std::any_of(StagedTimers.begin(), StagedTimers.end(),
+						[&](const PendingBlueprintTimer& Timer) { return Timer.Occurrence == NextOccurrence; });
+					if (!UsedByPending && !UsedByStaged) return NextOccurrence;
+				}
+				return std::nullopt;
+			};
 			for (const BlueprintTimerRequest& Request : Requests)
 			{
-				const double DueTime = BlueprintClockSeconds + Request.DelaySeconds;
-				const auto Existing = std::find_if(PendingBlueprintTimers.begin(), PendingBlueprintTimers.end(),
-					[&](const PendingBlueprintTimer& Timer)
-					{
-						return Timer.Target == Target && Timer.Asset == Binding.Asset && Timer.Name == Request.Name;
-					});
-				if (Existing != PendingBlueprintTimers.end())
-					*Existing = { Target, Binding.Asset, Request.Name, DueTime, Request.SourceNode, SessionGeneration,
-						ProgramRevision };
-				else
-					PendingBlueprintTimers.push_back({ Target, Binding.Asset, Request.Name, DueTime, Request.SourceNode,
-						SessionGeneration, ProgramRevision });
+				const auto Occurrence = AllocateOccurrence();
+				if (!Occurrence) return false;
+				PendingBlueprintTimer Timer{ Target, Binding.Asset, Request.Name,
+					BlueprintClockSeconds + Request.DelaySeconds, Request.SourceNode, SessionGeneration,
+					ProgramRevision, *Occurrence };
+				const auto Existing = std::find_if(StagedTimers.begin(), StagedTimers.end(),
+					[&](const PendingBlueprintTimer& Staged) { return Staged.Name == Request.Name; });
+				if (Existing != StagedTimers.end()) *Existing = std::move(Timer);
+				else StagedTimers.push_back(std::move(Timer));
 			}
+
+			// Prepare allocations before changing live entries. The admission check also guarantees
+			// that reserve cannot exceed the hard timer limit.
+			PendingBlueprintTimers.reserve(PendingBlueprintTimers.size() + AdditionalTimers);
+			for (PendingBlueprintTimer& Timer : StagedTimers)
+			{
+				const auto Existing = std::find_if(PendingBlueprintTimers.begin(), PendingBlueprintTimers.end(),
+					[&](const PendingBlueprintTimer& Pending)
+					{
+						return Pending.Target == Target && Pending.Asset == Binding.Asset && Pending.Name == Timer.Name;
+					});
+				if (Existing != PendingBlueprintTimers.end()) *Existing = std::move(Timer);
+				else PendingBlueprintTimers.push_back(std::move(Timer));
+			}
+			NextBlueprintTimerOccurrence = NextOccurrence;
 			return true;
 		}
 
@@ -691,26 +741,8 @@ namespace PulseForge
 			const BlueprintProgramBinding& Binding,
 			std::span<const BlueprintTimerRequest> Requests) const
 		{
-			if (Requests.empty()) return true;
-			if ((State != Lifecycle::Starting && State != Lifecycle::Active) || !Source || !Target.IsValid() ||
-				Requests.size() > BlueprintMaximumTimersPerEvent)
-				return false;
-			const auto Current = Source->FindEntity(Target.GetUUID());
-			if (!Current || *Current != Target) return false;
 			size_t AdditionalTimers = 0;
-			for (size_t RequestIndex = 0; RequestIndex < Requests.size(); ++RequestIndex)
-			{
-				const BlueprintTimerRequest& Request = Requests[RequestIndex];
-				const auto Existing = std::find_if(PendingBlueprintTimers.begin(), PendingBlueprintTimers.end(),
-					[&](const PendingBlueprintTimer& Timer)
-					{
-						return Timer.Target == Target && Timer.Asset == Binding.Asset && Timer.Name == Request.Name;
-					});
-				const bool AlreadyCounted = std::any_of(Requests.begin(), Requests.begin() + RequestIndex,
-					[&](const BlueprintTimerRequest& Earlier) { return Earlier.Name == Request.Name; });
-				if (Existing == PendingBlueprintTimers.end() && !AlreadyCounted) ++AdditionalTimers;
-			}
-			return AdditionalTimers <= BlueprintMaximumScheduledTimers - PendingBlueprintTimers.size();
+			return CanPrepareBlueprintTimerBatch(Target, Binding, Requests, AdditionalTimers);
 		}
 
 		bool QueueBlueprintEntitySpawns(
@@ -921,21 +953,25 @@ namespace PulseForge
 
 		void DispatchDueBlueprintTimers(Scene& SceneValue)
 		{
-			const auto DueEnd = std::stable_partition(PendingBlueprintTimers.begin(), PendingBlueprintTimers.end(),
-				[&](const PendingBlueprintTimer& Timer) { return Timer.DueTimeSeconds <= BlueprintClockSeconds; });
-			std::vector<PendingBlueprintTimer> DueTimers(
-				std::make_move_iterator(PendingBlueprintTimers.begin()), std::make_move_iterator(DueEnd));
-			PendingBlueprintTimers.erase(PendingBlueprintTimers.begin(), DueEnd);
-			std::stable_sort(DueTimers.begin(), DueTimers.end(), [](const auto& Left, const auto& Right)
+			struct DueOccurrence final
+			{
+				double DueTimeSeconds = 0.0;
+				uint64_t Occurrence = 0;
+			};
+			std::vector<DueOccurrence> DueOccurrences;
+			DueOccurrences.reserve(PendingBlueprintTimers.size());
+			for (const PendingBlueprintTimer& Timer : PendingBlueprintTimers)
+				if (Timer.DueTimeSeconds <= BlueprintClockSeconds)
+					DueOccurrences.push_back({ Timer.DueTimeSeconds, Timer.Occurrence });
+			std::stable_sort(DueOccurrences.begin(), DueOccurrences.end(), [](const auto& Left, const auto& Right)
 			{
 				return Left.DueTimeSeconds < Right.DueTimeSeconds;
 			});
-			for (size_t TimerIndex = 0; TimerIndex < DueTimers.size(); ++TimerIndex)
+
+			for (const DueOccurrence& Due : DueOccurrences)
 			{
 				if (BlueprintDispatchesRemaining == 0)
 				{
-					PendingBlueprintTimers.insert(PendingBlueprintTimers.end(),
-						std::make_move_iterator(DueTimers.begin() + TimerIndex), std::make_move_iterator(DueTimers.end()));
 					if (!BlueprintDispatchLimitReported)
 					{
 						BlueprintDispatchLimitReported = true;
@@ -945,7 +981,11 @@ namespace PulseForge
 					}
 					break;
 				}
-				const PendingBlueprintTimer& Timer = DueTimers[TimerIndex];
+				const auto TimerEntry = std::find_if(PendingBlueprintTimers.begin(), PendingBlueprintTimers.end(),
+					[&](const PendingBlueprintTimer& Timer) { return Timer.Occurrence == Due.Occurrence; });
+				if (TimerEntry == PendingBlueprintTimers.end()) continue;
+				PendingBlueprintTimer Timer = std::move(*TimerEntry);
+				PendingBlueprintTimers.erase(TimerEntry);
 				const auto Current = SceneValue.FindEntity(Timer.Target.GetUUID());
 				if (!Current || *Current != Timer.Target || !IsCurrentBlueprintRevision(
 					SceneValue, Timer.Target, Timer.Asset, BlueprintEventKind::OnTimer,
@@ -1399,6 +1439,18 @@ namespace PulseForge
 	SceneRuntime::~SceneRuntime()
 	{
 		Stop();
+	}
+
+	void SceneRuntime::SetNextBlueprintDispatchBudgetForTesting(uint32_t Budget) noexcept
+	{
+		if (!m_Impl) return;
+		m_Impl->NextBlueprintDispatchBudgetForTesting = (std::min)(Budget,
+			BlueprintMaximumEventDispatchesPerFrame);
+	}
+
+	size_t SceneRuntime::GetPendingBlueprintTimerCountForTesting() const noexcept
+	{
+		return m_Impl ? m_Impl->PendingBlueprintTimers.size() : 0;
 	}
 
 	std::expected<void, SceneRuntimeError> SceneRuntime::Start(Scene& Source, bool DeferAudioActivation)
@@ -2139,7 +2191,9 @@ namespace PulseForge
 		}
 		m_Impl->BlueprintInstructionsRemaining = MaximumBlueprintInstructionsPerFrame;
 		m_Impl->BlueprintInstructionsExecuted = 0;
-		m_Impl->BlueprintDispatchesRemaining = BlueprintMaximumEventDispatchesPerFrame;
+		m_Impl->BlueprintDispatchesRemaining = m_Impl->NextBlueprintDispatchBudgetForTesting.value_or(
+			BlueprintMaximumEventDispatchesPerFrame);
+		m_Impl->NextBlueprintDispatchBudgetForTesting.reset();
 		m_Impl->BlueprintPhysicsQueriesRemaining = BlueprintMaximumPhysicsQueriesPerFrame;
 		m_Impl->BlueprintDispatchLimitReported = false;
 		const auto MakeFrameResult = [&](uint32_t PhysicsSteps = 0)
