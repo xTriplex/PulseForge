@@ -1,7 +1,9 @@
 #include "Assets/AssetRegistry.h"
 #include "Assets/AssetTypes.h"
+#include "Assets/BlueprintSourceLayout.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <queue>
 #include <system_error>
@@ -24,6 +26,25 @@ namespace PulseForge
 		{
 			const std::u8string UTF8Path = Path.generic_u8string();
 			return { reinterpret_cast<const char*>(UTF8Path.data()), UTF8Path.size() };
+		}
+
+		bool HasRecoverableBlueprintGraph(const std::filesystem::path& ProjectRoot, const AssetID& Asset)
+		{
+			const std::array<std::filesystem::path, 3> Components{
+				".pulseforge", "blueprint-graphs", Asset.ToString() + ".pfg" };
+			std::filesystem::path Current = ProjectRoot;
+			for (size_t Index = 0; Index < Components.size(); ++Index)
+			{
+				Current /= Components[Index];
+				std::error_code Error;
+				const auto Status = std::filesystem::symlink_status(Current, Error);
+				if (Error || Status.type() == std::filesystem::file_type::not_found || std::filesystem::is_symlink(Status))
+					return false;
+				const bool IsFile = Index + 1 == Components.size();
+				if ((IsFile && !std::filesystem::is_regular_file(Status)) ||
+					(!IsFile && !std::filesystem::is_directory(Status))) return false;
+			}
+			return true;
 		}
 	} // namespace
 
@@ -213,17 +234,6 @@ namespace PulseForge
 				continue;
 			}
 
-			FileError.clear();
-			if (!std::filesystem::is_regular_file(SourcePath, FileError) || FileError)
-			{
-				const std::filesystem::path RelativePath = SourcePath.lexically_relative(AbsoluteProjectRoot);
-				Error.Issues.push_back(MakeIssue(
-					AssetRegistryIssueCode::MissingSourceAsset,
-					RelativePath,
-					"Asset metadata has no corresponding source file: " + PathForMessage(RelativePath)));
-				continue;
-			}
-
 			const auto Metadata = AssetMetadataSerializer::LoadFromFile(SidecarPath);
 			if (!Metadata)
 			{
@@ -235,10 +245,28 @@ namespace PulseForge
 				continue;
 			}
 
+			FileError.clear();
+			const auto SourceStatus = std::filesystem::symlink_status(SourcePath, FileError);
+			const bool SourceMissing = FileError == std::errc::no_such_file_or_directory ||
+				(!FileError && SourceStatus.type() == std::filesystem::file_type::not_found);
+			const bool RecoverableMissingBlueprint = SourceMissing &&
+				HasAssetTypeExtension(SourcePath, AssetFileType::Blueprint) &&
+				HasRecoverableBlueprintGraph(AbsoluteProjectRoot, Metadata->ID);
+			if ((!SourceMissing && (FileError || std::filesystem::is_symlink(SourceStatus) ||
+				!std::filesystem::is_regular_file(SourceStatus))) || (SourceMissing && !RecoverableMissingBlueprint))
+			{
+				const std::filesystem::path RelativePath = SourcePath.lexically_relative(AbsoluteProjectRoot);
+				Error.Issues.push_back(MakeIssue(
+					AssetRegistryIssueCode::MissingSourceAsset,
+					RelativePath,
+					"Asset metadata has no corresponding source file: " + PathForMessage(RelativePath)));
+				continue;
+			}
+
 			const std::filesystem::path RelativePath = SourcePath.lexically_relative(AbsoluteProjectRoot);
 			FileError.clear();
-			const uintmax_t SourceBytes = std::filesystem::file_size(SourcePath, FileError);
-			if (FileError || SourceBytes > std::numeric_limits<uint64_t>::max() - SourceByteAccounting.KnownBytes)
+			const uintmax_t SourceBytes = SourceMissing ? 0 : std::filesystem::file_size(SourcePath, FileError);
+			if (SourceMissing || FileError || SourceBytes > std::numeric_limits<uint64_t>::max() - SourceByteAccounting.KnownBytes)
 				++SourceByteAccounting.UnavailableAssetCount;
 			else
 				SourceByteAccounting.KnownBytes += static_cast<uint64_t>(SourceBytes);

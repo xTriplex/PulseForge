@@ -1,12 +1,9 @@
 #include "Editor/EditorBlueprintProgramCatalog.h"
 
+#include "Assets/BlueprintSource.h"
 #include "Assets/AssetTypes.h"
 #include "Assets/Project.h"
-#include "Core/BoundedInput.h"
 #include "Scene/Components/BlueprintComponent.h"
-
-#include <algorithm>
-#include <fstream>
 
 namespace PulseForgeEditor
 {
@@ -78,30 +75,12 @@ namespace PulseForgeEditor
 			if (!Record || !PulseForge::HasAssetTypeExtension(Record->ProjectRelativePath, PulseForge::AssetFileType::Blueprint))
 				return Fail("Blueprint asset is not registered as a .pfblueprint in the open project.");
 
-			std::ifstream Input(m_Project->GetRootPath() / Record->ProjectRelativePath, std::ios::binary);
-			if (!Input) return Fail("Blueprint program could not be opened.");
-			const auto Bytes = PulseForge::Detail::ReadBoundedInput(Input, PulseForge::BlueprintMaximumAssetBytes);
-			if (!Bytes) return Fail("Blueprint program could not be read within its supported size.");
-			std::vector<std::byte> Buffer(Bytes->size());
-			std::transform(Bytes->begin(), Bytes->end(), Buffer.begin(), [](char Value)
-				{ return static_cast<std::byte>(static_cast<unsigned char>(Value)); });
-			const auto Decoded = PulseForge::DeserializeBlueprintAsset(Buffer);
-			if (!Decoded) return Fail("Blueprint program is invalid: " + Decoded.error().Message);
-			if (Decoded->GetSourceRevision() != 0)
-			{
-				const std::filesystem::path GraphPath = m_Project->GetRootPath() / ".pulseforge" / "blueprint-graphs" /
-					(Asset.ToString() + ".pfg");
-				std::ifstream GraphInput(GraphPath, std::ios::binary);
-				if (!GraphInput) return Fail("Blueprint graph source is missing; reopen and save the Blueprint to rebuild its program.");
-				const auto GraphBytes = PulseForge::Detail::ReadBoundedInput(GraphInput, PulseForge::BlueprintMaximumAssetBytes);
-				if (!GraphBytes)
-					return Fail("Blueprint graph source could not be read within its supported size; program publication was rejected.");
-				const auto GraphSource = std::as_bytes(std::span<const char>(GraphBytes->data(), GraphBytes->size()));
-				if (!PulseForge::DoesBlueprintSourceRevisionMatch(*Decoded, GraphSource))
-					return Fail("Compiled Blueprint program does not match the current graph source; save the Blueprint to rebuild it.");
-			}
+			auto Source = PulseForge::ReadBlueprintSource(m_Project->GetRootPath(), Record->ProjectRelativePath, Asset);
+			if (!Source) return Fail(Source.error());
+			if (Source->Status != PulseForge::BlueprintSourceVerificationStatus::Verified || !Source->Program)
+				return Fail(Source->Message.empty() ? "Blueprint source pair is not executable." : Source->Message);
 			Found = m_Programs.emplace(Asset,
-				std::make_shared<const PulseForge::VerifiedBlueprintAsset>(std::move(*Decoded))).first;
+				std::make_shared<const PulseForge::VerifiedBlueprintAsset>(std::move(*Source->Program))).first;
 			m_LoadFailures.erase(Asset);
 		}
 		uint64_t& Revision = m_AssetRevisions[Asset];

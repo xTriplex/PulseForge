@@ -6,6 +6,7 @@
 #include "Assets/AssetImportProvenance.h"
 #include "Assets/AssetPathResolver.h"
 #include "Assets/AssetTypes.h"
+#include "Assets/BlueprintSource.h"
 #include "Assets/CookedProductCodec.h"
 #include "Scripting/BlueprintAsset.h"
 #include "Assets/Detail/AssetCpuProducts.h"
@@ -318,8 +319,8 @@ namespace PulseForge
 						"Blueprint program changed or became invalid during cook: " + Program.error().Message,
 						Product.SourcePath, Product.Asset));
 				if (Program->GetSourceRevision() == 0) continue;
-				const std::filesystem::path GraphPath = Request.SourceSnapshot->GetProjectRootPath() / ".pulseforge" /
-					"blueprint-graphs" / (Product.Asset.ToString() + ".pfg");
+				const std::filesystem::path GraphPath = Request.SourceSnapshot->GetProjectRootPath() /
+					GetBlueprintGraphSourceRelativePath(Product.Asset);
 				std::ifstream GraphInput(GraphPath, std::ios::binary);
 				if (!GraphInput)
 					return std::unexpected(Error(AssetCookErrorCode::SourceChanged,
@@ -328,7 +329,7 @@ namespace PulseForge
 				if (!GraphBytes)
 					return std::unexpected(Error(AssetCookErrorCode::SourceChanged,
 						"Blueprint graph source could not be revalidated", GraphPath, Product.Asset));
-				if (!DoesBlueprintSourceRevisionMatch(*Program, *GraphBytes))
+				if (!VerifyBlueprintSourcePair(*Program, std::span<const std::byte>(*GraphBytes), GraphPath))
 					return std::unexpected(Error(AssetCookErrorCode::SourceChanged,
 						"Compiled Blueprint program does not match the current graph source", GraphPath, Product.Asset));
 			}
@@ -1129,8 +1130,8 @@ namespace PulseForge
 					uint64_t CookedSourceRevision = Parsed->GetSourceRevision();
 					if (Parsed->GetSourceRevision() != 0)
 					{
-						const std::filesystem::path GraphPath = Request.SourceSnapshot->GetProjectRootPath() / ".pulseforge" /
-							"blueprint-graphs" / (Product.Asset.ToString() + ".pfg");
+						const std::filesystem::path GraphPath = Request.SourceSnapshot->GetProjectRootPath() /
+							GetBlueprintGraphSourceRelativePath(Product.Asset);
 						std::ifstream GraphInput(GraphPath, std::ios::binary);
 						if (!GraphInput)
 							return std::unexpected(Error(AssetCookErrorCode::ProductProcessingFailed,
@@ -1139,7 +1140,7 @@ namespace PulseForge
 						if (!GraphBytes)
 							return std::unexpected(Error(AssetCookErrorCode::ProductProcessingFailed,
 								"Blueprint graph source could not be read", GraphPath, Product.Asset));
-						if (!DoesBlueprintSourceRevisionMatch(*Parsed, *GraphBytes))
+						if (!VerifyBlueprintSourcePair(*Parsed, std::span<const std::byte>(*GraphBytes), GraphPath))
 							return std::unexpected(Error(AssetCookErrorCode::ProductProcessingFailed,
 								"Compiled Blueprint program does not match the current graph source", GraphPath, Product.Asset));
 						CookedSourceRevision = ComputeBlueprintSourceRevision(*GraphBytes);

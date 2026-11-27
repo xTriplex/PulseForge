@@ -6,6 +6,7 @@
 #include "Assets/AssetOperations.h"
 #include "Assets/AssetPathResolver.h"
 #include "Assets/AssetTypes.h"
+#include "Assets/BlueprintSource.h"
 #include "Core/BoundedInput.h"
 #include "Core/OwnedTemporaryFile.h"
 
@@ -234,10 +235,10 @@ namespace
 	{
 		GraphDocumentState(EditorGraph SourceGraph, EditorGraphSchema SourceSchema, std::filesystem::path Path,
 			std::string SourceBytes, std::filesystem::path Root, std::filesystem::path CompiledPath = {},
-			std::string CompiledBytes = {})
+			std::string CompiledBytes = {}, bool CompiledSourceMissing = false)
 			: History(std::move(SourceGraph)), Schema(std::move(SourceSchema)), SourcePath(std::move(Path)),
 			  SavedBytes(std::move(SourceBytes)), ProjectRoot(std::move(Root)), ProgramPath(std::move(CompiledPath)),
-			  SavedProgramBytes(std::move(CompiledBytes))
+			  SavedProgramBytes(std::move(CompiledBytes)), ProgramSourceMissing(CompiledSourceMissing)
 		{
 			Canvas = CreateCanvas();
 		}
@@ -268,6 +269,7 @@ namespace
 		std::filesystem::path ProjectRoot;
 		std::filesystem::path ProgramPath;
 		std::string SavedProgramBytes;
+		bool ProgramSourceMissing = false;
 		std::string Error;
 		std::string CanvasSettings;
 		NodeEditor::EditorContext* Canvas = nullptr;
@@ -649,7 +651,7 @@ namespace PulseForgeEditor
 
 	std::filesystem::path EditorGraphDocumentEditor::GetBlueprintGraphPath(const PulseForge::AssetID& Asset)
 	{
-		return std::filesystem::path(".pulseforge") / "blueprint-graphs" / (Asset.ToString() + ".pfg");
+		return PulseForge::GetBlueprintGraphSourceRelativePath(Asset);
 	}
 
 	std::expected<EditorGraphFixtureLocation, std::string> EditorGraphDocumentEditor::CreateBlueprintAsset(
@@ -982,34 +984,46 @@ namespace PulseForgeEditor
 		std::filesystem::path ProgramPath;
 		std::string ProgramBytes;
 		std::string RecoveryMessage;
+		bool ProgramSourceMissing = false;
+		std::optional<std::string> VerifiedGraphSourceBytes;
 		if (Context.Registry)
 		{
 			const auto Asset = Context.Registry->Find(Context.Identity.Asset);
 			if (Asset && PulseForge::HasAssetTypeExtension(Asset->ProjectRelativePath, PulseForge::AssetFileType::Blueprint))
 			{
-				auto Resolved = PulseForge::AssetPathResolver::ResolveManagedSourcePath(
-					Context.ProjectRoot, Asset->ProjectRelativePath);
-				if (!Resolved) return std::unexpected("Could not resolve Blueprint asset source: " + Resolved.error().Message);
-				ProgramPath = *Resolved;
+				auto BlueprintSource = PulseForge::ReadBlueprintSource(
+					Context.ProjectRoot, Asset->ProjectRelativePath, Asset->ID);
+				if (!BlueprintSource)
+					return std::unexpected("Could not verify Blueprint asset source: " + BlueprintSource.error());
+				ProgramPath = BlueprintSource->ProgramPath;
 				SourcePath = Context.ProjectRoot / GetBlueprintGraphPath(Asset->ID);
-				auto Program = ReadFile(ProgramPath);
-				if (!Program) return std::unexpected("Could not read compiled Blueprint asset source: " + Program.error());
-				ProgramBytes = std::move(*Program);
-				const auto Verified = PulseForge::DeserializeBlueprintAsset(std::as_bytes(
-					std::span<const char>(ProgramBytes.data(), ProgramBytes.size())));
-				if (!Verified)
+				ProgramSourceMissing = BlueprintSource->Status == PulseForge::BlueprintSourceVerificationStatus::MissingProgram;
+				if (ProgramSourceMissing)
+				{
+					RecoveryMessage = "The compiled Blueprint program is missing; the saved graph is available for repair by saving.";
+					VerifiedGraphSourceBytes.emplace(std::move(BlueprintSource->GraphSourceBytes));
+				}
+				else
+				{
+					ProgramBytes = std::move(BlueprintSource->ProgramBytes);
+					if (BlueprintSource->Status == PulseForge::BlueprintSourceVerificationStatus::InvalidProgram)
 					RecoveryMessage = "The compiled Blueprint program is invalid; the saved graph will be recovered: " +
-						Verified.error().Message;
+						BlueprintSource->Message;
+					else if (BlueprintSource->Status == PulseForge::BlueprintSourceVerificationStatus::MissingGraphSource)
+						return std::unexpected(BlueprintSource->Message);
+				}
 			}
 		}
-		auto Source = ReadFile(SourcePath);
+		auto Source = VerifiedGraphSourceBytes
+			? std::expected<std::string, std::string>(std::move(*VerifiedGraphSourceBytes))
+			: ReadFile(SourcePath);
 		if (!Source) return std::unexpected(Source.error());
 		auto Schema = ReadSchema(*Source, m_SchemaRegistry);
 		if (!Schema) return std::unexpected(Schema.error());
 		auto Graph = DeserializeEditorGraph(*Source, *Schema);
 		if (!Graph) return std::unexpected(Graph.error());
 		if (Graph->ID != Context.Identity.Asset) return std::unexpected("Graph source identity does not match the document identity");
-		if (!ProgramPath.empty())
+		if (!ProgramPath.empty() && !ProgramSourceMissing)
 		{
 			const auto CurrentProgram = PulseForge::DeserializeBlueprintAsset(std::as_bytes(
 				std::span<const char>(ProgramBytes.data(), ProgramBytes.size())));
@@ -1051,7 +1065,7 @@ namespace PulseForgeEditor
 			}
 		}
 		auto State = std::make_unique<GraphDocumentState>(std::move(*Graph), std::move(*Schema), SourcePath,
-			std::move(*Source), Context.ProjectRoot, std::move(ProgramPath), std::move(ProgramBytes));
+			std::move(*Source), Context.ProjectRoot, std::move(ProgramPath), std::move(ProgramBytes), ProgramSourceMissing);
 		State->Error = std::move(RecoveryMessage);
 		if (!State->Canvas) return std::unexpected("Could not create an isolated graph canvas context");
 		return std::unique_ptr<EditorDocumentEditorState>(std::move(State));
@@ -1302,7 +1316,7 @@ namespace PulseForgeEditor
 		if (!State->ProgramPath.empty())
 		{
 			auto ProgramPublished = PublishGraphSource(State->ProgramPath, State->SavedProgramBytes,
-				CompiledProgramBytes, false);
+				CompiledProgramBytes, State->ProgramSourceMissing);
 			if (!ProgramPublished)
 			{
 				State->Error = "Blueprint graph source was saved but its matching compiled program was not published: " +
@@ -1310,6 +1324,7 @@ namespace PulseForgeEditor
 				return false;
 			}
 			State->SavedProgramBytes = std::move(CompiledProgramBytes);
+			State->ProgramSourceMissing = false;
 		}
 		State->History.MarkSaved();
 		State->Error.clear();

@@ -93,6 +93,10 @@ namespace PulseForge
 		ScriptRuntimeObserver ScriptObserver;
 		// The host resolves immutable, already-verified event programs for the active scene session.
 		std::function<std::optional<BlueprintProgramBinding>(const Entity&, BlueprintEventKind)> ResolveBlueprintProgram;
+		// Optional host-owned attachment identity, independent of immutable program revision.
+		// Returning nil means the entity currently has no enabled Blueprint binding.
+		std::function<AssetID(const Entity&)> GetBlueprintBindingAsset;
+		std::function<std::optional<std::string>(const AssetID&)> GetBlueprintProgramLoadFailure;
 		// Changes invalidate per-entity Blueprint state and force the resolver to bind the new immutable revision.
 		std::function<uint64_t()> GetBlueprintProgramGeneration;
 		// Optional per-asset revision. Hosts that provide it can reload one asset without clearing unrelated instances.

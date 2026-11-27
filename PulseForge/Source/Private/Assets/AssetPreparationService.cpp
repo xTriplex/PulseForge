@@ -508,8 +508,11 @@ namespace PulseForge
 				if (m_State->Queue.size() + m_State->ActiveJobs >= m_State->Limits.MaximumOutstandingJobs)
 					return std::unexpected(AssetPreparationError{
 						AssetPreparationErrorCode::QueueFull, "Asset preparation queued and active job limit is full" });
-				if (EstimatedPeakWorkingBytes > m_State->Limits.MaximumReservedWorkingBytes ||
-					m_State->ReservedWorkingBytes > m_State->Limits.MaximumReservedWorkingBytes - EstimatedPeakWorkingBytes)
+				if (EstimatedPeakWorkingBytes > m_State->Limits.MaximumReservedWorkingBytes)
+					return std::unexpected(AssetPreparationError{
+						AssetPreparationErrorCode::RequestExceedsWorkingSet,
+						"Asset preparation request exceeds the configured working-set limit" });
+				if (m_State->ReservedWorkingBytes > m_State->Limits.MaximumReservedWorkingBytes - EstimatedPeakWorkingBytes)
 					return std::unexpected(AssetPreparationError{
 						AssetPreparationErrorCode::WorkingSetLimit, "Asset preparation working-set reservation limit is full" });
 

@@ -1,8 +1,8 @@
 #include "Runtime/PlayerSession.h"
 #include "Runtime/CookedContentProvider.h"
 #include "Audio/AudioSession.h"
+#include "Assets/BlueprintSource.h"
 #include "Assets/AssetTypes.h"
-#include "Core/BoundedInput.h"
 #include "Scripting/BlueprintAsset.h"
 
 #if !defined(PF_COOKED_RUNTIME_ONLY)
@@ -45,77 +45,86 @@ namespace PulseForge
 			const Project* SourceProject)
 		{
 			using BlueprintAssetCache = std::unordered_map<AssetID, std::shared_ptr<const VerifiedBlueprintAsset>, UUIDHash>;
+			using BlueprintAssetFailures = std::unordered_map<AssetID, std::string, UUIDHash>;
 			auto Cache = std::make_shared<BlueprintAssetCache>();
+			auto Failures = std::make_shared<BlueprintAssetFailures>();
 			const std::shared_ptr<const CookedContentProvider> Provider = CookedAssets;
-			Services.ResolveBlueprintProgram = [Cache, Provider, SourceProject](const Entity& Target, BlueprintEventKind Event)
+			if (!Services.GetBlueprintProgramGeneration) Services.GetBlueprintProgramGeneration = [] { return uint64_t{ 1 }; };
+			if (!Services.GetBlueprintProgramRevision)
+			{
+				// The default host keeps its generation stable. Retaining the generation callback here preserves
+				// revision invalidation for injected providers that predate the per-asset revision callback.
+				const auto GetGeneration = Services.GetBlueprintProgramGeneration;
+				Services.GetBlueprintProgramRevision = [GetGeneration](const AssetID&)
+				{
+					return GetGeneration ? GetGeneration() : uint64_t{ 1 };
+				};
+			}
+			const auto GetProgramRevision = Services.GetBlueprintProgramRevision;
+			Services.GetBlueprintBindingAsset = [](const Entity& Target)
+			{
+				const auto Component = Target.GetBlueprint();
+				return Component && Component->has_value() && (**Component).Enabled
+					? (**Component).BlueprintAsset : AssetID{};
+			};
+			Services.ResolveBlueprintProgram = [Cache, Failures, Provider, SourceProject, GetProgramRevision](const Entity& Target,
+				BlueprintEventKind Event)
 				-> std::optional<BlueprintProgramBinding>
 			{
 				const auto Component = Target.GetBlueprint();
 				if (!Component || !Component->has_value() || !(**Component).Enabled) return std::nullopt;
 				const AssetID Asset = (**Component).BlueprintAsset;
+				if (Failures->contains(Asset)) return std::nullopt;
 				auto Found = Cache->find(Asset);
 				if (Found == Cache->end())
 				{
-					std::expected<VerifiedBlueprintAsset, std::string> Loaded = std::unexpected("Blueprint asset is unavailable");
+					std::optional<VerifiedBlueprintAsset> Loaded;
+					std::string Failure;
 					if (Provider)
 					{
 						auto Cooked = Provider->LoadBlueprintProgram(Asset);
-						if (Cooked) Loaded = std::move(*Cooked);
-						else Loaded = std::unexpected(Cooked.error().Message);
+						if (Cooked) Loaded.emplace(std::move(*Cooked));
+						else Failure = Cooked.error().Message;
 					}
 #if !defined(PF_COOKED_RUNTIME_ONLY)
 					else if (SourceProject)
 					{
 						const auto Record = SourceProject->GetAssetRegistry().Find(Asset);
-						if (Record && HasAssetTypeExtension(Record->ProjectRelativePath, AssetFileType::Blueprint))
+						if (!Record)
+							Failure = "Blueprint asset is not registered in the active project.";
+						else if (!HasAssetTypeExtension(Record->ProjectRelativePath, AssetFileType::Blueprint))
+							Failure = "Registered Blueprint asset does not use the .pfblueprint extension.";
+						else
 						{
-							std::ifstream Input(SourceProject->GetRootPath() / Record->ProjectRelativePath, std::ios::binary);
-							auto Bytes = Input ? Detail::ReadBoundedInput(Input, BlueprintMaximumAssetBytes)
-								: std::expected<std::string, Detail::BoundedInputError>(std::unexpected(Detail::BoundedInputError{
-									Detail::BoundedInputErrorCode::ReadFailed }));
-							if (Bytes)
-							{
-								std::vector<std::byte> Buffer(Bytes->size());
-								std::transform(Bytes->begin(), Bytes->end(), Buffer.begin(),
-									[](char Value) { return static_cast<std::byte>(static_cast<unsigned char>(Value)); });
-								auto Decoded = DeserializeBlueprintAsset(Buffer);
-								if (!Decoded) Loaded = std::unexpected(Decoded.error().Message);
-								else if (Decoded->GetSourceRevision() == 0) Loaded = std::move(*Decoded);
-								else
-								{
-									const std::filesystem::path GraphPath = SourceProject->GetRootPath() / ".pulseforge" /
-										"blueprint-graphs" / (Asset.ToString() + ".pfg");
-									std::ifstream GraphInput(GraphPath, std::ios::binary);
-									auto GraphBytes = GraphInput ? Detail::ReadBoundedInput(GraphInput, BlueprintMaximumAssetBytes)
-										: std::expected<std::string, Detail::BoundedInputError>(std::unexpected(Detail::BoundedInputError{
-											Detail::BoundedInputErrorCode::ReadFailed }));
-									if (!GraphBytes)
-									Loaded = std::unexpected("Blueprint graph source is unavailable for a revision-tagged program: " + GraphPath.string());
-									else
-									{
-										const auto GraphSource = std::as_bytes(std::span<const char>(GraphBytes->data(), GraphBytes->size()));
-										if (!DoesBlueprintSourceRevisionMatch(*Decoded, GraphSource))
-											Loaded = std::unexpected("Blueprint runtime program does not match the current graph source: " +
-												GraphPath.string());
-										else Loaded = std::move(*Decoded);
-									}
-								}
-							}
+							auto Source = ReadBlueprintSource(SourceProject->GetRootPath(), Record->ProjectRelativePath, Asset);
+							if (!Source) Failure = Source.error();
+							else if (Source->Status != BlueprintSourceVerificationStatus::Verified || !Source->Program)
+								Failure = Source->Message.empty() ? "Blueprint source pair is not executable." : Source->Message;
+							else Loaded.emplace(std::move(*Source->Program));
 						}
 					}
 #endif
-					if (!Loaded) return std::nullopt;
+					if (!Loaded)
+					{
+						Failures->insert_or_assign(Asset, std::move(Failure));
+						return std::nullopt;
+					}
+					Failures->erase(Asset);
 					Found = Cache->emplace(Asset, std::make_shared<const VerifiedBlueprintAsset>(std::move(*Loaded))).first;
 				}
 				for (const BlueprintVerifiedEventProgram& Candidate : Found->second->GetEvents())
 				{
 					if (Candidate.Event != Event) continue;
-					return BlueprintProgramBinding{ Asset, 1,
-						std::make_shared<const VerifiedBlueprintProgram>(Candidate.Program) };
+					return BlueprintProgramBinding{ Asset, GetProgramRevision ? GetProgramRevision(Asset) : uint64_t{ 1 },
+						std::shared_ptr<const VerifiedBlueprintProgram>(Found->second, &Candidate.Program) };
 				}
 				return std::nullopt;
 			};
-			if (!Services.GetBlueprintProgramGeneration) Services.GetBlueprintProgramGeneration = [] { return uint64_t{ 1 }; };
+			Services.GetBlueprintProgramLoadFailure = [Failures](const AssetID& Asset) -> std::optional<std::string>
+			{
+				const auto Found = Failures->find(Asset);
+				return Found == Failures->end() ? std::nullopt : std::optional<std::string>{ Found->second };
+			};
 			if (!Services.ReadBlueprintScalarProperty)
 			{
 				Services.ReadBlueprintScalarProperty = [](const Entity& Target, std::string_view PropertyId) -> std::optional<float>

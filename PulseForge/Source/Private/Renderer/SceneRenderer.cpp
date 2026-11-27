@@ -138,6 +138,12 @@ namespace PulseForge
 		std::string Failure;
 		bool Failed = false;
 		bool FailureLogged = false;
+		AssetPreparationAdmissionBackoff AdmissionBackoff;
+
+		void DeferAdmission(uint64_t Frame) noexcept
+		{
+			AdmissionBackoff.Defer(Frame);
+		}
 	};
 #endif
 
@@ -1053,6 +1059,7 @@ namespace PulseForge
 	std::expected<void, SceneRendererError> SceneRenderer::PrepareSnapshot(
 		std::expected<SceneRenderSnapshot, SceneRenderSnapshotError> Snapshot)
 	{
+		if (m_PreparationFrame != (std::numeric_limits<uint64_t>::max)()) ++m_PreparationFrame;
 		std::optional<ScopedDiagnosticTimer> FirstPrepareTimer;
 		if (!m_LoggedFirstSnapshotPreparation)
 		{
@@ -1583,7 +1590,8 @@ namespace PulseForge
 							}
 							if (!State->CompiledCode)
 								State->CompiledCode = m_ProjectAssetCaches->GraphMaterialCodeCache.Find(SourceIdentity->RecipeFingerprint);
-							if (!State->CompiledCode && !State->Failed && !State->Subscription)
+							if (!State->CompiledCode && !State->Failed && !State->Subscription &&
+								State->AdmissionBackoff.ShouldAttempt(m_PreparationFrame))
 							{
 								ProjectAssetCaches* const Caches = m_ProjectAssetCaches.get();
 								const uint64_t Generation = Caches->Generation;
@@ -1629,11 +1637,18 @@ namespace PulseForge
 									32ull * 1024ull * 1024ull, std::move(Processor));
 								if (!Requested)
 								{
-									State->Failed = true;
 									State->Failure = Requested.error().Message;
+									if (IsAssetPreparationAdmissionTemporarilyUnavailable(Requested.error().Code))
+										State->DeferAdmission(m_PreparationFrame);
+									else
+									{
+										State->AdmissionBackoff.Reset();
+										State->Failed = true;
+									}
 								}
 								else
 								{
+									State->AdmissionBackoff.Reset();
 									State->Subscription.emplace(std::move(*Requested));
 									++m_GraphMaterialCompileRequests;
 								}
@@ -1704,7 +1719,7 @@ namespace PulseForge
 										Instance.MaterialAsset->ToString(), SourceIdentity->RecipeFingerprint, State->Failure);
 									State->FailureLogged = true;
 								}
-								else if (State->Subscription) m_AssetPreparationPending = true;
+								else if (State->Subscription || State->AdmissionBackoff.IsDeferred()) m_AssetPreparationPending = true;
 							}
 						}
 #else

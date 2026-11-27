@@ -64,6 +64,7 @@ namespace PulseForge
 			return Value;
 		}
 		constexpr uint32_t MaximumBlueprintInstructionsPerFrame = 50'000;
+		constexpr uint32_t MaximumBlueprintResolverProbesPerFrame = 16'384;
 		constexpr size_t MaximumQueuedEntityDestructionsPerFrame = 4096;
 		constexpr size_t MaximumRuntimeSkeletalInstances = 256;
 		constexpr size_t MaximumRuntimeSkinnedVerticesPerFrame = 2'000'000;
@@ -262,6 +263,22 @@ namespace PulseForge
 
 	struct SceneRuntime::Impl final
 	{
+		struct PendingContactDelivery final
+		{
+			PhysicsContactEvent Event;
+			bool LuaDelivered = false;
+			bool FirstBlueprintDelivered = false;
+			bool SecondBlueprintDelivered = false;
+		};
+
+		struct BlueprintComponentIdentity final
+		{
+			bool Present = false;
+			bool Enabled = false;
+			AssetID Asset;
+			bool operator==(const BlueprintComponentIdentity&) const = default;
+		};
+
 		struct BoundBlueprintEvent final
 		{
 			Entity BoundEntity;
@@ -366,13 +383,16 @@ namespace PulseForge
 		std::unordered_map<UUID, std::unordered_map<AssetID, BlueprintInitialScalarDefaults, UUIDHash>, UUIDHash>
 			BlueprintInitialDefaults;
 		std::unordered_map<UUID, Entity, UUIDHash> BlueprintKnownEntities;
+		std::unordered_map<UUID, BlueprintComponentIdentity, UUIDHash> BlueprintComponentIdentities;
+		std::unordered_map<UUID, Entity, UUIDHash> PendingBlueprintCreates;
+		std::unordered_set<AssetID, UUIDHash> BlueprintLoadFailuresReported;
 		std::deque<Entity> PendingEntityDestructions;
 		std::deque<PendingBlueprintPhysicsForce> PendingBlueprintPhysicsForces;
 		std::vector<PendingBlueprintTimer> PendingBlueprintTimers;
 		uint64_t NextBlueprintTimerOccurrence = 0;
 		std::optional<uint32_t> NextBlueprintDispatchBudgetForTesting;
 		std::deque<PendingBlueprintEntitySpawn> PendingBlueprintEntitySpawns;
-		std::deque<PhysicsContactEvent> PendingContactEvents;
+		std::deque<PendingContactDelivery> PendingContactEvents;
 		std::vector<BlueprintRuntimeDiagnostic> BlueprintDiagnostics;
 		std::vector<BlueprintRuntimeTrace> BlueprintTraces;
 		RuntimeUIViewport RuntimeUIView{};
@@ -394,6 +414,7 @@ namespace PulseForge
 		uint32_t BlueprintInstructionsRemaining = MaximumBlueprintInstructionsPerFrame;
 		uint32_t BlueprintInstructionsExecuted = 0;
 		uint32_t BlueprintDispatchesRemaining = BlueprintMaximumEventDispatchesPerFrame;
+		uint32_t BlueprintResolverProbesRemaining = MaximumBlueprintResolverProbesPerFrame;
 		uint32_t BlueprintPhysicsQueriesRemaining = BlueprintMaximumPhysicsQueriesPerFrame;
 		bool BlueprintDispatchLimitReported = false;
 
@@ -953,6 +974,15 @@ namespace PulseForge
 			if (ExpectedSession != SessionGeneration || !Services.ResolveBlueprintProgram) return false;
 			const auto Current = SceneValue.FindEntity(Target.GetUUID());
 			if (!Current || *Current != Target) return false;
+			if (Services.GetBlueprintBindingAsset)
+				try
+				{
+					if (Services.GetBlueprintBindingAsset(Target) != Asset) return false;
+				}
+				catch (...)
+				{
+					return false;
+				}
 			if (!Services.GetBlueprintProgramRevision)
 				return BlueprintProgramGeneration == ExpectedRevision;
 			try
@@ -1087,6 +1117,8 @@ namespace PulseForge
 				BlueprintInstances.erase(Target.GetUUID());
 				BlueprintInitialDefaults.erase(Target.GetUUID());
 				BlueprintKnownEntities.erase(Target.GetUUID());
+				BlueprintComponentIdentities.erase(Target.GetUUID());
+				PendingBlueprintCreates.erase(Target.GetUUID());
 				std::erase_if(PendingBlueprintTimers,
 					[&](const PendingBlueprintTimer& Timer) { return Timer.Target == Target; });
 			}
@@ -1097,8 +1129,10 @@ namespace PulseForge
 			const Entity& Target,
 			BlueprintEventKind Event,
 			const SceneRuntimeServices& Services,
-			std::string_view UIActionName = {})
+			std::string_view UIActionName = {},
+			bool* Deferred = nullptr)
 		{
+			if (Deferred) *Deferred = false;
 			if (!Services.ResolveBlueprintProgram || !Target.IsValid()) return;
 			try
 			{
@@ -1111,18 +1145,6 @@ namespace PulseForge
 						"Blueprint event binding uses an unknown event");
 					return;
 				}
-				if (BlueprintDispatchesRemaining == 0)
-				{
-					if (!BlueprintDispatchLimitReported)
-					{
-						BlueprintDispatchLimitReported = true;
-						RecordBlueprintDiagnostic(Target, nullptr, Event, BlueprintProgramErrorCode::EventBudgetExceeded, {},
-							"Scene Blueprint event dispatch budget was exhausted for this frame");
-					}
-					return;
-				}
-				--BlueprintDispatchesRemaining;
-
 				BoundBlueprintEvent& Instance = BlueprintEvents[Target.GetUUID()][EventIndex];
 				if (Instance.BoundEntity != Target)
 				{
@@ -1131,17 +1153,21 @@ namespace PulseForge
 				}
 				std::optional<BlueprintProgramBinding> ResolvedBinding;
 				AssetID CurrentBlueprintAsset;
-				if (Services.GetBlueprintProgramRevision)
+				if (Services.GetBlueprintBindingAsset)
+					CurrentBlueprintAsset = Services.GetBlueprintBindingAsset(Target);
+				else if (Services.GetBlueprintProgramRevision || Services.GetBlueprintProgramGeneration)
 				{
 					const auto Component = Target.GetBlueprint();
 					if (Component && Component->has_value() && (**Component).Enabled)
 						CurrentBlueprintAsset = (**Component).BlueprintAsset;
 				}
 				bool ShouldResolve = !Instance.Resolved;
-				if (Instance.Resolved && Services.GetBlueprintProgramRevision)
+				if (Instance.Resolved && (Services.GetBlueprintBindingAsset || Services.GetBlueprintProgramRevision ||
+					Services.GetBlueprintProgramGeneration))
 				{
-					const uint64_t CurrentRevision = CurrentBlueprintAsset.IsNil()
-						? 0 : Services.GetBlueprintProgramRevision(CurrentBlueprintAsset);
+					const uint64_t CurrentRevision = CurrentBlueprintAsset.IsNil() ? 0 :
+						(Services.GetBlueprintProgramRevision ? Services.GetBlueprintProgramRevision(CurrentBlueprintAsset) :
+							BlueprintProgramGeneration);
 					ShouldResolve = CurrentBlueprintAsset != Instance.Asset || CurrentRevision != Instance.Revision;
 					if (!ShouldResolve)
 					{
@@ -1154,17 +1180,47 @@ namespace PulseForge
 					if (!Instance.Program) return;
 					ResolvedBinding = BlueprintProgramBinding{ Instance.Asset, Instance.Revision, Instance.Program };
 				}
-				if (ShouldResolve) ResolvedBinding = Services.ResolveBlueprintProgram(Target, Event);
+				if (ShouldResolve)
+				{
+					if (BlueprintResolverProbesRemaining == 0)
+					{
+						if (Deferred) *Deferred = true;
+						return;
+					}
+					--BlueprintResolverProbesRemaining;
+					ResolvedBinding = Services.ResolveBlueprintProgram(Target, Event);
+				}
 				if (!ResolvedBinding || !ResolvedBinding->Program)
 				{
+					if (!CurrentBlueprintAsset.IsNil() && Services.GetBlueprintProgramLoadFailure &&
+						!BlueprintLoadFailuresReported.contains(CurrentBlueprintAsset))
+					{
+						try
+						{
+							if (const auto Failure = Services.GetBlueprintProgramLoadFailure(CurrentBlueprintAsset))
+							{
+								BlueprintLoadFailuresReported.insert(CurrentBlueprintAsset);
+								RecordBlueprintDiagnostic(Target, nullptr, Event, BlueprintProgramErrorCode::HostFailure, {}, *Failure);
+							}
+						}
+						catch (...)
+						{
+							BlueprintLoadFailuresReported.insert(CurrentBlueprintAsset);
+							RecordBlueprintDiagnostic(Target, nullptr, Event, BlueprintProgramErrorCode::HostFailure, {},
+								"Blueprint host could not report the source load failure");
+						}
+					}
 					if (Instance.Resolved) RetireBlueprintRevision(Target, Instance.Asset);
 					Instance = {};
 					Instance.BoundEntity = Target;
 					Instance.Resolved = true;
-					if (Services.GetBlueprintProgramRevision && !CurrentBlueprintAsset.IsNil())
+					if ((Services.GetBlueprintBindingAsset || Services.GetBlueprintProgramRevision ||
+						Services.GetBlueprintProgramGeneration) &&
+						!CurrentBlueprintAsset.IsNil())
 					{
 						Instance.Asset = CurrentBlueprintAsset;
-						Instance.Revision = Services.GetBlueprintProgramRevision(CurrentBlueprintAsset);
+						Instance.Revision = Services.GetBlueprintProgramRevision
+							? Services.GetBlueprintProgramRevision(CurrentBlueprintAsset) : BlueprintProgramGeneration;
 					}
 					return;
 				}
@@ -1253,6 +1309,18 @@ namespace PulseForge
 							Query.SourceNode, "Scene Blueprint raycast failed: " + Hit.error().Message });
 					return Hit->has_value();
 				};
+				if (BlueprintDispatchesRemaining == 0)
+				{
+					if (!BlueprintDispatchLimitReported)
+					{
+						BlueprintDispatchLimitReported = true;
+						RecordBlueprintDiagnostic(Target, &Binding, Event, BlueprintProgramErrorCode::EventBudgetExceeded, {},
+							"Scene Blueprint handler execution budget was exhausted for this frame");
+					}
+					if (Deferred) *Deferred = true;
+					return;
+				}
+				--BlueprintDispatchesRemaining;
 				auto Result = ExecuteBlueprintProgram(*Instance.Program, CandidateState, ExecutionBudget, UIActionName,
 					ExecutionServices);
 				if (!Result)
@@ -1433,19 +1501,41 @@ namespace PulseForge
 			const std::vector<Entity> Entities = SceneValue.GetEntities();
 			LiveEntities.reserve(Entities.size());
 			for (const Entity& EntityValue : Entities) LiveEntities.emplace(EntityValue.GetUUID(), EntityValue);
+			const auto ReadComponentIdentity = [](const Entity& Target)
+			{
+				BlueprintComponentIdentity Identity;
+				const auto Component = Target.GetBlueprint();
+				if (Component && Component->has_value())
+				{
+					Identity.Present = true;
+					Identity.Enabled = (**Component).Enabled;
+					Identity.Asset = (**Component).BlueprintAsset;
+				}
+				return Identity;
+			};
 
 			for (auto Iterator = BlueprintKnownEntities.begin(); Iterator != BlueprintKnownEntities.end();)
 			{
 				const auto Live = LiveEntities.find(Iterator->first);
 				if (Live == LiveEntities.end() || Live->second != Iterator->second)
 				{
+					const auto Identity = BlueprintComponentIdentities.find(Iterator->first);
+					if (Identity != BlueprintComponentIdentities.end() && Identity->second.Present &&
+						Identity->second.Enabled && !Identity->second.Asset.IsNil())
+						RetireBlueprintRevision(Iterator->second, Identity->second.Asset);
 					BlueprintEvents.erase(Iterator->first);
 					BlueprintInstances.erase(Iterator->first);
 					BlueprintInitialDefaults.erase(Iterator->first);
+					BlueprintComponentIdentities.erase(Iterator->first);
+					PendingBlueprintCreates.erase(Iterator->first);
 					std::erase_if(BlueprintTraces,
 						[&](const BlueprintRuntimeTrace& Trace) { return Trace.Handle.Target == Iterator->second; });
 					std::erase_if(PendingBlueprintTimers,
 						[&](const PendingBlueprintTimer& Timer) { return Timer.Target == Iterator->second; });
+					std::erase_if(PendingBlueprintPhysicsForces,
+						[&](const PendingBlueprintPhysicsForce& Pending) { return Pending.Target == Iterator->second; });
+					std::erase_if(PendingBlueprintEntitySpawns,
+						[&](const PendingBlueprintEntitySpawn& Pending) { return Pending.Target == Iterator->second; });
 					Iterator = BlueprintKnownEntities.erase(Iterator);
 				}
 				else ++Iterator;
@@ -1454,10 +1544,50 @@ namespace PulseForge
 			for (const Entity& EntityValue : Entities)
 			{
 				const UUID Identifier = EntityValue.GetUUID();
-				const auto Known = BlueprintKnownEntities.find(Identifier);
-				if (Known != BlueprintKnownEntities.end()) continue;
-				BlueprintKnownEntities.emplace(Identifier, EntityValue);
-				DispatchBlueprintEvent(SceneValue, EntityValue, BlueprintEventKind::OnCreate, Services);
+				const BlueprintComponentIdentity CurrentIdentity = ReadComponentIdentity(EntityValue);
+				auto PreviousIdentity = BlueprintComponentIdentities.find(Identifier);
+				const bool NewEntity = !BlueprintKnownEntities.contains(Identifier);
+				const bool BindingChanged = PreviousIdentity != BlueprintComponentIdentities.end() &&
+					PreviousIdentity->second != CurrentIdentity;
+				if (BindingChanged)
+				{
+					const BlueprintComponentIdentity Previous = PreviousIdentity->second;
+					if (Previous.Present && Previous.Enabled && !Previous.Asset.IsNil())
+						RetireBlueprintRevision(EntityValue, Previous.Asset);
+					BlueprintEvents.erase(Identifier);
+					BlueprintInstances.erase(Identifier);
+					BlueprintInitialDefaults.erase(Identifier);
+					std::erase_if(BlueprintTraces,
+						[&](const BlueprintRuntimeTrace& Trace) { return Trace.Handle.Target == EntityValue; });
+					std::erase_if(PendingBlueprintTimers,
+						[&](const PendingBlueprintTimer& Pending) { return Pending.Target == EntityValue; });
+					std::erase_if(PendingBlueprintPhysicsForces,
+						[&](const PendingBlueprintPhysicsForce& Pending) { return Pending.Target == EntityValue; });
+					std::erase_if(PendingBlueprintEntitySpawns,
+						[&](const PendingBlueprintEntitySpawn& Pending) { return Pending.Target == EntityValue; });
+					PreviousIdentity->second = CurrentIdentity;
+					if (CurrentIdentity.Present && CurrentIdentity.Enabled && !CurrentIdentity.Asset.IsNil())
+						PendingBlueprintCreates.insert_or_assign(Identifier, EntityValue);
+					else PendingBlueprintCreates.erase(Identifier);
+				}
+				else if (PreviousIdentity == BlueprintComponentIdentities.end())
+					BlueprintComponentIdentities.emplace(Identifier, CurrentIdentity);
+
+				if (NewEntity)
+				{
+					BlueprintKnownEntities.emplace(Identifier, EntityValue);
+					PendingBlueprintCreates.insert_or_assign(Identifier, EntityValue);
+				}
+			}
+
+			for (const Entity& EntityValue : Entities)
+			{
+				const auto Pending = PendingBlueprintCreates.find(EntityValue.GetUUID());
+				if (Pending == PendingBlueprintCreates.end() || Pending->second != EntityValue) continue;
+				bool Deferred = false;
+				DispatchBlueprintEvent(SceneValue, EntityValue, BlueprintEventKind::OnCreate, Services, {}, &Deferred);
+				if (!Deferred) PendingBlueprintCreates.erase(Pending);
+				else break;
 			}
 			ApplyQueuedEntityDestructions(SceneValue);
 		}
@@ -1790,13 +1920,27 @@ namespace PulseForge
 			Candidate->BlueprintInstructionsRemaining = MaximumBlueprintInstructionsPerFrame;
 			Candidate->BlueprintInstructionsExecuted = 0;
 			Candidate->BlueprintDispatchesRemaining = BlueprintMaximumEventDispatchesPerFrame;
+			Candidate->BlueprintResolverProbesRemaining = MaximumBlueprintResolverProbesPerFrame;
 			Candidate->BlueprintDispatchLimitReported = false;
 			if (m_Services.GetBlueprintProgramGeneration)
 				Candidate->BlueprintProgramGeneration = m_Services.GetBlueprintProgramGeneration();
 			for (const Entity& EntityValue : Source.GetEntities())
 			{
 				Candidate->BlueprintKnownEntities.emplace(EntityValue.GetUUID(), EntityValue);
-				Candidate->DispatchBlueprintEvent(Source, EntityValue, BlueprintEventKind::OnCreate, Candidate->Services);
+				Impl::BlueprintComponentIdentity Identity;
+				const auto Component = EntityValue.GetBlueprint();
+				if (Component && Component->has_value())
+				{
+					Identity.Present = true;
+					Identity.Enabled = (**Component).Enabled;
+					Identity.Asset = (**Component).BlueprintAsset;
+				}
+				Candidate->BlueprintComponentIdentities.emplace(EntityValue.GetUUID(), Identity);
+				bool Deferred = false;
+				Candidate->DispatchBlueprintEvent(Source, EntityValue, BlueprintEventKind::OnCreate,
+					Candidate->Services, {}, &Deferred);
+				if (Deferred)
+					Candidate->PendingBlueprintCreates.insert_or_assign(EntityValue.GetUUID(), EntityValue);
 				Candidate->ApplyQueuedEntityDestructions(Source);
 			}
 			m_Impl = std::move(Candidate);
@@ -2248,7 +2392,11 @@ namespace PulseForge
 					"Could not read Blueprint catalog generation"));
 			}
 			const bool ProgramGenerationChanged = CurrentProgramGeneration != m_Impl->BlueprintProgramGeneration;
-			if (ProgramGenerationChanged) m_Impl->BlueprintProgramGeneration = CurrentProgramGeneration;
+			if (ProgramGenerationChanged)
+			{
+				m_Impl->BlueprintProgramGeneration = CurrentProgramGeneration;
+				m_Impl->BlueprintLoadFailuresReported.clear();
+			}
 			if (!m_Services.GetBlueprintProgramRevision && ProgramGenerationChanged)
 			{
 				m_Impl->BlueprintEvents.clear();
@@ -2263,6 +2411,7 @@ namespace PulseForge
 		m_Impl->BlueprintInstructionsExecuted = 0;
 		m_Impl->BlueprintDispatchesRemaining = m_Impl->NextBlueprintDispatchBudgetForTesting.value_or(
 			BlueprintMaximumEventDispatchesPerFrame);
+		m_Impl->BlueprintResolverProbesRemaining = MaximumBlueprintResolverProbesPerFrame;
 		m_Impl->NextBlueprintDispatchBudgetForTesting.reset();
 		m_Impl->BlueprintPhysicsQueriesRemaining = BlueprintMaximumPhysicsQueriesPerFrame;
 		m_Impl->BlueprintDispatchLimitReported = false;
@@ -2433,7 +2582,7 @@ namespace PulseForge
 				ContactQueueOverflowed = true;
 				break;
 			}
-			m_Impl->PendingContactEvents.push_back(Event);
+			m_Impl->PendingContactEvents.push_back({ .Event = Event });
 		}
 		if (ContactQueueOverflowed)
 			m_Impl->RecordBlueprintDiagnostic({}, nullptr, BlueprintEventKind::OnCollisionBegin,
@@ -2449,36 +2598,55 @@ namespace PulseForge
 		};
 		for (size_t ContactIndex = 0; ContactIndex < ContactEventsToDispatch; ++ContactIndex)
 		{
-			if (m_Impl->BlueprintDispatchesRemaining < 2) break;
-			const PhysicsContactEvent Event = m_Impl->PendingContactEvents.front();
-			m_Impl->PendingContactEvents.pop_front();
+			auto& Delivery = m_Impl->PendingContactEvents.front();
+			const PhysicsContactEvent& Event = Delivery.Event;
 			if (Event.SessionGeneration != m_Impl->SessionGeneration ||
 				!IsCurrentContactEndpoint(Event.First, Event.FirstIdentifier) ||
 				!IsCurrentContactEndpoint(Event.Second, Event.SecondIdentifier))
-				continue;
-			const bool ContinueFrame = m_Impl->Scripting->DispatchPhysicsContact(Source, Event);
-			if (!ContinueFrame)
 			{
-				m_Impl->ApplyQueuedEntityDestructions(Source);
-				return MakeFrameResult(*PhysicsResult);
+				m_Impl->PendingContactEvents.pop_front();
+				continue;
+			}
+			if (!Delivery.LuaDelivered)
+			{
+				Delivery.LuaDelivered = true;
+				const bool ContinueFrame = m_Impl->Scripting->DispatchPhysicsContact(Source, Event);
+				if (!ContinueFrame)
+				{
+					m_Impl->ApplyQueuedEntityDestructions(Source);
+					return MakeFrameResult(*PhysicsResult);
+				}
 			}
 			const BlueprintEventKind BlueprintEvent = Event.IsSensorPair
 				? Event.Phase == PhysicsContactPhase::Begin ? BlueprintEventKind::OnTriggerEnter
 					: Event.Phase == PhysicsContactPhase::Stay ? BlueprintEventKind::OnTriggerStay : BlueprintEventKind::OnTriggerExit
 				: Event.Phase == PhysicsContactPhase::Begin ? BlueprintEventKind::OnCollisionBegin
 					: Event.Phase == PhysicsContactPhase::Stay ? BlueprintEventKind::OnCollisionStay : BlueprintEventKind::OnCollisionEnd;
-			m_Impl->DispatchBlueprintEvent(Source, Event.First, BlueprintEvent, m_Impl->Services);
+			if (!Delivery.FirstBlueprintDelivered)
+			{
+				bool Deferred = false;
+				m_Impl->DispatchBlueprintEvent(Source, Event.First, BlueprintEvent, m_Impl->Services, {}, &Deferred);
+				if (Deferred) break;
+				Delivery.FirstBlueprintDelivered = true;
+			}
 			if (m_Impl->BoundaryRequestStatus == Impl::RequestStatus::Pending ||
 				m_Impl->BoundaryRequestStatus == Impl::RequestStatus::Committed)
 			{
 				m_Impl->ApplyQueuedEntityDestructions(Source);
 				return MakeFrameResult(*PhysicsResult);
 			}
-			m_Impl->DispatchBlueprintEvent(Source, Event.Second, BlueprintEvent, m_Impl->Services);
+			if (!Delivery.SecondBlueprintDelivered)
+			{
+				bool Deferred = false;
+				m_Impl->DispatchBlueprintEvent(Source, Event.Second, BlueprintEvent, m_Impl->Services, {}, &Deferred);
+				if (Deferred) break;
+				Delivery.SecondBlueprintDelivered = true;
+			}
 			m_Impl->ApplyQueuedEntityDestructions(Source);
 			if (m_Impl->BoundaryRequestStatus == Impl::RequestStatus::Pending ||
 				m_Impl->BoundaryRequestStatus == Impl::RequestStatus::Committed)
 				return MakeFrameResult(*PhysicsResult);
+			m_Impl->PendingContactEvents.pop_front();
 		}
 		if (auto Result = m_Impl->Audio->ProcessPendingCommands(); !Result)
 			return std::unexpected(MakeError(SceneRuntimeErrorCode::UpdateFailed, SceneRuntimeSubsystem::Audio,

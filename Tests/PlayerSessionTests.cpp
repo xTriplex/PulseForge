@@ -1105,6 +1105,177 @@ namespace
 		LegacySession.Stop();
 	}
 
+	void TestSourcePlayerReconcilesBlueprintBindings(TestRunner& Tests)
+	{
+		using namespace PulseForge;
+		const auto Identifier = UUID::Generate();
+		PF_CHECK(Tests, Identifier.has_value());
+		if (!Identifier) return;
+		std::error_code Error;
+		const auto Root = std::filesystem::temp_directory_path(Error) /
+			("PulseForge Player Blueprint Binding Identity " + Identifier->ToString());
+		PF_CHECK(Tests, !Error);
+		if (Error) return;
+		struct DirectoryCleanup
+		{
+			std::filesystem::path Path;
+			~DirectoryCleanup() { std::error_code CleanupError; std::filesystem::remove_all(Path, CleanupError); }
+		} Cleanup{ Root };
+
+		auto ProjectResult = Project::Create(Root / "BindingIdentity.pfproj", "Blueprint Binding Identity");
+		PF_CHECK(Tests, ProjectResult.has_value());
+		if (!ProjectResult) return;
+		std::optional<Project> ProjectValue(std::move(*ProjectResult));
+		const auto MakeIncrementProgram = [](float Increment, bool ScheduleTimer)
+		{
+			BlueprintProgramSource Program;
+			Program.Constants = { Increment, 0.05f };
+			Program.ScalarPropertyIds = { "score", "timer" };
+			if (ScheduleTimer) Program.TimerNames = { "obsolete" };
+			Program.Instructions = {
+				{ BlueprintOpcode::LoadScalar, 0, 0, UUID(0x92, 1) },
+				{ BlueprintOpcode::PushConstant, 0, 0, UUID(0x92, 2) },
+				{ BlueprintOpcode::Add, 0, 0, UUID(0x92, 3) },
+				{ BlueprintOpcode::StoreScalar, 0, 0, UUID(0x92, 4) },
+				{ BlueprintOpcode::LoadScalar, 0, 0, UUID(0x92, 5) },
+				{ BlueprintOpcode::WriteScalarProperty, 0, 0, UUID(0x92, 6) }
+			};
+			if (ScheduleTimer)
+				Program.Instructions.push_back({ BlueprintOpcode::RequestTimerSelf, 0, 1, UUID(0x92, 7) });
+			Program.Instructions.push_back({ BlueprintOpcode::Return, 0, 0, UUID(0x92, 8) });
+			return Program;
+		};
+		const auto MakeTimerProgram = []
+		{
+			BlueprintProgramSource Program;
+			Program.Constants = { 1.0f, 0.05f };
+			Program.ScalarPropertyIds = { "score", "timer" };
+			Program.TimerNames = { "obsolete" };
+			Program.Instructions = {
+				{ BlueprintOpcode::LoadScalar, 1, 0, UUID(0x93, 1) },
+				{ BlueprintOpcode::PushConstant, 0, 0, UUID(0x93, 2) },
+				{ BlueprintOpcode::Add, 0, 0, UUID(0x93, 3) },
+				{ BlueprintOpcode::WriteScalarProperty, 1, 0, UUID(0x93, 4) },
+				{ BlueprintOpcode::RequestTimerSelf, 0, 1, UUID(0x93, 5) },
+				{ BlueprintOpcode::Return, 0, 0, UUID(0x93, 6) }
+			};
+			return Program;
+		};
+		const auto MakeAsset = [&](std::string_view Path, float Increment, bool ScheduleTimer)
+			-> std::optional<AssetRecord>
+		{
+			std::vector<BlueprintEventProgramSource> Events;
+			Events.push_back({ BlueprintEventKind::OnUpdate, MakeIncrementProgram(Increment, ScheduleTimer) });
+			if (ScheduleTimer) Events.push_back({ BlueprintEventKind::OnTimer, MakeTimerProgram() });
+			const auto Bytes = SerializeBlueprintAsset(Events);
+			PF_CHECK(Tests, Bytes.has_value());
+			if (!Bytes) return std::nullopt;
+			const auto Created = AssetOperations::CreateAssetFromBytes(ProjectValue->GetAssetRegistry(),
+				ProjectValue->GetRootPath(), std::span<const std::byte>(*Bytes), Path);
+			PF_CHECK(Tests, Created.has_value());
+			return Created ? std::optional<AssetRecord>(*Created) : std::nullopt;
+		};
+		const auto AssetA = MakeAsset("Assets/BindingA.pfblueprint", 1.0f, false);
+		const auto AssetB = MakeAsset("Assets/BindingB.pfblueprint", 10.0f, true);
+		PF_CHECK(Tests, AssetA.has_value() && AssetB.has_value());
+		if (!AssetA || !AssetB) return;
+
+		Scene Startup;
+		const auto ActorA = Startup.CreateEntity("Switch from A to B");
+		const auto SharedActor = Startup.CreateEntity("Unaffected actor sharing A");
+		const auto LateActor = Startup.CreateEntity("Initially disabled Blueprint");
+		PF_CHECK(Tests, ActorA && SharedActor && LateActor);
+		if (!ActorA || !SharedActor || !LateActor) return;
+		for (const Entity& Target : { *ActorA, *SharedActor })
+		{
+			BlueprintComponent Component{ AssetA->ID, true };
+			PF_CHECK(Tests, Component.SetFloatProperty("score", 0.0f).has_value());
+			PF_CHECK(Tests, Target.SetBlueprint(Component).has_value());
+		}
+		BlueprintComponent DisabledComponent{ AssetA->ID, false };
+		PF_CHECK(Tests, DisabledComponent.SetFloatProperty("score", 0.0f).has_value());
+		PF_CHECK(Tests, LateActor->SetBlueprint(DisabledComponent).has_value());
+		const UUID ActorAId = ActorA->GetUUID();
+		const UUID SharedActorId = SharedActor->GetUUID();
+		const UUID LateActorId = LateActor->GetUUID();
+		const auto SceneAsset = SceneAssetService::Create(ProjectValue->GetAssetRegistry(), ProjectValue->GetRootPath(),
+			"Assets/Startup.scene", Startup);
+		PF_CHECK(Tests, SceneAsset.has_value());
+		if (!SceneAsset) return;
+		PF_CHECK(Tests, ProjectValue->SetStartScene(SceneAsset->ID).has_value());
+
+		SceneRuntimeDesc RuntimeDescription;
+		RuntimeDescription.Audio.OutputBackend = AudioOutputBackend::Null;
+		PlayerSession Session(ProjectValue->GetFilePath(), RuntimeDescription);
+		PF_CHECK(Tests, Session.Start().has_value());
+		const auto ReadScore = [&](UUID EntityID) -> std::optional<float>
+		{
+			const auto Target = Session.GetActiveScene()->FindEntity(EntityID);
+			if (!Target) return std::nullopt;
+			const auto Component = Target->GetBlueprint();
+			return Component && Component->has_value() ? (**Component).FindFloatProperty("score") : std::nullopt;
+		};
+		const auto ReadTimer = [&]() -> std::optional<float>
+		{
+			const auto Target = Session.GetActiveScene()->FindEntity(ActorAId);
+			if (!Target) return std::nullopt;
+			const auto Component = Target->GetBlueprint();
+			return Component && Component->has_value() ? (**Component).FindFloatProperty("timer") : std::nullopt;
+		};
+		PF_CHECK(Tests, Session.Advance(Timestep(0.016)).has_value());
+		PF_CHECK(Tests, ReadScore(ActorAId) == 1.0f && ReadScore(SharedActorId) == 1.0f && ReadScore(LateActorId) == 0.0f);
+		std::optional<BlueprintRuntimeTraceHandle> OldTrace;
+		for (const BlueprintRuntimeTrace& Trace : Session.GetBlueprintTraces())
+			if (Trace.Handle.Target.GetUUID() == ActorAId && Trace.Handle.Asset == AssetA->ID) OldTrace = Trace.Handle;
+		PF_CHECK(Tests, OldTrace.has_value());
+
+		auto SwitchActor = Session.GetActiveScene()->FindEntity(ActorAId);
+		auto Late = Session.GetActiveScene()->FindEntity(LateActorId);
+		PF_CHECK(Tests, SwitchActor && Late);
+		if (!SwitchActor || !Late) return;
+		BlueprintComponent ComponentB{ AssetB->ID, true };
+		PF_CHECK(Tests, ComponentB.SetFloatProperty("score", 1.0f).has_value());
+		PF_CHECK(Tests, ComponentB.SetFloatProperty("timer", 0.0f).has_value());
+		PF_CHECK(Tests, SwitchActor->SetBlueprint(ComponentB).has_value());
+		BlueprintComponent EnabledLate{ AssetA->ID, true };
+		PF_CHECK(Tests, EnabledLate.SetFloatProperty("score", 0.0f).has_value());
+		PF_CHECK(Tests, Late->SetBlueprint(EnabledLate).has_value());
+		PF_CHECK(Tests, Session.Advance(Timestep(0.016)).has_value());
+		PF_CHECK(Tests, ReadScore(ActorAId) == 11.0f && ReadScore(SharedActorId) == 2.0f && ReadScore(LateActorId) == 1.0f);
+		PF_CHECK(Tests, ReadTimer() == 0.0f);
+		PF_CHECK(Tests, OldTrace && !Session.ReadBlueprintTrace(*OldTrace).has_value());
+		// The timer is queued after dispatch in the preceding update and becomes due only after a
+		// frame delta greater than its configured 0.05 seconds. It then rearms itself for a later frame.
+		PF_CHECK(Tests, Session.Advance(Timestep(0.06)).has_value());
+		PF_CHECK(Tests, ReadScore(ActorAId) == 21.0f && ReadTimer() == 1.0f);
+
+		SwitchActor = Session.GetActiveScene()->FindEntity(ActorAId);
+		PF_CHECK(Tests, SwitchActor.has_value());
+		if (!SwitchActor) return;
+		BlueprintComponent DisabledB{ AssetB->ID, false };
+		PF_CHECK(Tests, DisabledB.SetFloatProperty("score", 21.0f).has_value());
+		PF_CHECK(Tests, DisabledB.SetFloatProperty("timer", 1.0f).has_value());
+		PF_CHECK(Tests, SwitchActor->SetBlueprint(DisabledB).has_value());
+		PF_CHECK(Tests, Session.Advance(Timestep(0.1)).has_value());
+		PF_CHECK(Tests, Session.IsRunning() && ReadScore(ActorAId) == 21.0f && ReadTimer() == 1.0f &&
+			ReadScore(SharedActorId) == 4.0f && ReadScore(LateActorId) == 3.0f);
+		SwitchActor = Session.GetActiveScene()->FindEntity(ActorAId);
+		PF_CHECK(Tests, SwitchActor && SwitchActor->RemoveBlueprint().has_value());
+		PF_CHECK(Tests, Session.Advance(Timestep(0.016)).has_value());
+		PF_CHECK(Tests, !ReadScore(ActorAId).has_value() && ReadScore(SharedActorId) == 5.0f &&
+			ReadScore(LateActorId) == 4.0f);
+		SwitchActor = Session.GetActiveScene()->FindEntity(ActorAId);
+		PF_CHECK(Tests, SwitchActor.has_value());
+		if (!SwitchActor) return;
+		BlueprintComponent Reattached{ AssetA->ID, true };
+		PF_CHECK(Tests, Reattached.SetFloatProperty("score", 21.0f).has_value());
+		PF_CHECK(Tests, SwitchActor->SetBlueprint(Reattached).has_value());
+		PF_CHECK(Tests, Session.Advance(Timestep(0.016)).has_value());
+		PF_CHECK(Tests, ReadScore(ActorAId) == 22.0f && ReadScore(SharedActorId) == 6.0f &&
+			ReadScore(LateActorId) == 5.0f);
+		Session.Stop();
+	}
+
 	void TestCookedPlayerSessionDoesNotOpenSourceProject(TestRunner& Tests)
 	{
 		using namespace PulseForge;
@@ -1512,6 +1683,7 @@ namespace
 void RunPlayerSessionTests(TestRunner& Tests)
 {
 	TestPlayerSessionLifecycleAndTransitions(Tests);
+	TestSourcePlayerReconcilesBlueprintBindings(Tests);
 	TestSourcePlayerRejectsStaleBlueprintGraphPair(Tests);
 	TestCookedPlayerSessionDoesNotOpenSourceProject(Tests);
 }

@@ -3,6 +3,7 @@
 #include "Assets/AssetOperations.h"
 #include "Scene/Components/AudioListenerComponent.h"
 #include "Scene/Components/AudioSourceComponent.h"
+#include "Scene/Components/BlueprintComponent.h"
 #include "Scene/Components/BoxColliderComponent.h"
 #include "Scene/Components/RigidbodyComponent.h"
 #include "Scene/Components/RuntimeUICanvasComponent.h"
@@ -522,6 +523,122 @@ namespace
 		Runtime.Stop();
 	}
 
+	void TestBlueprintDispatchBudgetSkipsNonHandlers(TestRunner& Tests)
+	{
+		std::error_code Error;
+		const auto ProjectId = UUID::Generate();
+		PF_CHECK(Tests, ProjectId.has_value());
+		if (!ProjectId) return;
+		const std::filesystem::path Root = std::filesystem::temp_directory_path(Error) /
+			("PulseForgeBlueprintNonHandlerBudget-" + ProjectId->ToString());
+		struct Cleanup final
+		{
+			std::filesystem::path Root;
+			~Cleanup() { std::error_code Ignore; std::filesystem::remove_all(Root, Ignore); }
+		} Cleanup{ Root };
+		PF_CHECK(Tests, !Error);
+		if (Error) return;
+		auto ProjectResult = Project::Create(Root / "BlueprintRuntime.pfproj", "Blueprint Non-handler Budget");
+		PF_CHECK(Tests, ProjectResult.has_value());
+		if (!ProjectResult) return;
+
+		constexpr size_t NonHandlerCount = BlueprintMaximumEventDispatchesPerFrame;
+		constexpr uint64_t EntityHigh = 0x5f00000000004000ull;
+		constexpr UUID TargetId{ EntityHigh, static_cast<uint64_t>(NonHandlerCount + 10) };
+		constexpr AssetID ProgramAsset{ 0x5f00000000004000ull, 0x8000000000000001ull };
+		Scene Source;
+		for (size_t Index = 0; Index < NonHandlerCount; ++Index)
+		{
+			const auto Filler = Source.CreateEntityWithUUID(
+				{ EntityHigh, static_cast<uint64_t>(Index + 1) }, "No Blueprint handler");
+			PF_CHECK(Tests, Filler.has_value());
+			if (!Filler) return;
+			if (Index == 0)
+				PF_CHECK(Tests, Filler->SetBlueprint(BlueprintComponent{ ProgramAsset, false }).has_value());
+			else if (Index == 1)
+				PF_CHECK(Tests, Filler->SetBlueprint(BlueprintComponent{ ProgramAsset, true }).has_value());
+		}
+		const auto Target = Source.CreateEntityWithUUID(TargetId, "Blueprint handler after ordinary actors");
+		PF_CHECK(Tests, Target.has_value());
+		if (!Target) return;
+		PF_CHECK(Tests, Target->SetBlueprint(BlueprintComponent{ ProgramAsset, true }).has_value());
+
+		const auto MakeEventProgram = [&](uint32_t PropertyIndex, float Value)
+		{
+			BlueprintProgramSource ProgramSource;
+			ProgramSource.Constants = { Value };
+			ProgramSource.ScalarPropertyIds = { "startup", "input", "update" };
+			ProgramSource.Instructions = {
+				{ BlueprintOpcode::PushConstant, 0, 0, UUID(0x5f, PropertyIndex * 3 + 1) },
+				{ BlueprintOpcode::WriteScalarProperty, PropertyIndex, 0, UUID(0x5f, PropertyIndex * 3 + 2) },
+				{ BlueprintOpcode::Return, 0, 0, UUID(0x5f, PropertyIndex * 3 + 3) }
+			};
+			const auto Verified = VerifyBlueprintProgram(std::move(ProgramSource));
+			PF_CHECK(Tests, Verified.has_value());
+			return Verified ? std::make_shared<const VerifiedBlueprintProgram>(std::move(*Verified))
+				: std::shared_ptr<const VerifiedBlueprintProgram>{};
+		};
+		const auto OnCreate = MakeEventProgram(0, 1.0f);
+		const auto OnPressed = MakeEventProgram(1, 2.0f);
+		const auto OnUpdate = MakeEventProgram(2, 3.0f);
+		std::unordered_map<std::string, float> Properties;
+		uint32_t TargetResolutions = 0;
+		SceneRuntimeServices Services;
+		Services.ResolveBlueprintProgram = [&](const Entity& Candidate, BlueprintEventKind Event)
+			-> std::optional<BlueprintProgramBinding>
+		{
+			if (Candidate.GetUUID() != TargetId) return std::nullopt;
+			if (Event == BlueprintEventKind::OnCreate)
+			{
+				++TargetResolutions;
+				return BlueprintProgramBinding{ ProgramAsset, 1, OnCreate };
+			}
+			if (Event == BlueprintEventKind::OnActionPressed)
+			{
+				++TargetResolutions;
+				return BlueprintProgramBinding{ ProgramAsset, 1, OnPressed };
+			}
+			if (Event == BlueprintEventKind::OnUpdate)
+			{
+				++TargetResolutions;
+				return BlueprintProgramBinding{ ProgramAsset, 1, OnUpdate };
+			}
+			return std::nullopt;
+		};
+		Services.ApplyBlueprintPropertyWrites = [&](const Entity& Candidate,
+			std::span<const BlueprintScalarPropertyWrite> Writes)
+		{
+			if (Candidate != *Target || Writes.size() != 1) return false;
+			Properties[Writes[0].PropertyId] = Writes[0].Value;
+			return true;
+		};
+		GameplayInputService GameplayInput;
+		GameplayActionMap ActionMap;
+		GameplayActionDefinition Confirm{ .Id = "Confirm", .Type = ActionValueType::Digital };
+		Confirm.Bindings.push_back(ActionBinding{ .Id = "Confirm.space", .Kind = ActionBindingKind::Button,
+			.Primary = { InputDevice::Keyboard, static_cast<uint16_t>(InputKey::Space) } });
+		ActionMap.Actions.push_back(std::move(Confirm));
+		PF_CHECK(Tests, GameplayInput.SetActionMap(std::move(ActionMap)).has_value());
+		Services.GameplayInput = &GameplayInput;
+		SceneRuntimeDesc Description;
+		Description.Audio.OutputBackend = AudioOutputBackend::Null;
+		SceneRuntime Runtime(*ProjectResult, Description, Services);
+		PF_CHECK(Tests, Runtime.Start(Source).has_value());
+		PF_CHECK(Tests, Properties["startup"] == 1.0f && TargetResolutions == 1);
+
+		InputRoutingState Routing;
+		Routing.FocusedWindow = 93;
+		Routing.Contexts[0] = { .Context = InputContext::Gameplay, .Consumes = InputDeviceMask::All,
+			.OwnerWindow = 93, .Active = true };
+		Routing.ContextCount = 1;
+		PF_CHECK(Tests, GameplayInput.QueueEvent({ .Kind = InputEventKind::Pressed,
+			.Control = { InputDevice::Keyboard, static_cast<uint16_t>(InputKey::Space) }, .Window = 93 }));
+		GameplayInput.PublishFrame(Routing);
+		PF_CHECK(Tests, Runtime.Advance(Source, Timestep(1.0 / 60.0)).has_value());
+		PF_CHECK(Tests, Properties["input"] == 2.0f && Properties["update"] == 3.0f && TargetResolutions == 3);
+		Runtime.Stop();
+	}
+
 	void TestSceneRuntimeBlueprintContactEvents(TestRunner& Tests)
 	{
 		std::error_code Error;
@@ -649,6 +766,14 @@ namespace
 		PF_CHECK(Tests, StaleTrigger->SetCollider(TriggerCollider).has_value());
 		PF_CHECK(Tests, StaleBody->SetRigidbody({ RigidbodyMotionType::Dynamic, 1.0f, 0.5f, 0.0f, true }).has_value());
 		PF_CHECK(Tests, StaleBody->SetBoxCollider(BoxColliderComponent{}).has_value());
+		constexpr std::string_view ContactScript = "function OnTriggerEnter(other) end\n";
+		std::vector<std::byte> ContactScriptBytes(ContactScript.size());
+		std::transform(ContactScript.begin(), ContactScript.end(), ContactScriptBytes.begin(),
+			[](char Value) { return static_cast<std::byte>(static_cast<unsigned char>(Value)); });
+		const auto ContactScriptAsset = AssetOperations::CreateAssetFromBytes(ProjectResult->GetAssetRegistry(),
+			ProjectResult->GetRootPath(), ContactScriptBytes, "Assets/BudgetContact.lua");
+		PF_CHECK(Tests, ContactScriptAsset && StaleBody->SetScript(ScriptComponent{ ContactScriptAsset->ID }).has_value());
+		if (!ContactScriptAsset) return;
 		std::vector<Entity> DispatchBudgetEntities;
 		DispatchBudgetEntities.reserve(BlueprintMaximumEventDispatchesPerFrame - 2);
 		for (uint64_t Index = 0; Index < BlueprintMaximumEventDispatchesPerFrame - 2; ++Index)
@@ -659,12 +784,24 @@ namespace
 			if (!Created) return;
 			DispatchBudgetEntities.push_back(*Created);
 		}
+		BlueprintProgramSource DispatchBudgetSource;
+		DispatchBudgetSource.Instructions = { { BlueprintOpcode::Return, 0, 0, UUID(59, 20) } };
+		const auto VerifiedDispatchBudget = VerifyBlueprintProgram(std::move(DispatchBudgetSource));
+		PF_CHECK(Tests, VerifiedDispatchBudget.has_value());
+		if (!VerifiedDispatchBudget) return;
+		const auto DispatchBudgetProgram = std::make_shared<const VerifiedBlueprintProgram>(
+			std::move(*VerifiedDispatchBudget));
 		uint32_t StaleContactUpdateResolutions = 0;
+		uint32_t LuaTriggerEnterCalls = 0;
 		SceneRuntimeServices StaleContactServices;
 		StaleContactServices.ResolveBlueprintProgram = [&](const Entity& Target, BlueprintEventKind Event)
 			-> std::optional<BlueprintProgramBinding>
 		{
-			if (Event == BlueprintEventKind::OnUpdate) ++StaleContactUpdateResolutions;
+			if (Event == BlueprintEventKind::OnUpdate)
+			{
+				++StaleContactUpdateResolutions;
+				return BlueprintProgramBinding{ ProgramAsset, 1, DispatchBudgetProgram };
+			}
 			if ((Target.GetUUID() != TriggerId && Target.GetUUID() != BodyId) ||
 				(Event != BlueprintEventKind::OnTriggerEnter && Event != BlueprintEventKind::OnTriggerStay &&
 					Event != BlueprintEventKind::OnTriggerExit)) return std::nullopt;
@@ -673,14 +810,22 @@ namespace
 			return BlueprintProgramBinding{ ProgramAsset, 1, Program };
 		};
 		StaleContactServices.ApplyBlueprintPropertyWrites = Services.ApplyBlueprintPropertyWrites;
+		StaleContactServices.ScriptObserver = { &LuaTriggerEnterCalls,
+			[](void* Context, const ScriptRuntimeObservation& Observation) noexcept
+			{
+				if (Observation.Kind == ScriptRuntimeObservationKind::CallbackEntered &&
+					Observation.Callback == ScriptRuntimeCallback::OnTriggerEnter)
+					++*static_cast<uint32_t*>(Context);
+			} };
 		SceneRuntime StaleContactRuntime(*ProjectResult, Description, StaleContactServices);
 		PF_CHECK(Tests, StaleContactRuntime.Start(StaleContactScene).has_value());
 		StaleContactUpdateResolutions = 0;
 		Phases.clear();
 		const auto BackloggedContactFrame = StaleContactRuntime.Advance(StaleContactScene, Timestep(1.0 / 60.0));
 		PF_CHECK(Tests, BackloggedContactFrame && BackloggedContactFrame->PhysicsSteps > 0 &&
-			BackloggedContactFrame->BlueprintInstructionsExecuted == 0 &&
-			StaleContactUpdateResolutions == BlueprintMaximumEventDispatchesPerFrame && Phases.empty());
+			BackloggedContactFrame->BlueprintInstructionsExecuted == BlueprintMaximumEventDispatchesPerFrame &&
+			StaleContactUpdateResolutions == BlueprintMaximumEventDispatchesPerFrame && Phases.empty() &&
+			LuaTriggerEnterCalls == 1);
 		PF_CHECK(Tests, StaleContactScene.DestroyEntity(*StaleTrigger).has_value());
 		const auto ReplacementTrigger = StaleContactScene.CreateEntityWithUUID(TriggerId, "Replacement trigger without physics");
 		PF_CHECK(Tests, ReplacementTrigger && *ReplacementTrigger != *StaleTrigger);
@@ -689,7 +834,8 @@ namespace
 		StaleContactUpdateResolutions = 0;
 		const auto StaleContactDrainFrame = StaleContactRuntime.Advance(StaleContactScene, Timestep(1.0 / 60.0));
 		PF_CHECK(Tests, StaleContactDrainFrame.has_value() && ReplacementTrigger->IsValid() && StaleBody->IsValid());
-		PF_CHECK(Tests, StaleContactUpdateResolutions < BlueprintMaximumEventDispatchesPerFrame && Phases.empty());
+		PF_CHECK(Tests, StaleContactUpdateResolutions < BlueprintMaximumEventDispatchesPerFrame && Phases.empty() &&
+			LuaTriggerEnterCalls == 1);
 		StaleContactRuntime.Stop();
 	}
 
@@ -2024,6 +2170,7 @@ void RunBlueprintSceneRuntimeTests(TestRunner& Tests)
 {
 	TestSceneRuntimeBlueprintEvents(Tests);
 	TestSceneRuntimeBoundsGameplayActionFanout(Tests);
+	TestBlueprintDispatchBudgetSkipsNonHandlers(Tests);
 	TestSceneRuntimeBlueprintContactEvents(Tests);
 	TestSceneRuntimeBlueprintDeferredStop(Tests);
 	TestSceneRuntimeBlueprintPhysicsRaycastParity(Tests);

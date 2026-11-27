@@ -421,6 +421,7 @@ namespace PulseForge
 		uint64_t m_GraphMaterialParameterBufferCreations = 0;
 		uint64_t m_GraphMaterialBindingSetCreations = 0;
 		uint64_t m_GraphMaterialParameterUploads = 0;
+		uint64_t m_PreparationFrame = 0;
 		std::vector<const SceneMeshInstance*> m_TransparentDrawOrder;
 		std::optional<DirectionalShadowCascadeSet> m_PreparedCascades;
 		const EnvironmentLightingTextures* m_PreparedEnvironmentTextures = nullptr;

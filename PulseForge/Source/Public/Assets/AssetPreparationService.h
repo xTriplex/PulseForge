@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <stop_token>
 #include <string>
@@ -45,6 +46,7 @@ namespace PulseForge
 		QueueFull,
 		SubscriberLimit,
 		WorkingSetLimit,
+		RequestExceedsWorkingSet,
 		ResultLimit,
 		AllocationFailed,
 		ProcessingFailed
@@ -54,6 +56,47 @@ namespace PulseForge
 	{
 		AssetPreparationErrorCode Code = AssetPreparationErrorCode::ProcessingFailed;
 		std::string Message;
+	};
+
+	[[nodiscard]] inline bool IsAssetPreparationAdmissionTemporarilyUnavailable(
+		AssetPreparationErrorCode Code) noexcept
+	{
+		return Code == AssetPreparationErrorCode::QueueFull ||
+			Code == AssetPreparationErrorCode::SubscriberLimit ||
+			Code == AssetPreparationErrorCode::WorkingSetLimit;
+	}
+
+	// Shared bounded retry policy for interactive owners that cannot currently enter the executor.
+	// It retries the same request identity with exponential frame backoff, capped at 60 owner frames.
+	class AssetPreparationAdmissionBackoff final
+	{
+	public:
+		[[nodiscard]] bool ShouldAttempt(uint64_t Frame) const noexcept
+		{
+			return !m_Deferred || Frame >= m_NextAttemptFrame;
+		}
+
+		[[nodiscard]] bool IsDeferred() const noexcept { return m_Deferred; }
+
+		void Defer(uint64_t Frame) noexcept
+		{
+			m_Deferred = true;
+			m_NextAttemptFrame = Frame > std::numeric_limits<uint64_t>::max() - m_RetryDelay
+				? std::numeric_limits<uint64_t>::max() : Frame + m_RetryDelay;
+			m_RetryDelay = m_RetryDelay >= 30 ? 60 : m_RetryDelay * 2;
+		}
+
+		void Reset() noexcept
+		{
+			m_Deferred = false;
+			m_NextAttemptFrame = 0;
+			m_RetryDelay = 1;
+		}
+
+	private:
+		bool m_Deferred = false;
+		uint64_t m_NextAttemptFrame = 0;
+		uint32_t m_RetryDelay = 1;
 	};
 
 	class PULSEFORGE_API AssetPreparationPayload

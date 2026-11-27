@@ -8,6 +8,7 @@
 #include "Assets/AssetCookService.h"
 #include "Assets/AssetDependencyCatalog.h"
 #include "Assets/AssetMetadata.h"
+#include "Assets/BlueprintSource.h"
 #include "Runtime/CookedContentProvider.h"
 #include "Runtime/PlayerSession.h"
 #include "Scene/SceneSerializer.h"
@@ -285,6 +286,139 @@ namespace
 						PulseForge::ComputeBlueprintSourceRevision(std::as_bytes(
 							std::span<const char>(RebuiltGraphBytes->data(), RebuiltGraphBytes->size()))));
 					PF_CHECK(Tests, Editors.Discard(*InterruptedSession));
+				}
+
+				auto MissingBlueprint = GraphEditor.CreateBlueprintAsset(Project->GetAssetRegistry(),
+					Project->GetRootPath(), std::filesystem::path("Assets") / "MissingProgram.pfblueprint");
+				PF_CHECK(Tests, MissingBlueprint.has_value());
+				if (MissingBlueprint)
+				{
+					const auto MissingProgramPath = Project->GetRootPath() / MissingBlueprint->ProjectRelativePath;
+					PF_CHECK(Tests, std::filesystem::remove(MissingProgramPath));
+					auto ColdProject = PulseForge::Project::Open(Project->GetFilePath());
+					PF_CHECK(Tests, ColdProject && ColdProject->GetAssetRegistry().Find(MissingBlueprint->GraphID));
+					if (ColdProject)
+					{
+						EditorDocumentManager ColdDocuments;
+						EditorDocumentEditorRegistry ColdEditors;
+						EditorGraphDocumentEditor ColdGraphEditor(ColdDocuments, ColdEditors);
+						PF_CHECK(Tests, ColdGraphEditor.Register().has_value());
+						const EditorDocumentIdentity ColdIdentity{ ColdProject->GetDescription().ID,
+							MissingBlueprint->GraphID, EditorDocumentKind::Graph };
+						auto ColdOpen = ColdDocuments.Open(ColdIdentity, MissingBlueprint->ProjectRelativePath,
+							MissingBlueprint->DisplayName, EditorDocumentOpenPreference::MainDocumentStrip);
+						auto* ColdSession = ColdDocuments.Find(ColdIdentity);
+						const EditorDocumentEditorContext ColdContext{ ColdIdentity, ColdProject->GetRootPath(),
+							MissingBlueprint->ProjectRelativePath, MissingBlueprint->DisplayName,
+							&ColdProject->GetAssetRegistry() };
+						PF_CHECK(Tests, ColdOpen.has_value());
+						if (!ColdOpen) std::cerr << "Cold Blueprint document open failed: " << ColdOpen.error() << '\n';
+						PF_CHECK(Tests, ColdSession != nullptr);
+						bool ColdGraphOpen = false;
+						if (ColdSession) ColdGraphOpen = ColdGraphEditor.Open(*ColdSession, ColdContext);
+						PF_CHECK(Tests, ColdGraphOpen);
+						if (ColdSession)
+						{
+							const auto ColdRecovered = EditorGraphDocumentEditorTestAccess::GetGraph(ColdGraphEditor,
+								*ColdSession);
+							PF_CHECK(Tests, ColdRecovered.ID == MissingBlueprint->GraphID && !ColdRecovered.Nodes.empty() &&
+								!ColdSession->IsDirty());
+							PF_CHECK(Tests, EditorGraphDocumentEditorTestAccess::GetRecoveryMessage(ColdGraphEditor,
+								*ColdSession).find("program is missing") != std::string::npos);
+							PF_CHECK(Tests, !std::filesystem::exists(MissingProgramPath));
+							// This cold-open recovery case is read-only; the scoped document manager owns cleanup.
+						}
+					}
+					const EditorDocumentIdentity MissingIdentity{ Project->GetDescription().ID,
+						MissingBlueprint->GraphID, EditorDocumentKind::Graph };
+					auto MissingOpen = Documents.Open(MissingIdentity, MissingBlueprint->ProjectRelativePath,
+						MissingBlueprint->DisplayName, EditorDocumentOpenPreference::MainDocumentStrip);
+					auto* MissingSession = Documents.Find(MissingIdentity);
+					const EditorDocumentEditorContext MissingContext{ MissingIdentity, Project->GetRootPath(),
+						MissingBlueprint->ProjectRelativePath, MissingBlueprint->DisplayName, &Project->GetAssetRegistry() };
+					PF_CHECK(Tests, MissingOpen && MissingSession && GraphEditor.Open(*MissingSession, MissingContext));
+					if (MissingSession)
+					{
+						const auto Recovered = EditorGraphDocumentEditorTestAccess::GetGraph(GraphEditor, *MissingSession);
+						PF_CHECK(Tests, Recovered.ID == MissingBlueprint->GraphID && !Recovered.Nodes.empty() &&
+							!MissingSession->IsDirty());
+						PF_CHECK(Tests, EditorGraphDocumentEditorTestAccess::GetRecoveryMessage(GraphEditor,
+							*MissingSession).find("program is missing") != std::string::npos);
+						PF_CHECK(Tests, GraphEditor.Save(*MissingSession) && !MissingSession->IsDirty());
+						const auto RepairedProgram = ReadBytes(MissingProgramPath);
+						const auto RepairedGraph = ReadBytes(Project->GetRootPath() /
+							EditorGraphDocumentEditor::GetBlueprintGraphPath(MissingBlueprint->GraphID));
+						const auto VerifiedProgram = RepairedProgram ? PulseForge::DeserializeBlueprintAsset(std::as_bytes(
+							std::span<const char>(RepairedProgram->data(), RepairedProgram->size())))
+							: std::expected<PulseForge::VerifiedBlueprintAsset, PulseForge::BlueprintProgramError>(
+								std::unexpected(PulseForge::BlueprintProgramError{}));
+						PF_CHECK(Tests, VerifiedProgram && RepairedGraph && VerifiedProgram->GetSourceRevision() ==
+							PulseForge::ComputeBlueprintSourceRevision(std::as_bytes(
+								std::span<const char>(RepairedGraph->data(), RepairedGraph->size()))));
+						PF_CHECK(Tests, Editors.Discard(*MissingSession));
+					}
+				}
+
+				auto UnsafeRecoveryBlueprint = GraphEditor.CreateBlueprintAsset(Project->GetAssetRegistry(),
+					Project->GetRootPath(), std::filesystem::path("Assets") / "UnsafeRecovery.pfblueprint");
+				PF_CHECK(Tests, UnsafeRecoveryBlueprint.has_value());
+				if (UnsafeRecoveryBlueprint)
+				{
+					const auto UnsafeProgramPath = Project->GetRootPath() / UnsafeRecoveryBlueprint->ProjectRelativePath;
+					const auto UnsafeGraphPath = Project->GetRootPath() /
+						EditorGraphDocumentEditor::GetBlueprintGraphPath(UnsafeRecoveryBlueprint->GraphID);
+					const auto OriginalUnsafeProgram = ReadBytes(UnsafeProgramPath);
+					const auto OriginalUnsafeGraph = ReadBytes(UnsafeGraphPath);
+					PF_CHECK(Tests, OriginalUnsafeProgram.has_value() && OriginalUnsafeGraph.has_value());
+					PF_CHECK(Tests, std::filesystem::remove(UnsafeProgramPath));
+					PF_CHECK(Tests, std::filesystem::remove(UnsafeGraphPath));
+					PF_CHECK(Tests, std::filesystem::create_directory(UnsafeGraphPath));
+					auto UnsafeSource = PulseForge::ReadBlueprintSource(Project->GetRootPath(),
+						UnsafeRecoveryBlueprint->ProjectRelativePath, UnsafeRecoveryBlueprint->GraphID);
+					PF_CHECK(Tests, !UnsafeSource && UnsafeSource.error().find("regular file") != std::string::npos);
+					const EditorDocumentIdentity UnsafeIdentity{ Project->GetDescription().ID,
+						UnsafeRecoveryBlueprint->GraphID, EditorDocumentKind::Graph };
+					auto UnsafeOpen = Documents.Open(UnsafeIdentity, UnsafeRecoveryBlueprint->ProjectRelativePath,
+						UnsafeRecoveryBlueprint->DisplayName, EditorDocumentOpenPreference::MainDocumentStrip);
+					auto* UnsafeSession = Documents.Find(UnsafeIdentity);
+					const EditorDocumentEditorContext UnsafeContext{ UnsafeIdentity, Project->GetRootPath(),
+						UnsafeRecoveryBlueprint->ProjectRelativePath, UnsafeRecoveryBlueprint->DisplayName,
+						&Project->GetAssetRegistry() };
+					PF_CHECK(Tests, UnsafeOpen && UnsafeSession && !GraphEditor.Open(*UnsafeSession, UnsafeContext));
+					PF_CHECK(Tests, std::filesystem::remove(UnsafeGraphPath));
+					if (OriginalUnsafeProgram && OriginalUnsafeGraph)
+					{
+						PF_CHECK(Tests, WriteBytes(UnsafeProgramPath, *OriginalUnsafeProgram));
+						PF_CHECK(Tests, WriteBytes(UnsafeGraphPath, *OriginalUnsafeGraph));
+					}
+				}
+
+				auto RacingBlueprint = GraphEditor.CreateBlueprintAsset(Project->GetAssetRegistry(),
+					Project->GetRootPath(), std::filesystem::path("Assets") / "AppearingProgram.pfblueprint");
+				PF_CHECK(Tests, RacingBlueprint.has_value());
+				if (RacingBlueprint)
+				{
+					const auto RacingProgramPath = Project->GetRootPath() / RacingBlueprint->ProjectRelativePath;
+					PF_CHECK(Tests, std::filesystem::remove(RacingProgramPath));
+					const EditorDocumentIdentity RacingIdentity{ Project->GetDescription().ID,
+						RacingBlueprint->GraphID, EditorDocumentKind::Graph };
+					auto RacingOpen = Documents.Open(RacingIdentity, RacingBlueprint->ProjectRelativePath,
+						RacingBlueprint->DisplayName, EditorDocumentOpenPreference::MainDocumentStrip);
+					auto* RacingSession = Documents.Find(RacingIdentity);
+					const EditorDocumentEditorContext RacingContext{ RacingIdentity, Project->GetRootPath(),
+						RacingBlueprint->ProjectRelativePath, RacingBlueprint->DisplayName, &Project->GetAssetRegistry() };
+					PF_CHECK(Tests, RacingOpen && RacingSession && GraphEditor.Open(*RacingSession, RacingContext));
+					if (RacingSession)
+					{
+						constexpr std::string_view AppearedBytes = "another process published this program";
+						PF_CHECK(Tests, WriteBytes(RacingProgramPath, AppearedBytes));
+						PF_CHECK(Tests, !GraphEditor.Save(*RacingSession));
+						const auto PreservedAppearedBytes = ReadBytes(RacingProgramPath);
+						PF_CHECK(Tests, PreservedAppearedBytes && *PreservedAppearedBytes == AppearedBytes);
+						PF_CHECK(Tests, std::filesystem::remove(RacingProgramPath));
+						PF_CHECK(Tests, GraphEditor.Save(*RacingSession));
+						PF_CHECK(Tests, Editors.Discard(*RacingSession));
+					}
 				}
 			}
 			std::string RecoveredGraphBytes;

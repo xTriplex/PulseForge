@@ -343,6 +343,15 @@ namespace
 			auto TooMuchWorkingSet = Service.Request(Identity("working-limit"), AssetPreparationPriority::Normal, 4,
 				[](std::stop_token) { return std::expected<CpuPayload, AssetPreparationError>(Payload(1)); });
 			PF_CHECK(Tests, !TooMuchWorkingSet && TooMuchWorkingSet.error().Code == AssetPreparationErrorCode::WorkingSetLimit);
+			PF_CHECK(Tests, !IsAssetPreparationAdmissionTemporarilyUnavailable(
+				AssetPreparationErrorCode::RequestExceedsWorkingSet));
+			auto PermanentlyTooLarge = Service.Request(Identity("single-request-too-large"),
+				AssetPreparationPriority::Normal, 11,
+				[](std::stop_token) { return std::expected<CpuPayload, AssetPreparationError>(Payload(1)); });
+			PF_CHECK(Tests, !PermanentlyTooLarge && PermanentlyTooLarge.error().Code ==
+				AssetPreparationErrorCode::RequestExceedsWorkingSet);
+			PF_CHECK(Tests, !TooMuchWorkingSet && IsAssetPreparationAdmissionTemporarilyUnavailable(
+				TooMuchWorkingSet.error().Code));
 			Gate.Release();
 			PF_CHECK(Tests, WaitForStatus(*Active, AssetPreparationStatus::CpuReady));
 			Service.Shutdown();
@@ -446,6 +455,51 @@ namespace
 		PF_CHECK(Tests, CallbackReturned.load());
 		PF_CHECK(Tests, Active->Poll().Status == AssetPreparationStatus::Cancelled);
 	}
+
+	void TestInteractiveAdmissionBackoffRecoversSameRequest(TestRunner& Tests)
+	{
+		AssetPreparationService Service({ .MaximumWorkers = 1, .MaximumOutstandingJobs = 1,
+			.MaximumSubscribers = 4, .MaximumReservedWorkingBytes = 8, .MaximumCompletedPayloadBytes = 8 });
+		ProcessorGate Gate;
+		auto Blocker = Service.Request(Identity("capacity-holder"), AssetPreparationPriority::Interactive, 1,
+			[&](std::stop_token) { Gate.EnterAndWait(); return std::expected<CpuPayload, AssetPreparationError>(Payload(1)); });
+		PF_CHECK(Tests, Blocker.has_value());
+		if (!Blocker) return;
+		PF_CHECK(Tests, Gate.WaitUntilEntered());
+
+		AssetPreparationAdmissionBackoff Backoff;
+		std::shared_ptr<const uint64_t> LastGood = std::make_shared<const uint64_t>(17);
+		std::shared_ptr<const uint64_t> Published;
+		auto Deferred = Service.Request(Identity("valid-graph-recipe"), AssetPreparationPriority::Interactive, 1,
+			[](std::stop_token) { return std::expected<CpuPayload, AssetPreparationError>(Payload(2)); });
+		PF_CHECK(Tests, !Deferred && Deferred.error().Code == AssetPreparationErrorCode::QueueFull &&
+			IsAssetPreparationAdmissionTemporarilyUnavailable(Deferred.error().Code));
+		if (!Deferred) Backoff.Defer(40);
+		PF_CHECK(Tests, Backoff.IsDeferred() && !Backoff.ShouldAttempt(40) && Backoff.ShouldAttempt(41) &&
+			LastGood && *LastGood == 17 && !Published);
+
+		Gate.Release();
+		PF_CHECK(Tests, WaitForStatus(*Blocker, AssetPreparationStatus::CpuReady));
+		Blocker->Cancel();
+		if (!Backoff.ShouldAttempt(40) && Backoff.ShouldAttempt(41))
+		{
+			auto Recovered = Service.Request(Identity("valid-graph-recipe"), AssetPreparationPriority::Interactive, 1,
+				[](std::stop_token) { return std::expected<CpuPayload, AssetPreparationError>(Payload(2)); });
+			PF_CHECK(Tests, Recovered.has_value());
+			if (Recovered)
+			{
+				AssetPreparationSnapshot Result;
+				PF_CHECK(Tests, WaitForStatus(*Recovered, AssetPreparationStatus::CpuReady, &Result));
+				if (Result.CpuPayload)
+					Published = std::make_shared<const uint64_t>(PayloadSize(Result.CpuPayload));
+				Recovered->Cancel();
+			}
+		}
+		PF_CHECK(Tests, Published && *Published == 2 && LastGood && *LastGood == 17 && Backoff.ShouldAttempt(41));
+		Backoff.Reset();
+		PF_CHECK(Tests, !Backoff.IsDeferred() && Backoff.ShouldAttempt(0));
+		Service.Shutdown();
+	}
 } // namespace
 
 void RunAssetPreparationServiceTests(TestRunner& Tests)
@@ -457,6 +511,7 @@ void RunAssetPreparationServiceTests(TestRunner& Tests)
 	TestQueuedPriorityPromotionDoesNotDuplicateWork(Tests);
 	TestExplicitFailureRetryAndExceptionRecovery(Tests);
 	TestAdmissionAndCompletedPayloadBounds(Tests);
+	TestInteractiveAdmissionBackoffRecoversSameRequest(Tests);
 	TestShutdownJoinsAndSuppressesLatePublication(Tests);
 	TestStopCallbackCanQueryStatsDuringShutdown(Tests);
 }

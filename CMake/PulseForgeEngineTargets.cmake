@@ -147,6 +147,7 @@ target_include_directories(PulseForgeAudioAssets PUBLIC PulseForge/Source/Public
 target_compile_definitions(PulseForgeAudioAssets PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(PulseForgeAudioAssets PUBLIC PulseForgeAssetCatalog PulseForgeAudio)
 add_library(PulseForgeAssetServices STATIC
+	PulseForge/Source/Private/Assets/BlueprintSource.cpp
 	PulseForge/Source/Private/Assets/MaterialAsset.cpp
 	PulseForge/Source/Private/Assets/MaterialAssetCache.cpp
 	PulseForge/Source/Private/Assets/MaterialAssetService.cpp
@@ -181,6 +182,7 @@ add_library(PulseForgeBlueprintRuntime STATIC
 )
 target_include_directories(PulseForgeBlueprintRuntime PUBLIC PulseForge/Source/Public)
 set_property(TARGET PulseForgeBlueprintRuntime PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
+target_link_libraries(PulseForgeAssetServices PUBLIC PulseForgeBlueprintRuntime)
 add_library(PulseForgeScripting STATIC
 	PulseForge/Source/Private/Scripting/ScriptEnvironment.cpp
 	PulseForge/Source/Private/Scripting/ScriptRuntime.cpp

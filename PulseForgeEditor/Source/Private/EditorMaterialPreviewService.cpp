@@ -112,6 +112,7 @@ namespace PulseForgeEditor
 		EditorMaterialPreviewPublication Publication;
 		EditorMaterialPreviewCompileState GraphCompileState;
 		PulseForge::AssetPreparationService::Subscription GraphCompileSubscription;
+		PulseForge::AssetPreparationAdmissionBackoff CompileAdmissionBackoff;
 		uint64_t LastTouchedFrame = 0;
 		bool Prepared = false;
 		bool RetryRequested = false;
@@ -437,6 +438,7 @@ namespace PulseForgeEditor
 			Preview->GraphCompiledCode.reset();
 			Preview->GraphCompileFingerprint = 0;
 			Preview->GraphCompileState.Reset();
+			Preview->CompileAdmissionBackoff.Reset();
 		}
 		else if (Preview->GraphCompileIdentity)
 			PollEditorMaterialPreviewCompile(Preview->GraphCompileSubscription, Preview->GraphCompileState,
@@ -450,71 +452,89 @@ namespace PulseForgeEditor
 		}
 		if (Draft.Graph)
 		{
+			auto QueueCompile = [&]
+			{
+				Preview->Error = "Compiling the current material graph; the last complete preview is retained.";
+				auto Graph = *Draft.Graph;
+				const auto CapturedToolchainIdentity = ActiveToolchainIdentity;
+				auto ArtifactStore = m_GraphArtifacts;
+				const std::string RequestRecipe = Preview->GraphCompileIdentity->RecipeFingerprint;
+				PulseForge::AssetPreparationRequestIdentity RequestIdentity =
+					MakeEditorMaterialPreviewCompileRequestIdentity(Preview->Project, m_AssetRevision, RequestRecipe);
+				auto Requested = m_ToolchainPreparation.Request(std::move(RequestIdentity),
+					PulseForge::AssetPreparationPriority::Interactive, 96ull * 1024ull * 1024ull,
+					[Graph = std::move(Graph), CompileFingerprint, CapturedToolchainIdentity, ArtifactStore]
+					(std::stop_token Stop) -> std::expected<PulseForge::AssetPreparationService::CpuPayload,
+						PulseForge::AssetPreparationError>
+				{
+					try
+					{
+						PulseForge::MaterialGraphCompileRequest Request;
+						Request.Source = Graph;
+						Request.CompilerExecutable = CapturedToolchainIdentity->Configuration.CompilerExecutable;
+						Request.ToolchainFingerprint = CapturedToolchainIdentity->Fingerprint;
+						Request.Timeout = std::chrono::minutes(2);
+						Request.MaximumOutputBytes = 64 * 1024 * 1024;
+						Request.Generation = CompileFingerprint;
+						Request.CancellationToken = Stop;
+						Request.ArtifactStore = ArtifactStore.get();
+						auto Result = PulseForge::MaterialGraphCompiler::Compile(Request);
+						if (!Result)
+						{
+							std::string Message = Result.error().Message;
+							if (!Result.error().Diagnostics.empty())
+								Message += " (" + Result.error().Diagnostics.front().Message + ")";
+							return std::unexpected(PulseForge::AssetPreparationError{
+								PulseForge::AssetPreparationErrorCode::ProcessingFailed, std::move(Message) });
+						}
+						if (!Result->Code)
+							return std::unexpected(PulseForge::AssetPreparationError{
+								PulseForge::AssetPreparationErrorCode::ProcessingFailed,
+								"Material graph compiler returned no immutable code payload." });
+						const size_t RetainedBytes = Result->Code->GetRetainedCapacityBytes();
+						return PulseForge::MakeAssetPreparationValue(std::move(Result->Code), RetainedBytes);
+					}
+					catch (const std::exception& Exception)
+					{
+						return std::unexpected(PulseForge::AssetPreparationError{
+							PulseForge::AssetPreparationErrorCode::ProcessingFailed, Exception.what() });
+					}
+				});
+				if (Requested)
+				{
+					Preview->GraphCompileSubscription = std::move(*Requested);
+					Preview->CompileAdmissionBackoff.Reset();
+				}
+				else if (PulseForge::IsAssetPreparationAdmissionTemporarilyUnavailable(Requested.error().Code))
+				{
+					Preview->CompileAdmissionBackoff.Defer(m_Frame);
+					Preview->Error = "Material compiler capacity is busy; the request will retry while the last complete preview remains available.";
+				}
+				else
+				{
+					(void)Preview->GraphCompileState.Complete(CompileFingerprint, false);
+					Preview->Error = "Could not queue material graph compilation: " + Requested.error().Message;
+				}
+			};
 			if (CompileFingerprint != Preview->GraphCompileFingerprint)
 			{
 				Preview->GraphCompileFingerprint = CompileFingerprint;
+				Preview->CompileAdmissionBackoff.Reset();
 				(void)Preview->GraphCompileState.Request(CompileFingerprint);
 				Preview->GraphCompiledCode = m_GraphCodeCache.Find(Preview->GraphCompileIdentity->RecipeFingerprint);
 				if (Preview->GraphCompiledCode)
 					(void)Preview->GraphCompileState.Complete(CompileFingerprint, true);
-				else
-				{
-					Preview->Error = "Compiling the current material graph; the last complete preview is retained.";
-					auto Graph = *Draft.Graph;
-					const auto CapturedToolchainIdentity = ActiveToolchainIdentity;
-					auto ArtifactStore = m_GraphArtifacts;
-					const std::string RequestRecipe = Preview->GraphCompileIdentity->RecipeFingerprint;
-					PulseForge::AssetPreparationRequestIdentity RequestIdentity =
-						MakeEditorMaterialPreviewCompileRequestIdentity(Preview->Project, m_AssetRevision, RequestRecipe);
-					auto Requested = m_ToolchainPreparation.Request(std::move(RequestIdentity),
-						PulseForge::AssetPreparationPriority::Interactive, 96ull * 1024ull * 1024ull,
-						[Graph = std::move(Graph), CompileFingerprint, CapturedToolchainIdentity, ArtifactStore]
-						(std::stop_token Stop) -> std::expected<PulseForge::AssetPreparationService::CpuPayload,
-							PulseForge::AssetPreparationError>
-					{
-						try
-						{
-							PulseForge::MaterialGraphCompileRequest Request;
-							Request.Source = Graph;
-							Request.CompilerExecutable = CapturedToolchainIdentity->Configuration.CompilerExecutable;
-							Request.ToolchainFingerprint = CapturedToolchainIdentity->Fingerprint;
-							Request.Timeout = std::chrono::minutes(2);
-							Request.MaximumOutputBytes = 64 * 1024 * 1024;
-							Request.Generation = CompileFingerprint;
-							Request.CancellationToken = Stop;
-							Request.ArtifactStore = ArtifactStore.get();
-							auto Result = PulseForge::MaterialGraphCompiler::Compile(Request);
-							if (!Result)
-							{
-								std::string Message = Result.error().Message;
-							if (!Result.error().Diagnostics.empty()) Message += " (" + Result.error().Diagnostics.front().Message + ")";
-							return std::unexpected(PulseForge::AssetPreparationError{
-								PulseForge::AssetPreparationErrorCode::ProcessingFailed, std::move(Message) });
-							}
-							if (!Result->Code)
-								return std::unexpected(PulseForge::AssetPreparationError{
-									PulseForge::AssetPreparationErrorCode::ProcessingFailed,
-									"Material graph compiler returned no immutable code payload." });
-							const size_t RetainedBytes = Result->Code->GetRetainedCapacityBytes();
-							return PulseForge::MakeAssetPreparationValue(std::move(Result->Code), RetainedBytes);
-						}
-						catch (const std::exception& Exception)
-						{
-							return std::unexpected(PulseForge::AssetPreparationError{
-								PulseForge::AssetPreparationErrorCode::ProcessingFailed, Exception.what() });
-						}
-						});
-					if (Requested)
-						Preview->GraphCompileSubscription = std::move(*Requested);
-					else
-					{
-						(void)Preview->GraphCompileState.Complete(CompileFingerprint, false);
-						Preview->Error = "Could not queue material graph compilation: " + Requested.error().Message;
-					}
-				}
 			}
-			else if (Preview->GraphCompileState.IsPending(CompileFingerprint))
-				Preview->Error = "Compiling the current material graph; the last complete preview is retained.";
+			if (!Preview->GraphCompiledCode && Preview->GraphCompileState.IsPending(CompileFingerprint))
+			{
+				if (Preview->GraphCompileSubscription)
+					Preview->Error = "Compiling the current material graph; the last complete preview is retained.";
+				else if (Preview->CompileAdmissionBackoff.ShouldAttempt(m_Frame))
+					QueueCompile();
+				else
+					Preview->Error = "Material compiler capacity is busy; the request will retry while the last complete preview remains available.";
+				if (Preview->CompileAdmissionBackoff.IsDeferred()) return;
+			}
 			if (Preview->GraphCompileState.IsPending(CompileFingerprint) || Preview->GraphCompileState.HasFailed(CompileFingerprint) ||
 				!Preview->GraphCompileState.IsCurrent(CompileFingerprint) || !Preview->GraphCompiledCode) return;
 			if (Preview->DraftFingerprint != Fingerprint)
