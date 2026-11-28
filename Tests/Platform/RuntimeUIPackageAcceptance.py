@@ -314,6 +314,9 @@ def main() -> int:
     parser.add_argument("--template-descriptor", type=Path)
     parser.add_argument("--source-project", type=Path)
     parser.add_argument("--scenario", choices=("runtime-ui", "g29"), default="runtime-ui")
+    parser.add_argument("--configuration", choices=("Debug", "Release"), default="Debug")
+    parser.add_argument("--default-output", action="store_true",
+                        help="exercise the editor's per-user default export destination")
     parser.add_argument("--timeout-seconds", type=int, default=240)
     args = parser.parse_args()
 
@@ -361,6 +364,8 @@ def main() -> int:
 
     if not all((args.export, args.template_root, args.template_descriptor, args.source_project)):
         parser.error("--export, --template-root, --template-descriptor, and --source-project are required")
+    if args.default_output and (os.name != "nt" or args.scenario != "g29"):
+        parser.error("--default-output is the Windows G29 export regression")
 
     for path in (args.export, args.template_root, args.template_descriptor, args.source_project):
         if not path.exists():
@@ -387,7 +392,7 @@ def main() -> int:
             "displayName": "G29 Reference Game Package Acceptance" if is_g29 else "G18 Runtime UI Package Acceptance",
             "targetPlatform": target_platform,
             "architecture": architecture,
-            "configuration": "Debug",
+            "configuration": args.configuration,
             "renderer": "Vulkan",
             "startupScene": project["startScene"],
             # Runtime Lua chooses the gameplay scene by stable asset ID, so the package
@@ -398,17 +403,52 @@ def main() -> int:
         }
         profile_path = root / f"{prefix} Acceptance.pfbuildprofile"
         profile_path.write_text(json.dumps(profile, indent=2) + "\n", encoding="utf-8")
-        staging_package = root / "Export Staging"
         unrelated_cwd = root / "Unrelated Working Directory Ω"
         unrelated_cwd.mkdir()
-        export_output = run([
+        export_command = [
             str(args.export.resolve()), "--profile", str(profile_path), "--project", str(project_file),
             "--template-root", str(args.template_root.resolve()), "--template-descriptor",
-            str(args.template_descriptor.resolve()), "--output", str(staging_package),
-        ], unrelated_cwd, args.timeout_seconds)
+            str(args.template_descriptor.resolve()),
+        ]
+        export_environment = os.environ.copy()
+        if args.default_output:
+            user_data_root = root / "User Data Ω"
+            user_data_root.mkdir()
+            export_environment["PULSEFORGE_USER_DATA_DIR"] = str(user_data_root)
+            staging_package = (user_data_root / "PulseForge" / "Exports" / project["projectId"] /
+                               profile["profileId"] / profile["defaultOutputPath"])
+            print(f"G29_DEFAULT_OUTPUT_PATH_CHARS={len(str(staging_package))}; "
+                  f"user_data={user_data_root}; output_override=absent")
+        else:
+            staging_package = root / "Export Staging"
+            export_command.extend(["--output", str(staging_package)])
+        export_output = run(export_command, unrelated_cwd, args.timeout_seconds, environment=export_environment)
         print(export_output)
         if not staging_package.is_dir():
             raise RuntimeError("export command returned success without producing a package")
+        if args.default_output:
+            if not (staging_package / ".pf-export-inventory.json").is_file():
+                raise RuntimeError("default-output export did not publish its package inventory")
+            if (staging_package / ".pf-cook").exists() or any(staging_package.rglob(".pf-cook-lock")):
+                raise RuntimeError("default-output export retained owned cook staging or its lock")
+            for pattern in (".pf-export-candidate-*", ".pf-export-backup-*"):
+                if list(staging_package.parent.glob(pattern)):
+                    raise RuntimeError(f"default-output export retained owned transaction paths: {pattern}")
+            journal = staging_package.parent / f".{staging_package.name}.pf-export-recovery.json"
+            if journal.exists():
+                raise RuntimeError("default-output export retained its completed recovery journal")
+            lock_path = staging_package.parent / f".{staging_package.name}.pf-export-lock"
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                                             ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+            kernel32.CreateFileW.restype = ctypes.c_void_p
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            lock_handle = kernel32.CreateFileW(str(lock_path), 0xC0000000, 0, None, 3, 0x80, None)
+            if lock_handle == ctypes.c_void_p(-1).value:
+                raise RuntimeError(f"default-output export did not release the exclusive export lock: "
+                                   f"Win32 error {ctypes.get_last_error()}")
+            kernel32.CloseHandle(lock_handle)
+            print("G29_DEFAULT_OUTPUT_LONG_PATH=PASS; cook staging removed; export lock released")
 
         package_name = "Relocated Read-only Package Ω.app" if sys.platform == "darwin" else "Relocated Read-only Package Ω"
         package = root / package_name

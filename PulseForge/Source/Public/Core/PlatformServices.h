@@ -16,6 +16,8 @@ namespace PulseForge::Platform
 	[[nodiscard]] PathResult GetExecutablePath();
 	[[nodiscard]] PathResult GetResourceDirectory();
 	[[nodiscard]] PathResult GetUserDataDirectory();
+	[[nodiscard]] std::filesystem::path MakePathLongPathCompatible(const std::filesystem::path& Path);
+	[[nodiscard]] std::filesystem::path MakePathDisplayable(const std::filesystem::path& Path);
 	[[nodiscard]] std::expected<void, PathError> ReplaceFileAtomically(
 		const std::filesystem::path& TemporaryPath,
 		const std::filesystem::path& DestinationPath);

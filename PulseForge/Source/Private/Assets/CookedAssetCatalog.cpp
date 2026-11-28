@@ -1,6 +1,7 @@
 #include "Assets/CookedAssetCatalog.h"
 
 #include "Assets/AssetTypes.h"
+#include "Core/PlatformServices.h"
 #include "Scene/UUID.h"
 
 #include <nlohmann/json.hpp>
@@ -52,6 +53,21 @@ namespace PulseForge
 		constexpr std::string_view Format = "PulseForgeCookManifest";
 		constexpr std::string_view DigestID = "xxh3-128-v0.8.2/pf-cooked-payload-v1";
 		constexpr uint64_t MaximumCatalogPayloadBytes = 8ull * 1024ull * 1024ull * 1024ull;
+
+		std::filesystem::path PathForIo(const std::filesystem::path& Path, size_t ReservedPathCharacters = 0)
+		{
+			std::filesystem::path Preferred = Path;
+			Preferred.make_preferred();
+#if defined(_WIN32)
+			const std::wstring Native = Preferred.native();
+			if (Native.starts_with(L"\\\\?\\") || Native.starts_with(L"\\\\.\\") ||
+				(Preferred.is_absolute() && Native.size() + ReservedPathCharacters >= 260))
+				return Platform::MakePathLongPathCompatible(Preferred);
+#else
+			(void)ReservedPathCharacters;
+#endif
+			return Preferred;
+		}
 
 		bool IsStableSkeletalProductKey(std::string_view Key) noexcept
 		{
@@ -163,7 +179,7 @@ namespace PulseForge
 		{
 			if (std::filesystem::is_symlink(Status)) return true;
 #if defined(_WIN32)
-			const DWORD Attributes = GetFileAttributesW(Path.c_str());
+			const DWORD Attributes = GetFileAttributesW(PathForIo(Path).c_str());
 			return Attributes != INVALID_FILE_ATTRIBUTES && (Attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 #else
 			(void)Path;
@@ -173,7 +189,7 @@ namespace PulseForge
 
 		bool IsLinked(const std::filesystem::path& Path, std::error_code& Error)
 		{
-			const auto Status = std::filesystem::symlink_status(Path, Error);
+			const auto Status = std::filesystem::symlink_status(PathForIo(Path), Error);
 			if (Error) return false;
 			return IsLinkedStatus(Path, Status);
 		}
@@ -184,7 +200,7 @@ namespace PulseForge
 			for (const auto& Component : Path)
 			{
 				Current /= Component;
-				const auto Status = std::filesystem::symlink_status(Current, Error);
+				const auto Status = std::filesystem::symlink_status(PathForIo(Current), Error);
 				if (Error == std::errc::no_such_file_or_directory)
 				{
 					Error.clear();
@@ -410,7 +426,7 @@ namespace PulseForge
 	{
 		std::error_code Error;
 		const std::filesystem::path AbsoluteRoot = std::filesystem::absolute(ContentRoot, Error).lexically_normal();
-		if (Error || !std::filesystem::is_directory(AbsoluteRoot, Error) || Error)
+		if (Error || !std::filesystem::is_directory(PathForIo(AbsoluteRoot, 1100), Error) || Error)
 			return std::unexpected(MakeError(CookedAssetCatalogErrorCode::InvalidRoot, ContentRoot, "Cooked content root must be an existing directory"));
 		if (HasLinkedComponent(AbsoluteRoot, Error) || Error)
 			return std::unexpected(MakeError(CookedAssetCatalogErrorCode::InvalidRoot, AbsoluteRoot, "Cooked content root traverses a linked or unobservable path"));
@@ -420,11 +436,12 @@ namespace PulseForge
 		const std::filesystem::path ManifestPath = AbsoluteRoot / ManifestFileName;
 		if (IsLinked(ManifestPath, Error) || Error)
 			return std::unexpected(MakeError(CookedAssetCatalogErrorCode::InvalidRoot, ManifestPath, "Cook manifest is linked or cannot be inspected"));
-		const uintmax_t ManifestBytes = std::filesystem::file_size(ManifestPath, Error);
+		const std::filesystem::path IoManifestPath = PathForIo(ManifestPath);
+		const uintmax_t ManifestBytes = std::filesystem::file_size(IoManifestPath, Error);
 		if (Error || ManifestBytes > MaximumManifestBytes)
 			return std::unexpected(MakeError(Error ? CookedAssetCatalogErrorCode::ManifestReadFailed : CookedAssetCatalogErrorCode::ManifestTooLarge,
 				ManifestPath, Error ? "Could not stat cook manifest: " + Error.message() : "Cook manifest exceeds its 16 MiB limit"));
-		std::ifstream Input(ManifestPath, std::ios::binary);
+		std::ifstream Input(IoManifestPath, std::ios::binary);
 		if (!Input) return std::unexpected(MakeError(CookedAssetCatalogErrorCode::ManifestReadFailed, ManifestPath, "Could not open cook manifest"));
 		std::string Data(static_cast<size_t>(ManifestBytes), '\0');
 		Input.read(Data.data(), static_cast<std::streamsize>(Data.size()));
@@ -610,10 +627,10 @@ namespace PulseForge
 				const std::filesystem::path PayloadPath = AbsoluteRoot / std::filesystem::u8path(Entry.RelativePayloadPath);
 				if (HasLinkedComponent(PayloadPath, Error) || Error)
 					return std::unexpected(MakeError(CookedAssetCatalogErrorCode::UnsafePayloadPath, PayloadPath, "Payload path is linked or cannot be inspected", Entry.Asset));
-				const auto Status = std::filesystem::status(PayloadPath, Error);
+				const auto Status = std::filesystem::status(PathForIo(PayloadPath), Error);
 				if (Error || !std::filesystem::is_regular_file(Status))
 					return std::unexpected(MakeError(CookedAssetCatalogErrorCode::MissingPayload, PayloadPath, "Cooked payload is missing or not a regular file", Entry.Asset));
-				const uintmax_t ActualBytes = std::filesystem::file_size(PayloadPath, Error);
+				const uintmax_t ActualBytes = std::filesystem::file_size(PathForIo(PayloadPath), Error);
 				if (Error || ActualBytes != Entry.PayloadBytes)
 					return std::unexpected(MakeError(CookedAssetCatalogErrorCode::PayloadReadFailed, PayloadPath, "Cooked payload length differs from the manifest", Entry.Asset));
 			}
@@ -657,11 +674,12 @@ namespace PulseForge
 		std::error_code Error;
 		if (HasLinkedComponent(Path, Error) || Error)
 			return std::unexpected(MakeError(CookedAssetCatalogErrorCode::UnsafePayloadPath, Path, "Cooked payload path is linked or cannot be inspected", Entry.Asset));
-		const uintmax_t Bytes = std::filesystem::file_size(Path, Error);
+		const std::filesystem::path IoPath = PathForIo(Path);
+		const uintmax_t Bytes = std::filesystem::file_size(IoPath, Error);
 		if (Error || Bytes != Owned->PayloadBytes || Bytes > MaximumPayloadBytes || Bytes > std::numeric_limits<size_t>::max() ||
 			Bytes > static_cast<uintmax_t>(std::numeric_limits<std::streamsize>::max()))
 			return std::unexpected(MakeError(CookedAssetCatalogErrorCode::PayloadTooLarge, Path, "Cooked payload length is unavailable, changed or exceeds limits", Entry.Asset));
-		std::ifstream Input(Path, std::ios::binary);
+		std::ifstream Input(IoPath, std::ios::binary);
 		if (!Input) return std::unexpected(MakeError(CookedAssetCatalogErrorCode::PayloadReadFailed, Path, "Could not open cooked payload", Entry.Asset));
 		std::vector<std::byte> Payload(static_cast<size_t>(Bytes));
 		Input.read(reinterpret_cast<char*>(Payload.data()), static_cast<std::streamsize>(Payload.size()));

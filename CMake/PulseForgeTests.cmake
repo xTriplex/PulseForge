@@ -599,6 +599,15 @@ if(BUILD_TESTING)
 			set_tests_properties(PulseForge.G29ReferenceGame.ExportedPackageInteraction
 				PROPERTIES RUN_SERIAL TRUE TIMEOUT 360 CONFIGURATIONS Debug)
 			if(WIN32)
+				add_test(NAME PulseForge.G29ReferenceGame.DefaultOutputLongPathInteraction
+					COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Tests/Platform/RuntimeUIPackageAcceptance.py"
+						--scenario g29 --default-output --configuration "$<CONFIG>"
+						--export "$<TARGET_FILE:PulseForgeExport>"
+						--template-root "${PF_COOKED_PLAYER_TEMPLATE_ROOT}"
+						--template-descriptor "$<TARGET_FILE_DIR:PulseForgeCookedGame>/PulseForgePlayerTemplate.json"
+						--source-project "${CMAKE_CURRENT_SOURCE_DIR}/Samples/G29ReferenceGame/G29ReferenceGame.pfproj")
+				set_tests_properties(PulseForge.G29ReferenceGame.DefaultOutputLongPathInteraction
+					PROPERTIES RUN_SERIAL TRUE TIMEOUT 360)
 				add_test(NAME PulseForge.RuntimeUI.ExportedPackageInteraction
 					COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Tests/Platform/RuntimeUIPackageAcceptance.py"
 					--export "$<TARGET_FILE:PulseForgeExport>"

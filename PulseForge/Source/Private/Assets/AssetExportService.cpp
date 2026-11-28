@@ -87,13 +87,29 @@ namespace PulseForge
 			std::string TemplateEntrypoint;
 		};
 
+		std::filesystem::path PathForIo(const std::filesystem::path& Path, size_t ReservedPathCharacters = 0)
+		{
+			std::filesystem::path Preferred = Path;
+			Preferred.make_preferred();
+#if defined(_WIN32)
+			const std::wstring Native = Preferred.native();
+			const bool IsExtended = Native.starts_with(L"\\\\?\\") || Native.starts_with(L"\\\\.\\");
+			if (IsExtended || (Preferred.is_absolute() && Native.size() + ReservedPathCharacters >= MAX_PATH))
+				return Platform::MakePathLongPathCompatible(Preferred);
+#else
+			(void)ReservedPathCharacters;
+#endif
+			return Preferred;
+		}
+
 		class ExportProcessLock final
 		{
 		public:
 			explicit ExportProcessLock(const std::filesystem::path& Path)
 			{
 #if defined(_WIN32)
-				m_Handle = CreateFileW(Path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+				const std::filesystem::path IoPath = PathForIo(Path);
+				m_Handle = CreateFileW(IoPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
 					FILE_ATTRIBUTE_NORMAL, nullptr);
 				m_Acquired = m_Handle != INVALID_HANDLE_VALUE;
 #else
@@ -129,22 +145,24 @@ namespace PulseForge
 
 		AssetExportError MakeError(AssetExportErrorCode Code, std::string Message, std::filesystem::path Path = {})
 		{
-			return { Code, std::move(Path), std::move(Message) };
+			return { Code, Platform::MakePathDisplayable(Path), std::move(Message) };
 		}
 
 		std::string PathUtf8(const std::filesystem::path& Path)
 		{
-			const auto Value = Path.u8string();
+			const auto Value = Platform::MakePathDisplayable(Path).u8string();
 			return { reinterpret_cast<const char*>(Value.data()), Value.size() };
 		}
 
 		std::expected<std::filesystem::path, AssetExportError> Absolute(const std::filesystem::path& Path)
 		{
 			std::error_code Error;
-			auto Result = std::filesystem::absolute(Path, Error);
+			auto Result = Path.is_absolute() ? Path : std::filesystem::absolute(Path, Error);
 			if (Error) return std::unexpected(MakeError(AssetExportErrorCode::InvalidRequest,
 				"Could not resolve path: " + Error.message(), Path));
-			return Result.lexically_normal();
+			Result = Result.lexically_normal();
+			Result.make_preferred();
+			return Result;
 		}
 
 		bool FilesystemComponentEqual(std::string_view First, std::string_view Second, bool CaseSensitive);
@@ -285,7 +303,7 @@ namespace PulseForge
 			const std::filesystem::path& First, const std::filesystem::path& Second)
 		{
 			std::error_code Error;
-			const bool Equivalent = std::filesystem::equivalent(First, Second, Error);
+			const bool Equivalent = std::filesystem::equivalent(PathForIo(First), PathForIo(Second), Error);
 			if (Error == std::errc::no_such_file_or_directory || Error == std::errc::not_a_directory) return false;
 			if (Error) return std::unexpected(MakeError(AssetExportErrorCode::PublicationFailed,
 				"Could not compare existing package paths: " + Error.message(), First));
@@ -314,7 +332,7 @@ namespace PulseForge
 				if (ExistingTree.contains("F:" + Prefix) || ExistingTree.contains("D:" + Prefix)) continue;
 				const auto PrefixPath = Output / std::filesystem::u8path(Prefix);
 				std::error_code Error;
-				const auto PrefixStatus = std::filesystem::symlink_status(PrefixPath, Error);
+				const auto PrefixStatus = std::filesystem::symlink_status(PathForIo(PrefixPath), Error);
 				if (Error == std::errc::no_such_file_or_directory) continue;
 				if (Error) return std::unexpected(MakeError(AssetExportErrorCode::PublicationFailed,
 					"Could not inspect a filesystem-equivalent package path: " + Error.message(), PrefixPath));
@@ -413,7 +431,7 @@ namespace PulseForge
 			for (const auto& Part : Path)
 			{
 				Current /= Part;
-				auto Status = std::filesystem::symlink_status(Current, Error);
+				auto Status = std::filesystem::symlink_status(PathForIo(Current), Error);
 				if (Error == std::errc::no_such_file_or_directory) { Error.clear(); continue; }
 				if (Error) return std::unexpected(MakeError(AssetExportErrorCode::InvalidRequest,
 					"Could not inspect path component: " + Error.message(), Current));
@@ -431,7 +449,7 @@ namespace PulseForge
 			while (!ProbeParent.empty())
 			{
 				std::error_code Error;
-				const auto Status = std::filesystem::symlink_status(ProbeParent, Error);
+				const auto Status = std::filesystem::symlink_status(PathForIo(ProbeParent), Error);
 				if (Error == std::errc::no_such_file_or_directory)
 				{
 					if (ProbeParent == ProbeParent.root_path()) break;
@@ -460,7 +478,9 @@ namespace PulseForge
 				const auto ProbePath = ProbeParent / std::filesystem::u8path(Name);
 			const auto AliasPath = ProbeParent / std::filesystem::u8path(AliasName);
 #if defined(_WIN32)
-				HANDLE ProbeHandle = CreateFileW(ProbePath.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
+				const auto IoProbePath = PathForIo(ProbePath);
+				const auto IoAliasPath = PathForIo(AliasPath);
+				HANDLE ProbeHandle = CreateFileW(IoProbePath.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
 					FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, nullptr);
 				if (ProbeHandle == INVALID_HANDLE_VALUE)
 				{
@@ -471,7 +491,7 @@ namespace PulseForge
 						"Could not create an exclusive filesystem case-sensitivity probe: " + Error.message(), ProbePath));
 				}
 
-				const auto Cleanup = [&ProbeHandle, &ProbePath]() -> std::expected<void, AssetExportError>
+				const auto Cleanup = [&ProbeHandle, &ProbePath, &IoProbePath]() -> std::expected<void, AssetExportError>
 				{
 					FILE_DISPOSITION_INFO Disposition{};
 					Disposition.DeleteFile = TRUE;
@@ -491,7 +511,7 @@ namespace PulseForge
 							"Could not close the filesystem case-sensitivity probe: " + Error.message(), ProbePath));
 					}
 					ProbeHandle = INVALID_HANDLE_VALUE;
-					if (GetFileAttributesW(ProbePath.c_str()) != INVALID_FILE_ATTRIBUTES)
+					if (GetFileAttributesW(IoProbePath.c_str()) != INVALID_FILE_ATTRIBUTES)
 						return std::unexpected(MakeError(AssetExportErrorCode::InvalidRequest,
 							"The filesystem case-sensitivity probe still exists after cleanup", ProbePath));
 					const DWORD Code = GetLastError();
@@ -505,7 +525,7 @@ namespace PulseForge
 				};
 
 				bool CaseSensitive = false;
-				HANDLE AliasHandle = CreateFileW(AliasPath.c_str(), FILE_READ_ATTRIBUTES,
+				HANDLE AliasHandle = CreateFileW(IoAliasPath.c_str(), FILE_READ_ATTRIBUTES,
 					FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
 					FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
 				if (AliasHandle == INVALID_HANDLE_VALUE)
@@ -622,12 +642,13 @@ namespace PulseForge
 
 		std::expected<std::vector<std::byte>, AssetExportError> ReadFile(const std::filesystem::path& Path, uint64_t Limit)
 		{
+			const std::filesystem::path IoPath = PathForIo(Path);
 			std::error_code Error;
-			const uintmax_t Size = std::filesystem::file_size(Path, Error);
+			const uintmax_t Size = std::filesystem::file_size(IoPath, Error);
 			if (Error || Size > Limit || Size > static_cast<uintmax_t>((std::numeric_limits<size_t>::max)()))
 				return std::unexpected(MakeError(AssetExportErrorCode::VerificationFailed,
 					Error ? "Could not inspect file: " + Error.message() : "File exceeds the export size limit", Path));
-			std::ifstream Input(Path, std::ios::binary);
+			std::ifstream Input(IoPath, std::ios::binary);
 			if (!Input) return std::unexpected(MakeError(AssetExportErrorCode::VerificationFailed, "Could not open file", Path));
 			std::vector<std::byte> Bytes(static_cast<size_t>(Size));
 			if (!Bytes.empty()) Input.read(reinterpret_cast<char*>(Bytes.data()), static_cast<std::streamsize>(Bytes.size()));
@@ -640,14 +661,15 @@ namespace PulseForge
 		{
 			if (CancellationToken.stop_requested())
 				return std::unexpected(MakeError(AssetExportErrorCode::Cancelled, "Export was cancelled before fingerprinting a package file", Path));
+			const std::filesystem::path IoPath = PathForIo(Path);
 			std::error_code Error;
-			const uintmax_t Size = std::filesystem::file_size(Path, Error);
+			const uintmax_t Size = std::filesystem::file_size(IoPath, Error);
 			if (Error || Size > MaximumExportFileBytes ||
 				Size > static_cast<uintmax_t>((std::numeric_limits<std::streamsize>::max)()))
 				return std::unexpected(MakeError(AssetExportErrorCode::VerificationFailed,
 					Error ? "Could not inspect file for export fingerprinting: " + Error.message()
 						: "File exceeds the export size limit", Path));
-			std::ifstream Input(Path, std::ios::binary);
+			std::ifstream Input(IoPath, std::ios::binary);
 			if (!Input) return std::unexpected(MakeError(AssetExportErrorCode::VerificationFailed,
 				"Could not open file for export fingerprinting", Path));
 			AssetFingerprintBuilder Builder("PulseForge.AssetInputBytes.v1");
@@ -671,7 +693,7 @@ namespace PulseForge
 				return std::unexpected(MakeError(AssetExportErrorCode::Cancelled,
 					"Export was cancelled after fingerprinting a package file", Path));
 			Error.clear();
-			const uintmax_t FinalSize = std::filesystem::file_size(Path, Error);
+			const uintmax_t FinalSize = std::filesystem::file_size(IoPath, Error);
 			if (Error || FinalSize != Size)
 				return std::unexpected(MakeError(AssetExportErrorCode::VerificationFailed,
 					"File size changed while export fingerprinting was in progress", Path));
@@ -684,18 +706,20 @@ namespace PulseForge
 			if (CancellationToken.stop_requested())
 				return std::unexpected(MakeError(AssetExportErrorCode::Cancelled,
 					"Export was cancelled before copying a package file", Source));
+			const std::filesystem::path IoSource = PathForIo(Source);
+			const std::filesystem::path IoDestination = PathForIo(Destination);
 			std::error_code Error;
-			std::filesystem::create_directories(Destination.parent_path(), Error);
+			std::filesystem::create_directories(PathForIo(Destination.parent_path(), 160), Error);
 			if (Error) return std::unexpected(MakeError(AssetExportErrorCode::StageFailed,
 				"Could not create package directory: " + Error.message(), Destination.parent_path()));
-			if (!std::filesystem::copy_file(Source, Destination, std::filesystem::copy_options::overwrite_existing, Error))
+			if (!std::filesystem::copy_file(IoSource, IoDestination, std::filesystem::copy_options::overwrite_existing, Error))
 				return std::unexpected(MakeError(AssetExportErrorCode::StageFailed,
 					"Could not copy runtime file: " + Error.message(), Source));
 #if !defined(_WIN32)
-			const auto SourceStatus = std::filesystem::status(Source, Error);
+			const auto SourceStatus = std::filesystem::status(IoSource, Error);
 			if (Error) return std::unexpected(MakeError(AssetExportErrorCode::StageFailed,
 				"Could not read runtime file permissions: " + Error.message(), Source));
-			std::filesystem::permissions(Destination, SourceStatus.permissions(), std::filesystem::perm_options::replace, Error);
+			std::filesystem::permissions(IoDestination, SourceStatus.permissions(), std::filesystem::perm_options::replace, Error);
 			if (Error) return std::unexpected(MakeError(AssetExportErrorCode::StageFailed,
 				"Could not preserve runtime file permissions: " + Error.message(), Destination));
 #endif
@@ -707,7 +731,8 @@ namespace PulseForge
 		{
 			std::vector<std::string> Files;
 			std::error_code Error;
-			std::filesystem::recursive_directory_iterator It(Root, std::filesystem::directory_options::none, Error), End;
+			std::filesystem::recursive_directory_iterator It(
+				PathForIo(Root, 160), std::filesystem::directory_options::none, Error), End;
 			if (Error) return std::unexpected(MakeError(AssetExportErrorCode::VerificationFailed,
 				"Could not start package enumeration: " + Error.message(), Root));
 			while (It != End)
@@ -715,16 +740,16 @@ namespace PulseForge
 				if (CancellationToken.stop_requested())
 					return std::unexpected(MakeError(AssetExportErrorCode::Cancelled,
 						"Export was cancelled while enumerating package files", Root));
-				const auto EntryPath = It->path();
-				const auto Status = It->symlink_status(Error);
+				const auto EntryPath = Platform::MakePathDisplayable(It->path());
+				const auto Status = std::filesystem::symlink_status(PathForIo(EntryPath), Error);
 				if (Error || std::filesystem::is_symlink(Status))
 					return std::unexpected(MakeError(AssetExportErrorCode::VerificationFailed,
 						"Package contains an unreadable or linked entry: " + Error.message(), EntryPath));
 				if (std::filesystem::is_regular_file(Status))
 				{
-					auto Relative = std::filesystem::relative(EntryPath, Root, Error);
-					if (Error) return std::unexpected(MakeError(AssetExportErrorCode::VerificationFailed,
-						"Could not form package-relative path: " + Error.message(), EntryPath));
+					auto Relative = EntryPath.lexically_relative(Root);
+					if (Relative.empty()) return std::unexpected(MakeError(AssetExportErrorCode::VerificationFailed,
+						"Could not form package-relative path", EntryPath));
 					const auto U8 = Relative.generic_u8string();
 					std::string Name(reinterpret_cast<const char*>(U8.data()), U8.size());
 					if (!IsSafeRelative(Name)) return std::unexpected(MakeError(AssetExportErrorCode::VerificationFailed,
@@ -746,7 +771,8 @@ namespace PulseForge
 		{
 			std::map<std::string, std::string> Result;
 			std::error_code Error;
-			std::filesystem::recursive_directory_iterator It(Root, std::filesystem::directory_options::none, Error), End;
+			std::filesystem::recursive_directory_iterator It(
+				PathForIo(Root, 160), std::filesystem::directory_options::none, Error), End;
 			if (Error) return std::unexpected(MakeError(AssetExportErrorCode::VerificationFailed,
 				"Could not start export tree enumeration: " + Error.message(), Root));
 			while (It != End)
@@ -754,15 +780,15 @@ namespace PulseForge
 				if (CancellationToken.stop_requested())
 					return std::unexpected(MakeError(AssetExportErrorCode::Cancelled,
 						"Export was cancelled while validating a package tree", Root));
-				const auto EntryPath = It->path();
-				const auto Status = It->symlink_status(Error);
+				const auto EntryPath = Platform::MakePathDisplayable(It->path());
+				const auto Status = std::filesystem::symlink_status(PathForIo(EntryPath), Error);
 				if (Error || std::filesystem::is_symlink(Status) ||
 					(!std::filesystem::is_directory(Status) && !std::filesystem::is_regular_file(Status)))
 					return std::unexpected(MakeError(AssetExportErrorCode::VerificationFailed,
 						"Export tree contains an unreadable, linked, or unsupported filesystem object: " + Error.message(), EntryPath));
-				auto Relative = std::filesystem::relative(EntryPath, Root, Error);
-				if (Error) return std::unexpected(MakeError(AssetExportErrorCode::VerificationFailed,
-					"Could not form export-relative path: " + Error.message(), EntryPath));
+				auto Relative = EntryPath.lexically_relative(Root);
+				if (Relative.empty()) return std::unexpected(MakeError(AssetExportErrorCode::VerificationFailed,
+					"Could not form export-relative path", EntryPath));
 				const auto U8 = Relative.generic_u8string();
 				const std::string Name(reinterpret_cast<const char*>(U8.data()), U8.size());
 				if (!IsSafeRelative(Name)) return std::unexpected(MakeError(AssetExportErrorCode::VerificationFailed,
@@ -825,7 +851,7 @@ namespace PulseForge
 			if (auto Replaced = Platform::ReplaceFileAtomically(Temporary, JournalPath); !Replaced)
 			{
 				std::error_code Error;
-				std::filesystem::remove(Temporary, Error);
+				std::filesystem::remove(PathForIo(Temporary), Error);
 				return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired,
 					"Could not atomically publish export recovery record: " + Replaced.error().Message, JournalPath));
 			}
@@ -861,10 +887,10 @@ namespace PulseForge
 				ExportRecoveryRecord Record;
 				Record.OperationID = Value.at("operationId").get<std::string>();
 				Record.ProjectID = Value.at("projectId").get<std::string>();
-				Record.ProjectRoot = std::filesystem::u8path(Value.at("projectRoot").get<std::string>());
-				Record.Output = std::filesystem::u8path(Value.at("output").get<std::string>());
-				Record.Candidate = std::filesystem::u8path(Value.at("candidate").get<std::string>());
-				Record.Backup = std::filesystem::u8path(Value.at("backup").get<std::string>());
+				Record.ProjectRoot = std::filesystem::u8path(Value.at("projectRoot").get<std::string>()).lexically_normal();
+				Record.Output = std::filesystem::u8path(Value.at("output").get<std::string>()).lexically_normal();
+				Record.Candidate = std::filesystem::u8path(Value.at("candidate").get<std::string>()).lexically_normal();
+				Record.Backup = std::filesystem::u8path(Value.at("backup").get<std::string>()).lexically_normal();
 				Record.HadPreviousOutput = Value.at("hadPreviousOutput").get<bool>();
 				Record.State = Value.at("state").get<std::string>();
 				const auto ReadTree = [&Value, &JournalPath](const char* Name,
@@ -920,7 +946,12 @@ namespace PulseForge
 
 		std::expected<void, AssetExportError> WriteText(const std::filesystem::path& Path, std::string_view Text)
 		{
-			std::ofstream Output(Path, std::ios::binary | std::ios::trunc);
+			const std::filesystem::path IoPath = PathForIo(Path);
+			std::error_code CreateError;
+			std::filesystem::create_directories(PathForIo(Path.parent_path(), 160), CreateError);
+			if (CreateError) return std::unexpected(MakeError(AssetExportErrorCode::StageFailed,
+				"Could not create package metadata directory: " + CreateError.message(), Path.parent_path()));
+			std::ofstream Output(IoPath, std::ios::binary | std::ios::trunc);
 			if (!Output) return std::unexpected(MakeError(AssetExportErrorCode::StageFailed, "Could not create package metadata", Path));
 			Output.write(Text.data(), static_cast<std::streamsize>(Text.size()));
 			Output.flush();
@@ -931,7 +962,7 @@ namespace PulseForge
 		std::expected<void, AssetExportError> RemoveJournal(const std::filesystem::path& Path)
 		{
 			std::error_code Error;
-			if (!std::filesystem::remove(Path, Error) && Error)
+			if (!std::filesystem::remove(PathForIo(Path), Error) && Error)
 				return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired,
 					"Could not remove the completed export recovery record: " + Error.message(), Path));
 			return {};
@@ -955,7 +986,7 @@ namespace PulseForge
 			bool AllowPreviouslyRemovedEntries)
 		{
 			std::error_code Error;
-			const auto Status = std::filesystem::symlink_status(Root, Error);
+			const auto Status = std::filesystem::symlink_status(PathForIo(Root), Error);
 			if (Error == std::errc::no_such_file_or_directory) return {};
 			if (Error || std::filesystem::is_symlink(Status) || !std::filesystem::is_directory(Status))
 				return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired,
@@ -978,7 +1009,7 @@ namespace PulseForge
 				const auto File = Root / std::filesystem::u8path(Name.substr(2));
 				if (auto Safe = CheckNoLinks(File); !Safe)
 					return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired, Safe.error().Message, Safe.error().Path));
-				const auto FileStatus = std::filesystem::symlink_status(File, Error);
+				const auto FileStatus = std::filesystem::symlink_status(PathForIo(File), Error);
 				if (Error == std::errc::no_such_file_or_directory && AllowPreviouslyRemovedEntries) { Error.clear(); continue; }
 				if (Error || !std::filesystem::is_regular_file(FileStatus))
 					return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired,
@@ -987,7 +1018,7 @@ namespace PulseForge
 				if (!CurrentDigest || CurrentDigest->DigestHex != ExpectedDigest)
 					return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired,
 						"A recovery file changed after tree validation; preserving it", File));
-				if (!std::filesystem::remove(File, Error) || Error)
+				if (!std::filesystem::remove(PathForIo(File), Error) || Error)
 					return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired,
 						"Could not remove a validated recovery file: " + Error.message(), File));
 			}
@@ -1009,17 +1040,17 @@ namespace PulseForge
 				const auto Directory = Root / std::filesystem::u8path(Name);
 				if (auto Safe = CheckNoLinks(Directory); !Safe)
 					return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired, Safe.error().Message, Safe.error().Path));
-				const auto DirectoryStatus = std::filesystem::symlink_status(Directory, Error);
+				const auto DirectoryStatus = std::filesystem::symlink_status(PathForIo(Directory), Error);
 				if (Error == std::errc::no_such_file_or_directory && AllowPreviouslyRemovedEntries) { Error.clear(); continue; }
 				if (Error || !std::filesystem::is_directory(DirectoryStatus))
 					return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired,
 						"A validated recovery directory changed type or became unobservable: " + Error.message(), Directory));
-				if (!std::filesystem::remove(Directory, Error) || Error)
+				if (!std::filesystem::remove(PathForIo(Directory), Error) || Error)
 					return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired,
 						"A recovery directory contains an unrecorded entry or could not be removed: " + Error.message(), Directory));
 			}
 
-			if (!std::filesystem::remove(Root, Error) || Error)
+			if (!std::filesystem::remove(PathForIo(Root), Error) || Error)
 				return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired,
 					"Validated recovery root is no longer empty or could not be removed: " + Error.message(), Root));
 			return {};
@@ -1029,7 +1060,7 @@ namespace PulseForge
 		{
 			const auto JournalPath = GetRecoveryPath(Output);
 			std::error_code Error;
-			if (!std::filesystem::exists(JournalPath, Error))
+			if (!std::filesystem::exists(PathForIo(JournalPath), Error))
 			{
 				if (Error) return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired,
 					"Could not inspect export recovery record: " + Error.message(), JournalPath));
@@ -1049,7 +1080,7 @@ namespace PulseForge
 			const auto Inspect = [&Error](const std::filesystem::path& Path, bool& Exists,
 				std::map<std::string, std::string>& Actual) -> std::expected<void, AssetExportError>
 			{
-				Exists = std::filesystem::exists(Path, Error);
+				Exists = std::filesystem::exists(PathForIo(Path), Error);
 				if (Error) return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired,
 					"Could not observe export recovery path: " + Error.message(), Path));
 				if (!Exists) return {};
@@ -1128,7 +1159,7 @@ namespace PulseForge
 				if (CandidateExists && !CandidateIsNew)
 					return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired,
 						"The staged export candidate changed independently; preserving it and the prior package", Record.Candidate));
-				std::filesystem::rename(Record.Backup, Record.Output, Error);
+				std::filesystem::rename(PathForIo(Record.Backup), PathForIo(Record.Output), Error);
 				if (Error) return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired,
 					"Could not restore the previous export package: " + Error.message(), Record.Backup));
 				if (CandidateExists)
@@ -1197,14 +1228,14 @@ namespace PulseForge
 		std::expected<void, AssetExportError> ValidateNativeEntrypoint(
 			const std::filesystem::path& Path, const ExportTemplateDescriptor& Descriptor)
 		{
-			std::ifstream Input(Path, std::ios::binary);
+			std::ifstream Input(PathForIo(Path), std::ios::binary);
 			std::array<unsigned char, 64> Header{};
 			Input.read(reinterpret_cast<char*>(Header.data()), static_cast<std::streamsize>(Header.size()));
 			if (Input.gcount() < 20)
 				return std::unexpected(MakeError(AssetExportErrorCode::TemplateIncomplete, "Template entrypoint header is truncated", Path));
 #if !defined(_WIN32)
 			std::error_code PermissionError;
-			const auto Permissions = std::filesystem::status(Path, PermissionError).permissions();
+			const auto Permissions = std::filesystem::status(PathForIo(Path), PermissionError).permissions();
 			if (PermissionError || (Permissions & std::filesystem::perms::owner_exec) == std::filesystem::perms::none)
 				return std::unexpected(MakeError(AssetExportErrorCode::TemplateIncomplete,
 					"Template entrypoint is not executable by the export owner on this platform", Path));
@@ -1282,7 +1313,7 @@ namespace PulseForge
 		{
 			const auto InventoryPath = Existing / InventoryName;
 			std::error_code Error;
-			if (!std::filesystem::exists(InventoryPath, Error))
+			if (!std::filesystem::exists(PathForIo(InventoryPath), Error))
 			{
 				if (Error) return std::unexpected(MakeError(AssetExportErrorCode::PublicationFailed,
 					"Could not inspect existing export ownership", InventoryPath));
@@ -1589,13 +1620,13 @@ namespace PulseForge
 			if (!Root) return std::unexpected(Root.error());
 			if (auto Safe = CheckNoLinks(*Root); !Safe) return std::unexpected(Safe.error());
 			std::error_code Error;
-			const auto RootStatus = std::filesystem::symlink_status(*Root, Error);
+			const auto RootStatus = std::filesystem::symlink_status(PathForIo(*Root), Error);
 			if (Error || !std::filesystem::is_directory(RootStatus))
 				return std::unexpected(MakeError(AssetExportErrorCode::TemplateMissing,
 					"Template root is missing or is not a directory", *Root));
 			const auto Entrypoint = *Root / std::filesystem::u8path(Descriptor->Entrypoint);
 			if (auto Safe = CheckNoLinks(Entrypoint); !Safe) return std::unexpected(Safe.error());
-			const auto EntrypointStatus = std::filesystem::symlink_status(Entrypoint, Error);
+			const auto EntrypointStatus = std::filesystem::symlink_status(PathForIo(Entrypoint), Error);
 			if (Error || !std::filesystem::is_regular_file(EntrypointStatus))
 				return std::unexpected(MakeError(AssetExportErrorCode::TemplateIncomplete,
 					"Template root does not contain the descriptor entrypoint as a regular file", Entrypoint));
@@ -1609,7 +1640,7 @@ namespace PulseForge
 		{
 			const auto Entrypoint = Candidate / std::filesystem::u8path(Descriptor->Entrypoint);
 			std::error_code Error;
-			const auto Status = std::filesystem::symlink_status(Entrypoint, Error);
+			const auto Status = std::filesystem::symlink_status(PathForIo(Entrypoint), Error);
 			if (!Error && std::filesystem::exists(Status)) return CheckRoot(Candidate);
 			if (Error != std::errc::no_such_file_or_directory && Error)
 				return std::unexpected(MakeError(AssetExportErrorCode::TemplateMissing,
@@ -1634,7 +1665,7 @@ namespace PulseForge
 		if (auto Safe = CheckNoLinks(*Output); !Safe) return std::unexpected(Safe.error());
 		const auto JournalPath = GetRecoveryPath(*Output);
 		std::error_code Error;
-		if (!std::filesystem::exists(JournalPath, Error))
+		if (!std::filesystem::exists(PathForIo(JournalPath), Error))
 		{
 			if (Error) return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired,
 				"Could not inspect export recovery record: " + Error.message(), JournalPath));
@@ -1738,7 +1769,7 @@ namespace PulseForge
 		m_Snapshot.Progress = m_PendingFinish->Phase == AssetExportPhase::Complete ? 1.0f : m_Snapshot.Progress;
 		m_Snapshot.Running = false;
 		m_Snapshot.Error = std::move(m_PendingFinish->Error);
-		m_Snapshot.PublishedOutput = std::move(m_PendingFinish->Output);
+		m_Snapshot.PublishedOutput = Platform::MakePathDisplayable(m_PendingFinish->Output);
 		m_PendingFinish.reset();
 	}
 
@@ -1776,7 +1807,7 @@ namespace PulseForge
 		m_Snapshot.Progress = Phase == AssetExportPhase::Complete ? 1.0f : m_Snapshot.Progress;
 		m_Snapshot.Running = false;
 		m_Snapshot.Error = std::move(Error);
-		m_Snapshot.PublishedOutput = std::move(Output);
+		m_Snapshot.PublishedOutput = Platform::MakePathDisplayable(Output);
 	}
 
 	void AssetExportService::Run(uint64_t RequestID, AssetExportRequest Request, std::stop_token CancellationToken) noexcept
@@ -1798,6 +1829,12 @@ namespace PulseForge
 				{ Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::InvalidRequest, "Project and template descriptor are required")); return; }
 			if (Cancelled()) { Finish(RequestID, AssetExportPhase::Cancelled, MakeError(AssetExportErrorCode::Cancelled, "Export cancelled before template resolution")); return; }
 			Update(RequestID, AssetExportPhase::ResolveTemplate, 0.08f, "Validating native player template");
+			auto SourceProjectPath = Absolute(Request.SourceProjectFile);
+			if (!SourceProjectPath) { Finish(RequestID, AssetExportPhase::Failed, SourceProjectPath.error()); return; }
+			Request.SourceProjectFile = std::move(*SourceProjectPath);
+			auto DescriptorPath = Absolute(Request.TemplateDescriptor);
+			if (!DescriptorPath) { Finish(RequestID, AssetExportPhase::Failed, DescriptorPath.error()); return; }
+			Request.TemplateDescriptor = std::move(*DescriptorPath);
 			std::optional<std::filesystem::path> ExplicitTemplateRoot;
 			if (!Request.TemplateRoot.empty()) ExplicitTemplateRoot = Request.TemplateRoot;
 			auto ResolvedTemplateRoot = ResolveExportTemplateRoot(Request.TemplateDescriptor, std::move(ExplicitTemplateRoot));
@@ -1855,7 +1892,7 @@ namespace PulseForge
 			auto OutputLinks = CheckNoLinks(Output);
 			if (!OutputLinks) { Finish(RequestID, AssetExportPhase::Failed, OutputLinks.error()); return; }
 			std::error_code OutputStatusError;
-			const auto OutputStatus = std::filesystem::symlink_status(Output, OutputStatusError);
+			const auto OutputStatus = std::filesystem::symlink_status(PathForIo(Output), OutputStatusError);
 			const bool OutputAlreadyExists = !OutputStatusError && std::filesystem::exists(OutputStatus);
 			if (OutputStatusError != std::errc::no_such_file_or_directory && OutputStatusError)
 				{ Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::InvalidRequest,
@@ -1877,7 +1914,7 @@ namespace PulseForge
 			const std::string ResourcePrefix(ResourcePrefixForPlatform(Descriptor->TargetPlatform));
 			const std::filesystem::path ResourceRelative = Descriptor->TargetPlatform == ExportTargetPlatform::MacOS
 				? std::filesystem::path("Contents") / "Resources" : std::filesystem::path{};
-			std::filesystem::create_directories(Output.parent_path(), Error);
+			std::filesystem::create_directories(PathForIo(Output.parent_path(), 160), Error);
 			if (Error) { Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::StageFailed, "Could not create export parent: " + Error.message(), Output.parent_path())); return; }
 			const std::filesystem::path LockPath = Output.parent_path() / ("." + PathUtf8(Output.filename()) + ".pf-export-lock");
 			if (auto Safe = CheckNoLinks(LockPath); !Safe)
@@ -1888,9 +1925,11 @@ namespace PulseForge
 					"Another export process currently owns this destination", LockPath)); return; }
 			if (auto Recovered = RecoverUnderLock(Output); !Recovered)
 				{ Finish(RequestID, AssetExportPhase::Failed, Recovered.error()); return; }
-			if (std::filesystem::exists(Output, Error))
+			const bool OutputExists = std::filesystem::exists(PathForIo(Output), Error);
+			if (OutputExists)
 			{
-				if (Error || !std::filesystem::is_directory(Output)) { Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::PublicationFailed, "Export destination is not a directory", Output)); return; }
+				const bool IsOutputDirectory = std::filesystem::is_directory(PathForIo(Output), Error);
+				if (Error || !IsOutputDirectory) { Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::PublicationFailed, "Export destination is not a directory", Output)); return; }
 				auto Existing = ValidateInventory(Output, TemplateFiles, ResourcePrefix,
 					Request.Profile.ProfileID.ToString(), Project->GetDescription().ID.ToString(), OutputCaseSensitive);
 				if (!Existing) { Finish(RequestID, AssetExportPhase::Failed, Existing.error()); return; }
@@ -1939,7 +1978,7 @@ namespace PulseForge
 			if (Request.BeforeCandidateCreate) Request.BeforeCandidateCreate(Candidate);
 			for (const auto& Path : { Candidate, Backup })
 			{
-				const auto Status = std::filesystem::symlink_status(Path, Error);
+				const auto Status = std::filesystem::symlink_status(PathForIo(Path), Error);
 				if (Error == std::errc::no_such_file_or_directory) { Error.clear(); continue; }
 				if (Error || std::filesystem::exists(Status) || std::filesystem::is_symlink(Status))
 				{
@@ -1963,7 +2002,7 @@ namespace PulseForge
 					if (!Keep && (!KeepJournal || !*KeepJournal))
 					{
 						std::error_code Error;
-						std::filesystem::remove(Path, Error);
+						std::filesystem::remove(PathForIo(Path), Error);
 					}
 				}
 			} JournalCleanup{ JournalPath };
@@ -2032,7 +2071,7 @@ namespace PulseForge
 				Request.BeforeCandidateCleanup,
 				[this, RequestID](AssetExportError Error) { Finish(RequestID, AssetExportPhase::Failed, std::move(Error)); },
 				[this, RequestID] { CompleteCandidateCleanup(RequestID); } };
-			const bool CandidateCreated = std::filesystem::create_directory(Candidate, Error);
+			const bool CandidateCreated = std::filesystem::create_directory(PathForIo(Candidate, 160), Error);
 			if (Error || !CandidateCreated)
 			{
 				JournalCleanup.Keep = true;
@@ -2053,7 +2092,7 @@ namespace PulseForge
 					(void)Digest;
 					if (!Entry.starts_with("D:")) continue;
 					const auto Destination = Candidate / std::filesystem::u8path(Entry.substr(2));
-					std::filesystem::create_directories(Destination, Error);
+					std::filesystem::create_directories(PathForIo(Destination, 160), Error);
 					if (Error) { Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::StageFailed,
 						"Could not preserve an existing package directory: " + Error.message(), Destination)); return; }
 				}
@@ -2096,9 +2135,9 @@ namespace PulseForge
 				if (Cancelled()) { Finish(RequestID, AssetExportPhase::Cancelled, MakeError(AssetExportErrorCode::Cancelled, "Export cancelled during template staging")); return; }
 				const auto Source = *Template / std::filesystem::u8path(Relative);
 				if (auto Safe = CheckNoLinks(Source); !Safe) { Finish(RequestID, AssetExportPhase::Failed, Safe.error()); return; }
-				const auto Status = std::filesystem::symlink_status(Source, Error);
+				const auto Status = std::filesystem::symlink_status(PathForIo(Source), Error);
 				if (Error || !std::filesystem::is_regular_file(Status)) { Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::TemplateIncomplete, "Required template file is missing or not regular", Source)); return; }
-				if (std::filesystem::file_size(Source, Error) > MaximumExportFileBytes || Error) { Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::TemplateIncomplete, "Template file exceeds the bounded size", Source)); return; }
+				if (std::filesystem::file_size(PathForIo(Source), Error) > MaximumExportFileBytes || Error) { Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::TemplateIncomplete, "Template file exceeds the bounded size", Source)); return; }
 				auto SourceDigest = Fingerprint(Source, CancellationToken);
 				if (!SourceDigest) { FinishPackageWorkError(SourceDigest.error()); return; }
 				if (Cancelled()) { Finish(RequestID, AssetExportPhase::Cancelled,
@@ -2304,7 +2343,7 @@ namespace PulseForge
 				if (Expected == ExistingTree.end() || Actual->DigestHex != Expected->second)
 					{ Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::PublicationFailed,
 						"Stale owned file no longer matches the previous package receipt", StalePath)); return; }
-				std::filesystem::remove(StalePath, Error);
+				std::filesystem::remove(PathForIo(StalePath), Error);
 				if (Error) { Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::StageFailed,
 					"Could not remove stale owned package file: " + Error.message(), StalePath)); return; }
 				CandidateExpected.erase("F:" + Stale);
@@ -2349,7 +2388,7 @@ namespace PulseForge
 			Recovery.CandidateTree = CandidateExpected;
 			if (Cancelled()) { Finish(RequestID, AssetExportPhase::Cancelled, MakeError(AssetExportErrorCode::Cancelled, "Export cancelled before package publication")); return; }
 			Update(RequestID, AssetExportPhase::Publish, 0.94f, "Publishing verified package");
-			const bool OutputStillExists = std::filesystem::exists(Output, Error);
+			const bool OutputStillExists = std::filesystem::exists(PathForIo(Output), Error);
 			if (Error) { Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::PublicationFailed, "Could not revalidate destination: " + Error.message(), Output)); return; }
 			if (OutputStillExists)
 			{
@@ -2394,14 +2433,14 @@ namespace PulseForge
 			CandidateCleanup.Path.clear();
 			if (OutputStillExists)
 			{
-				std::filesystem::rename(Output, Backup, Error);
+				std::filesystem::rename(PathForIo(Output), PathForIo(Backup), Error);
 				if (Error) { Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::RecoveryRequired,
 					"Could not retain previous package; recovery record remains: " + Error.message(), Output)); return; }
 				Recovery.State = RecoveryStateOldMoved;
 				if (auto Saved = SaveRecoveryRecord(JournalPath, Recovery); !Saved)
 					{ Finish(RequestID, AssetExportPhase::Failed, Saved.error()); return; }
 			}
-			std::filesystem::rename(Candidate, Output, Error);
+			std::filesystem::rename(PathForIo(Candidate), PathForIo(Output), Error);
 			if (Error)
 			{
 				Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::RecoveryRequired,
@@ -2411,7 +2450,7 @@ namespace PulseForge
 			Recovery.State = RecoveryStateNewPublished;
 			if (auto Saved = SaveRecoveryRecord(JournalPath, Recovery); !Saved)
 				{ Finish(RequestID, AssetExportPhase::Failed, Saved.error(), Output); return; }
-			if (std::filesystem::exists(Backup))
+			if (std::filesystem::exists(PathForIo(Backup), Error))
 			{
 				Recovery.State = RecoveryStateCleanupPending;
 				if (auto Saved = SaveRecoveryRecord(JournalPath, Recovery); !Saved)

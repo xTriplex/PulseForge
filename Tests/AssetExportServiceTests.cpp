@@ -3,6 +3,7 @@
 #include "Assets/AssetExportService.h"
 #include "Assets/AssetMetadata.h"
 #include "Assets/Project.h"
+#include "Core/PlatformServices.h"
 #include "Scene/SceneSerializer.h"
 
 #include <algorithm>
@@ -59,7 +60,7 @@ namespace
 		{
 			if (m_Root.empty()) return;
 			std::error_code Error;
-			std::filesystem::remove_all(m_Root, Error);
+			std::filesystem::remove_all(Platform::MakePathLongPathCompatible(m_Root), Error);
 		}
 
 		[[nodiscard]] bool IsReady() const noexcept { return m_Ready; }
@@ -69,6 +70,45 @@ namespace
 		std::filesystem::path m_Root;
 		bool m_Ready = false;
 	};
+
+#if defined(_WIN32)
+	class ScopedUserDataDirectory final
+	{
+	public:
+		ScopedUserDataDirectory()
+		{
+			const DWORD Required = GetEnvironmentVariableW(L"PULSEFORGE_USER_DATA_DIR", nullptr, 0);
+			if (Required == 0) return;
+			std::vector<wchar_t> Value(Required);
+			const DWORD Written = GetEnvironmentVariableW(L"PULSEFORGE_USER_DATA_DIR", Value.data(), Required);
+			if (Written == 0 || Written >= Required) return;
+			m_Previous.assign(Value.data(), Written);
+			m_HadPrevious = true;
+		}
+
+		~ScopedUserDataDirectory()
+		{
+			SetEnvironmentVariableW(L"PULSEFORGE_USER_DATA_DIR", m_HadPrevious ? m_Previous.c_str() : nullptr);
+			if (!m_OwnedPath.empty())
+			{
+				std::error_code Error;
+				std::filesystem::remove_all(Platform::MakePathLongPathCompatible(m_OwnedPath), Error);
+			}
+		}
+
+		[[nodiscard]] bool Set(const std::filesystem::path& Path)
+		{
+			if (!SetEnvironmentVariableW(L"PULSEFORGE_USER_DATA_DIR", Path.c_str())) return false;
+			m_OwnedPath = Path;
+			return true;
+		}
+
+	private:
+		std::wstring m_Previous;
+		std::filesystem::path m_OwnedPath;
+		bool m_HadPrevious = false;
+	};
+#endif
 
 	ExportBuildProfile MakeHostProfile()
 	{
@@ -1462,6 +1502,114 @@ namespace
 		PF_CHECK(Tests, std::filesystem::exists(ExportCase.Output / ".pf-export-inventory.json"));
 		Service.Shutdown();
 	}
+
+#if defined(_WIN32)
+	void TestDefaultOutputSupportsLongWindowsPaths(TestRunner& Tests)
+	{
+		TemporaryExportFixture Fixture;
+		PF_CHECK(Tests, Fixture.IsReady());
+		if (!Fixture.IsReady()) return;
+		RealExportCase ExportCase;
+		PF_CHECK(Tests, PrepareRealExportCase(Fixture.Root() / "Input", ExportCase));
+		if (ExportCase.Request.SourceProjectFile.empty()) return;
+
+		const auto UserDataIdentifier = UUID::Generate();
+		PF_CHECK(Tests, UserDataIdentifier.has_value());
+		if (!UserDataIdentifier) return;
+		std::u8string UserDataName = u8"Ω";
+		const std::string UserDataIdentifierText = UserDataIdentifier->ToString();
+		UserDataName.append(UserDataIdentifierText.begin(), UserDataIdentifierText.begin() + 16);
+		const std::filesystem::path UserData = std::filesystem::temp_directory_path() /
+			std::filesystem::u8path(UserDataName);
+		ScopedUserDataDirectory UserDataOverride;
+		PF_CHECK(Tests, UserDataOverride.Set(UserData));
+		ExportCase.Request.OutputOverride.reset();
+		ExportCase.Request.Profile.DefaultOutputPath = std::filesystem::path("Build") / "Exports" / "G29PhysicalSmoke";
+
+		auto ProjectValue = Project::Open(ExportCase.Request.SourceProjectFile);
+		PF_CHECK(Tests, ProjectValue.has_value());
+		if (!ProjectValue) return;
+		const std::filesystem::path ExpectedOutput = UserData / "PulseForge" / "Exports" /
+			ProjectValue->GetDescription().ID.ToString() / ExportCase.Request.Profile.ProfileID.ToString() /
+			ExportCase.Request.Profile.DefaultOutputPath;
+		const std::filesystem::path IoOutput = Platform::MakePathLongPathCompatible(ExpectedOutput);
+		PF_CHECK(Tests, ExpectedOutput.native().size() < MAX_PATH);
+
+		std::filesystem::path CandidatePath;
+		ExportCase.Request.BeforeCandidateCreate = [&](const std::filesystem::path& Candidate)
+			{ CandidatePath = Candidate; };
+		AssetExportService Service;
+		const auto Started = Service.Start(ExportCase.Request);
+		PF_CHECK(Tests, Started.has_value());
+		if (!Started) return;
+		const AssetExportSnapshot Published = WaitForTerminal(Service, *Started, "default output long Windows path export");
+		const std::filesystem::path CookStageRoot = CandidatePath / ".pf-cook" / ".pf-cook-lock" / "stage";
+		const std::filesystem::path LongCookedPayload = CookStageRoot / "p" / "g" / std::string(32, 'a') /
+			(std::string(32, 'b') + ".bin");
+		if (Published.Error)
+		{
+			const std::filesystem::path FailurePath = Published.Error->Path;
+			const std::filesystem::path FailureParent = FailurePath.parent_path();
+			std::cerr << "DEFAULT_OUTPUT_LONG_PATH_FAILURE error=" << Published.Error->Message
+				<< " failure_path_chars=" << FailurePath.native().size()
+				<< " failure_parent_chars=" << FailureParent.native().size()
+				<< " cook_stage_chars=" << CookStageRoot.native().size()
+				<< " staged_payload_parent_chars=" << LongCookedPayload.parent_path().native().size()
+				<< " staged_payload_chars=" << LongCookedPayload.native().size()
+				<< " expected_output_chars=" << ExpectedOutput.native().size() << std::endl;
+		}
+		PF_CHECK(Tests, !Published.Running && Published.Phase == AssetExportPhase::Complete && !Published.Error);
+		if (Published.Phase != AssetExportPhase::Complete || Published.Error)
+		{
+			Service.Shutdown();
+			return;
+		}
+		PF_CHECK(Tests, Published.PublishedOutput == ExpectedOutput && std::filesystem::is_directory(IoOutput));
+		std::cout << "DEFAULT_OUTPUT_LONG_PATH_MEASUREMENTS output_chars=" << ExpectedOutput.native().size()
+			<< " candidate_chars=" << CandidatePath.native().size()
+			<< " cook_stage_chars=" << CookStageRoot.native().size()
+			<< " staged_payload_parent_chars=" << LongCookedPayload.parent_path().native().size()
+			<< " staged_payload_chars=" << LongCookedPayload.native().size() << std::endl;
+		PF_CHECK(Tests, CookStageRoot.native().size() < MAX_PATH &&
+			LongCookedPayload.parent_path().native().size() > MAX_PATH && LongCookedPayload.native().size() > MAX_PATH);
+		PF_CHECK(Tests, CandidatePath.filename().native().starts_with(L".pf-export-candidate-") &&
+			!std::filesystem::exists(CandidatePath) && std::filesystem::exists(IoOutput / ".pf-export-inventory.json") &&
+			!std::filesystem::exists(IoOutput / ".pf-cook" / ".pf-cook-lock"));
+
+		std::map<std::string, std::string> PublishedTree;
+		PF_CHECK(Tests, CapturePackageTree(IoOutput, PublishedTree));
+		Service.Shutdown();
+		const std::filesystem::path ExportLockPath = ExpectedOutput.parent_path() /
+			std::filesystem::u8path("." + PathUtf8(ExpectedOutput.filename()) + ".pf-export-lock");
+		const HANDLE ExportLockProbe = CreateFileW(Platform::MakePathLongPathCompatible(ExportLockPath).c_str(),
+			GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		PF_CHECK(Tests, ExportLockProbe != INVALID_HANDLE_VALUE);
+		if (ExportLockProbe != INVALID_HANDLE_VALUE) CloseHandle(ExportLockProbe);
+
+		// Fail a replacement after the candidate has been staged; the published package must remain byte-identical.
+		const std::filesystem::path ScenePath = ExportCase.Request.SourceProjectFile.parent_path() / "Assets" / "Startup.scene";
+		const std::string InvalidScene = "invalid scene bytes after the last-good package was published";
+		AssetExportRequest Replacement = ExportCase.Request;
+		Replacement.BeforeCook = [ScenePath, InvalidScene]
+		{
+			std::ofstream Output(ScenePath, std::ios::binary | std::ios::trunc);
+			Output.write(InvalidScene.data(), static_cast<std::streamsize>(InvalidScene.size()));
+			Output.flush();
+		};
+		AssetExportService ReplacementService;
+		const auto ReplacementID = ReplacementService.Start(std::move(Replacement));
+		PF_CHECK(Tests, ReplacementID.has_value());
+		if (ReplacementID)
+		{
+			const AssetExportSnapshot Rejected = WaitForTerminal(ReplacementService, *ReplacementID,
+				"failed long-path package replacement");
+			PF_CHECK(Tests, !Rejected.Running && Rejected.Phase == AssetExportPhase::Failed && Rejected.Error.has_value());
+		}
+		std::map<std::string, std::string> AfterRejectedReplacement;
+		PF_CHECK(Tests, CapturePackageTree(IoOutput, AfterRejectedReplacement) && AfterRejectedReplacement == PublishedTree);
+		ReplacementService.Shutdown();
+	}
+#endif
 } // namespace
 
 void RunAssetExportServiceTests(TestRunner& Tests)
@@ -1493,4 +1641,7 @@ void RunAssetExportServiceTests(TestRunner& Tests)
 	Run("ExportRejectsCaseAliasesOnCaseInsensitiveFilesystem", TestExportRejectsCaseAliasesOnCaseInsensitiveFilesystem);
 	Run("HeldDependencyValidationCancellationRetainsOutputAndRetries", TestHeldDependencyValidationCancellationRetainsOutputAndRetries);
 	Run("CancellationClosesAtPublicationBoundary", TestCancellationClosesAtPublicationBoundary);
+#if defined(_WIN32)
+	Run("DefaultOutputSupportsLongWindowsPaths", TestDefaultOutputSupportsLongWindowsPaths);
+#endif
 }

@@ -40,6 +40,12 @@ namespace PulseForgeEditor
 			return Editor.GetCanvasScreenBoundsForTesting(Session);
 		}
 
+		static EditorGraphCanvasRect GetAddNodeButtonScreenBounds(
+			EditorGraphDocumentEditor& Editor, const EditorDocumentSession& Session)
+		{
+			return Editor.GetAddNodeButtonScreenBoundsForTesting(Session);
+		}
+
 		static std::vector<EditorGraphCanvasNodePresentation> GetPresentation(
 			EditorGraphDocumentEditor& Editor, EditorDocumentSession& Session)
 		{

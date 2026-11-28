@@ -86,6 +86,16 @@ namespace PulseForge::Platform
 		return HomeDirectory / ".local" / "share";
 	}
 
+	std::filesystem::path MakePathLongPathCompatible(const std::filesystem::path& Path)
+	{
+		return Path;
+	}
+
+	std::filesystem::path MakePathDisplayable(const std::filesystem::path& Path)
+	{
+		return Path;
+	}
+
 	std::expected<void, PathError> ReplaceFileAtomically(
 		const std::filesystem::path& TemporaryPath,
 		const std::filesystem::path& DestinationPath)

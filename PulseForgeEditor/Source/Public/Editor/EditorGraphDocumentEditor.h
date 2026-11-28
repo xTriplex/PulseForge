@@ -428,6 +428,7 @@ namespace PulseForgeEditor
 		void SetCanvasSettingsForTesting(EditorDocumentSession& Session, std::string Settings);
 		void CapturePresentationForTesting(EditorDocumentSession& Session, bool Capture);
 		[[nodiscard]] EditorGraphCanvasRect GetCanvasScreenBoundsForTesting(const EditorDocumentSession& Session) const;
+		[[nodiscard]] EditorGraphCanvasRect GetAddNodeButtonScreenBoundsForTesting(const EditorDocumentSession& Session) const;
 		[[nodiscard]] std::vector<EditorGraphCanvasNodePresentation> GetPresentationForTesting(
 			EditorDocumentSession& Session);
 		[[nodiscard]] EditorGraphPinVisibilityPopupPresentation GetPinVisibilityPopupForTesting(

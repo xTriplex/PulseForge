@@ -2980,6 +2980,7 @@ namespace
 						ClipboardPlatform.Platform_GetClipboardTextFn = GetMaterialGraphTestClipboard;
 						ClipboardPlatform.Platform_SetClipboardTextFn = SetMaterialGraphTestClipboard;
 						bool FallbackMouseDown = false;
+						bool FocusFallbackHost = true;
 						const auto DrawFallbackFrame = [&](std::optional<std::array<float, 2>> Pointer = std::nullopt,
 							std::optional<bool> LeftDown = std::nullopt, bool Control = false,
 							ImGuiKey Key = ImGuiKey_None, bool KeyDown = false, const char* Typed = nullptr)
@@ -3003,7 +3004,11 @@ namespace
 								Data->Down = KeyDown;
 								Data->DownDuration = KeyDown ? 0.0f : -1.0f;
 							}
-							ImGui::SetNextWindowFocus();
+							if (FocusFallbackHost)
+							{
+								ImGui::SetNextWindowFocus();
+								FocusFallbackHost = false;
+							}
 							ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
 							ImGui::SetNextWindowSize(FallbackIO.DisplaySize);
 							ImGui::Begin("RegisteredMaterialFallbackHost", nullptr,
@@ -3084,6 +3089,115 @@ namespace
 						!Drafts.CanUndo(ProjectValue, FallbackAsset->ID) &&
 						Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID) == InitialFallbackRevision &&
 						FallbackSession->Revision == InitialFallbackSessionRevision);
+					const auto GraphBeforeToolbarSearch = CanvasGraph();
+					const uint64_t ToolbarCancelRevision = Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID);
+					const size_t ToolbarCancelHistoryCount = Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID);
+					const bool ToolbarCancelDirty = Drafts.IsDirty(ProjectValue, FallbackAsset->ID);
+					const auto AddButtonBounds = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetAddNodeButtonScreenBounds(
+						*FallbackCanvas, *FallbackEmbedded);
+					const std::array<float, 2> AddButtonPoint{
+						static_cast<float>((AddButtonBounds.Minimum.X + AddButtonBounds.Maximum.X) * 0.5),
+						static_cast<float>((AddButtonBounds.Minimum.Y + AddButtonBounds.Maximum.Y) * 0.5) };
+					DrawFallbackFrame(AddButtonPoint, false);
+					DrawFallbackFrame(AddButtonPoint, true);
+					DrawFallbackFrame(AddButtonPoint, false);
+					PF_CHECK(Tests, PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+						*FallbackCanvas, *FallbackEmbedded).SearchActive);
+					DrawFallbackFrame(std::nullopt, std::nullopt, false, ImGuiKey_Escape, true);
+					DrawFallbackFrame(std::nullopt, std::nullopt, false, ImGuiKey_Escape, false);
+					PF_CHECK(Tests, !PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+						*FallbackCanvas, *FallbackEmbedded).SearchActive && CanvasGraph() == GraphBeforeToolbarSearch &&
+						Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID) == ToolbarCancelRevision &&
+						Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID) == ToolbarCancelHistoryCount &&
+						Drafts.IsDirty(ProjectValue, FallbackAsset->ID) == ToolbarCancelDirty);
+					const auto AddStandaloneMaterialNode = [&](std::string_view Query, std::string_view ExpectedType)
+						-> PulseForge::UUID
+					{
+						const auto GraphBeforeSearch = CanvasGraph();
+						const uint64_t RevisionBeforeSearch = Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID);
+						const bool WasDirtyBeforeSearch = Drafts.IsDirty(ProjectValue, FallbackAsset->ID);
+						const auto ButtonBounds = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetAddNodeButtonScreenBounds(
+							*FallbackCanvas, *FallbackEmbedded);
+						PF_CHECK(Tests, ButtonBounds.Maximum.X > ButtonBounds.Minimum.X &&
+							ButtonBounds.Maximum.Y > ButtonBounds.Minimum.Y);
+						if (ButtonBounds.Maximum.X <= ButtonBounds.Minimum.X || ButtonBounds.Maximum.Y <= ButtonBounds.Minimum.Y)
+							return {};
+						const std::array<float, 2> ButtonPoint{
+							static_cast<float>((ButtonBounds.Minimum.X + ButtonBounds.Maximum.X) * 0.5),
+							static_cast<float>((ButtonBounds.Minimum.Y + ButtonBounds.Maximum.Y) * 0.5) };
+						DrawFallbackFrame(ButtonPoint, false);
+						DrawFallbackFrame(ButtonPoint, true);
+						DrawFallbackFrame(ButtonPoint, false);
+						const auto AfterToolbarClick = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+							*FallbackCanvas, *FallbackEmbedded);
+						PF_CHECK(Tests, AfterToolbarClick.SearchActive);
+						DrawFallbackFrame();
+						const std::string SearchText(Query);
+						DrawFallbackFrame(std::nullopt, std::nullopt, false, ImGuiKey_None, false, SearchText.c_str());
+						DrawFallbackFrame();
+						const auto Search = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetWireRoute(
+							*FallbackCanvas, *FallbackEmbedded);
+						PF_CHECK(Tests, Search.SearchActionTypeKeys.size() == 1 &&
+							Search.SearchActionTypeKeys.front() == ExpectedType &&
+							Search.FirstSearchResultBounds.Maximum.X > Search.FirstSearchResultBounds.Minimum.X &&
+							Search.FirstSearchResultBounds.Maximum.Y > Search.FirstSearchResultBounds.Minimum.Y);
+						PF_CHECK(Tests, CanvasGraph() == GraphBeforeSearch &&
+							Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID) == RevisionBeforeSearch &&
+							Drafts.IsDirty(ProjectValue, FallbackAsset->ID) == WasDirtyBeforeSearch);
+						if (Search.SearchActionTypeKeys.size() != 1 ||
+							Search.FirstSearchResultBounds.Maximum.X <= Search.FirstSearchResultBounds.Minimum.X ||
+							Search.FirstSearchResultBounds.Maximum.Y <= Search.FirstSearchResultBounds.Minimum.Y) return {};
+						const auto& ResultBounds = Search.FirstSearchResultBounds;
+						const std::array<float, 2> ResultPoint{
+							static_cast<float>((ResultBounds.Minimum.X + ResultBounds.Maximum.X) * 0.5),
+							static_cast<float>((ResultBounds.Minimum.Y + ResultBounds.Maximum.Y) * 0.5) };
+						DrawFallbackFrame(ResultPoint, false);
+						DrawFallbackFrame(ResultPoint, true);
+						DrawFallbackFrame(ResultPoint, false);
+						DrawFallbackFrame();
+						const auto Committed = CanvasGraph();
+						const auto Added = std::find_if(Committed.Nodes.begin(), Committed.Nodes.end(),
+							[&](const auto& Node)
+							{
+								return Node.TypeKey == ExpectedType && std::none_of(GraphBeforeSearch.Nodes.begin(),
+									GraphBeforeSearch.Nodes.end(), [&](const auto& Existing) { return Existing.ID == Node.ID; });
+							});
+						PF_CHECK(Tests, Added != Committed.Nodes.end() && Committed.Connections == GraphBeforeSearch.Connections &&
+							Drafts.FindDraft(ProjectValue, FallbackAsset->ID)->Graph->Nodes.size() == Committed.Nodes.size() &&
+							Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID) == RevisionBeforeSearch + 1 &&
+							Drafts.IsDirty(ProjectValue, FallbackAsset->ID) && FallbackSession->IsDirty() &&
+							PulseForgeEditor::EditorMaterialDocumentEditorTestAccess::GetEmbeddedError(*FallbackSession).empty());
+						return Added == Committed.Nodes.end() ? PulseForge::UUID{} : Added->ID;
+					};
+					const PulseForge::UUID ToolbarColorNode = AddStandaloneMaterialNode(
+						"Color Constant", "pulseforge.material.color-constant");
+					PF_CHECK(Tests, !ToolbarColorNode.IsNil());
+					const auto GraphAfterToolbarColor = CanvasGraph();
+					const PulseForge::UUID ToolbarScalarNode = AddStandaloneMaterialNode(
+						"Scalar Constant", "pulseforge.material.float-constant");
+					PF_CHECK(Tests, !ToolbarScalarNode.IsNil());
+					const auto GraphAfterToolbarNodes = CanvasGraph();
+					PF_CHECK(Tests, GraphAfterToolbarNodes.Nodes.size() == GraphBeforeToolbarSearch.Nodes.size() + 2 &&
+						GraphAfterToolbarNodes.Connections == GraphBeforeToolbarSearch.Connections);
+					PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*FallbackSession,
+						PulseForgeEditor::EditorDocumentCommand::Undo));
+					DrawFallbackFrame();
+					PF_CHECK(Tests, CanvasGraph() == GraphAfterToolbarColor);
+					PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*FallbackSession,
+						PulseForgeEditor::EditorDocumentCommand::Undo));
+					DrawFallbackFrame();
+					PF_CHECK(Tests, CanvasGraph() == GraphBeforeToolbarSearch && !Drafts.IsDirty(ProjectValue, FallbackAsset->ID) &&
+						!FallbackSession->IsDirty());
+					PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*FallbackSession,
+						PulseForgeEditor::EditorDocumentCommand::Redo));
+					DrawFallbackFrame();
+					PF_CHECK(Tests, CanvasGraph() == GraphAfterToolbarColor);
+					PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*FallbackSession,
+						PulseForgeEditor::EditorDocumentCommand::Redo));
+					DrawFallbackFrame();
+					PF_CHECK(Tests, CanvasGraph() == GraphAfterToolbarNodes && Drafts.IsDirty(ProjectValue, FallbackAsset->ID));
+					PF_CHECK(Tests, EditorRegistry.Save(*FallbackSession) &&
+						!Drafts.IsDirty(ProjectValue, FallbackAsset->ID) && !FallbackSession->IsDirty());
 
 
 					const auto TypeDetailsFactor = [&](bool Metallic, const char* Typed)
@@ -3148,7 +3262,7 @@ namespace
 						PulseForgeEditor::EditorDocumentCommand::Undo));
 					DrawFallbackFrame();
 					PF_CHECK(Tests, std::abs(Drafts.FindDraft(ProjectValue, FallbackAsset->ID)->MetallicFactor - 0.37f) < 1.0e-5f &&
-						std::abs(PinDefault("metallic") - 0.37) < 1.0e-5 && !Drafts.CanUndo(ProjectValue, FallbackAsset->ID) &&
+						std::abs(PinDefault("metallic") - 0.37) < 1.0e-5 && Drafts.CanUndo(ProjectValue, FallbackAsset->ID) &&
 						Drafts.CanRedo(ProjectValue, FallbackAsset->ID));
 					PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*FallbackSession,
 						PulseForgeEditor::EditorDocumentCommand::Redo));
@@ -3376,12 +3490,28 @@ namespace
 					PF_CHECK(Tests, !OutputAdd && CanvasGraph() == BeforeDuplicateOutput &&
 						Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID) == HistoryBeforeOutputAttempts);
 					const auto GraphBeforeFallbackSave = *Drafts.FindDraft(ProjectValue, FallbackAsset->ID)->Graph;
+					const auto SameGraphContent = [](PulseForge::MaterialGraphSource Left, PulseForge::MaterialGraphSource Right)
+					{
+						std::sort(Left.Nodes.begin(), Left.Nodes.end(), [](const auto& A, const auto& B) { return A.ID < B.ID; });
+						std::sort(Right.Nodes.begin(), Right.Nodes.end(), [](const auto& A, const auto& B) { return A.ID < B.ID; });
+						std::sort(Left.Connections.begin(), Left.Connections.end(),
+							[](const auto& A, const auto& B) { return A.ID < B.ID; });
+						std::sort(Right.Connections.begin(), Right.Connections.end(),
+							[](const auto& A, const auto& B) { return A.ID < B.ID; });
+						return Left == Right;
+					};
 					PF_CHECK(Tests, EditorRegistry.Save(*FallbackSession));
 					const auto FallbackLoaded = MaterialAssetService::LoadSourceSnapshot(
 						FallbackAsset->ID, ProjectValue.GetRootPath(), ProjectValue.GetAssetRegistry());
-					PF_CHECK(Tests, FallbackLoaded && FallbackLoaded->Description.Graph == GraphBeforeFallbackSave &&
-						std::abs(FallbackLoaded->Description.MetallicFactor - DetailsMetallic) < 1.0e-5f &&
-						std::abs(FallbackLoaded->Description.RoughnessFactor - DetailsRoughness) < 1.0e-5f);
+					PF_CHECK(Tests, FallbackLoaded.has_value());
+					if (FallbackLoaded)
+					{
+						PF_CHECK(Tests, FallbackLoaded->Description.Graph.has_value());
+						if (FallbackLoaded->Description.Graph)
+							PF_CHECK(Tests, SameGraphContent(*FallbackLoaded->Description.Graph, GraphBeforeFallbackSave));
+						PF_CHECK(Tests, std::abs(FallbackLoaded->Description.MetallicFactor - DetailsMetallic) < 1.0e-5f);
+						PF_CHECK(Tests, std::abs(FallbackLoaded->Description.RoughnessFactor - DetailsRoughness) < 1.0e-5f);
+					}
 					PF_CHECK(Tests, Documents.Close(FallbackIdentity, PulseForgeEditor::EditorDocumentCloseChoice::Discard, {},
 						[](const auto&) { return true; }) == PulseForgeEditor::EditorDocumentCloseStatus::Closed);
 					auto ReopenedFallback = Documents.Open(FallbackIdentity, FallbackAsset->ProjectRelativePath,

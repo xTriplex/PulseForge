@@ -318,6 +318,7 @@ namespace
 		bool CapturePresentation = false;
 		std::vector<EditorGraphCanvasNodePresentation> Presentation;
 		EditorGraphCanvasRect CanvasScreenBounds;
+		EditorGraphCanvasRect AddNodeButtonScreenBounds;
 		std::unordered_map<PulseForge::UUID, EditorGraphScreenPoint, PulseForge::UUIDHash> PinScreenPositions;
 		bool EmbeddedTimeline = false;
 		EditorGraph EmbeddedPublishedGraph;
@@ -1198,7 +1199,11 @@ namespace PulseForgeEditor
 		EditorDocumentSession& Session, std::string_view NodeTypeKey, double CanvasX, double CanvasY) const
 	{
 		auto* State = GetState(Session);
-		if (!m_Registered || Session.Identity.Kind != EditorDocumentKind::Graph || !State)
+		const bool RegisteredGraphSession = m_Registered && Session.Identity.Kind == EditorDocumentKind::Graph;
+		const bool ActiveEmbeddedSession = State && State->EmbeddedTimeline &&
+			Session.Identity.Kind != EditorDocumentKind::Graph &&
+			State->EmbeddedCommitHistory && State->EmbeddedApplyHistoryStep;
+		if (!State || (!RegisteredGraphSession && !ActiveEmbeddedSession))
 			return std::unexpected("The focused graph document is unavailable");
 		const auto Finished = FinishPropertyEdit(*State, m_Documents, Session);
 		if (!Finished.Error.empty()) return std::unexpected(Finished.Error);
@@ -1416,6 +1421,13 @@ namespace PulseForgeEditor
 	{
 		const auto* State = GetState(Session);
 		return State ? State->CanvasScreenBounds : EditorGraphCanvasRect{};
+	}
+
+	EditorGraphCanvasRect EditorGraphDocumentEditor::GetAddNodeButtonScreenBoundsForTesting(
+		const EditorDocumentSession& Session) const
+	{
+		const auto* State = GetState(Session);
+		return State ? State->AddNodeButtonScreenBounds : EditorGraphCanvasRect{};
 	}
 
 	void EditorGraphDocumentEditor::SetCanvasSettingsForTesting(EditorDocumentSession& Session, std::string Settings)
@@ -1905,8 +1917,14 @@ namespace PulseForgeEditor
 			State->Error.clear();
 			return true;
 		};
-		const bool RequestSearchFromToolbar = ImGui::Button("Add Node") && Focused &&
-			!Input.WantTextInput && !OtherInputOwner && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup);
+		State->AddNodeButtonScreenBounds = {};
+		const bool AddNodeButtonPressed = ImGui::Button("Add Node");
+		const ImVec2 AddNodeButtonMinimum = ImGui::GetItemRectMin();
+		const ImVec2 AddNodeButtonMaximum = ImGui::GetItemRectMax();
+		State->AddNodeButtonScreenBounds = { { AddNodeButtonMinimum.x, AddNodeButtonMinimum.y },
+			{ AddNodeButtonMaximum.x, AddNodeButtonMaximum.y } };
+		const bool RequestSearchFromToolbar = AddNodeButtonPressed && Focused &&
+			!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup);
 		bool RequestPasteFromToolbar = false;
 		ImGui::SameLine();
 		if (ImGui::Button("Undo"))
@@ -1924,8 +1942,8 @@ namespace PulseForgeEditor
 		if (ImGui::Button("Copy Selection"))
 			(void)PublishGraphClipboard(CaptureSelectedNodeIDs());
 		ImGui::SameLine();
-		RequestPasteFromToolbar = ImGui::Button("Paste Subgraph") && Focused && !Input.WantTextInput &&
-			!OtherInputOwner && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup);
+		RequestPasteFromToolbar = ImGui::Button("Paste Subgraph") && Focused &&
+			!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup);
 		ImGui::TextDisabled(State->EmbeddedTimeline ? "%s · saved Material source" :
 			"%s · authoring fixture; no compilation or execution", State->Schema.Key.c_str());
 		if (!State->Error.empty()) ImGui::TextColored(ImVec4(1.0f, 0.34f, 0.25f, 1.0f), "%s", State->Error.c_str());

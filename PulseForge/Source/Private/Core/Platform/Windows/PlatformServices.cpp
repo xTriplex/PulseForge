@@ -98,6 +98,25 @@ namespace PulseForge::Platform
 		return std::filesystem::path(Path.get());
 	}
 
+	std::filesystem::path MakePathLongPathCompatible(const std::filesystem::path& Path)
+	{
+		if (Path.empty() || !Path.is_absolute()) return Path;
+		std::filesystem::path Preferred = Path;
+		Preferred.make_preferred();
+		const std::wstring Value = Preferred.native();
+		if (Value.starts_with(L"\\\\?\\") || Value.starts_with(L"\\\\.\\")) return Preferred;
+		if (Value.starts_with(L"\\\\")) return std::filesystem::path(L"\\\\?\\UNC\\" + Value.substr(2));
+		return std::filesystem::path(L"\\\\?\\" + Value);
+	}
+
+	std::filesystem::path MakePathDisplayable(const std::filesystem::path& Path)
+	{
+		const std::wstring Value = Path.native();
+		if (Value.starts_with(L"\\\\?\\UNC\\")) return std::filesystem::path(L"\\\\" + Value.substr(8));
+		if (Value.starts_with(L"\\\\?\\")) return std::filesystem::path(Value.substr(4));
+		return Path;
+	}
+
 	std::expected<void, PathError> ReplaceFileAtomically(
 		const std::filesystem::path& TemporaryPath,
 		const std::filesystem::path& DestinationPath)
@@ -111,7 +130,9 @@ namespace PulseForge::Platform
 		bool ReplaceExisting)
 	{
 		const DWORD Flags = MOVEFILE_WRITE_THROUGH | (ReplaceExisting ? MOVEFILE_REPLACE_EXISTING : 0);
-		if (!MoveFileExW(TemporaryPath.c_str(), DestinationPath.c_str(), Flags))
+		const std::filesystem::path IoTemporaryPath = MakePathLongPathCompatible(TemporaryPath);
+		const std::filesystem::path IoDestinationPath = MakePathLongPathCompatible(DestinationPath);
+		if (!MoveFileExW(IoTemporaryPath.c_str(), IoDestinationPath.c_str(), Flags))
 			return std::unexpected(PathError{ "Windows could not publish the temporary file (error " +
 				std::to_string(GetLastError()) + ")" });
 		return {};

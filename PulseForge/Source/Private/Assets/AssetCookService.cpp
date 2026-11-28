@@ -52,7 +52,27 @@ namespace PulseForge
 
 		AssetCookError Error(AssetCookErrorCode Code, std::string Message, std::filesystem::path Path = {}, AssetID Asset = {})
 		{
-			return { Code, Asset, std::move(Path), std::move(Message) };
+			return { Code, Asset, Platform::MakePathDisplayable(Path), std::move(Message) };
+		}
+
+		std::string FilesystemFailure(std::string_view Context, const std::error_code& Failure)
+		{
+			return std::string(Context) + Failure.message() + " (system error " + std::to_string(Failure.value()) + ")";
+		}
+
+		std::filesystem::path PathForIo(const std::filesystem::path& Path, size_t ReservedPathCharacters = 0)
+		{
+			std::filesystem::path Preferred = Path;
+			Preferred.make_preferred();
+#if defined(_WIN32)
+			const std::wstring Native = Preferred.native();
+			const bool IsExtended = Native.starts_with(L"\\\\?\\") || Native.starts_with(L"\\\\.\\");
+			if (IsExtended || (Preferred.is_absolute() && Native.size() + ReservedPathCharacters >= 260))
+				return Platform::MakePathLongPathCompatible(Preferred);
+#else
+			(void)ReservedPathCharacters;
+#endif
+			return Preferred;
 		}
 
 		std::string PathUtf8(const std::filesystem::path& Path)
@@ -64,9 +84,11 @@ namespace PulseForge
 		std::expected<std::filesystem::path, AssetCookError> AbsoluteNormalized(const std::filesystem::path& Path)
 		{
 			std::error_code ErrorCode;
-			std::filesystem::path Absolute = std::filesystem::absolute(Path, ErrorCode);
+			std::filesystem::path Absolute = Path.is_absolute() ? Path : std::filesystem::absolute(Path, ErrorCode);
 			if (ErrorCode) return std::unexpected(Error(AssetCookErrorCode::InvalidRoot, "Could not make a path absolute: " + ErrorCode.message(), Path));
-			return Absolute.lexically_normal();
+			Absolute = Absolute.lexically_normal();
+			Absolute.make_preferred();
+			return Absolute;
 		}
 
 		bool IsSameOrWithin(const std::filesystem::path& Child, const std::filesystem::path& Parent)
@@ -84,7 +106,7 @@ namespace PulseForge
 			{
 				Current /= Component;
 				std::error_code StatusError;
-				const auto Status = std::filesystem::symlink_status(Current, StatusError);
+				const auto Status = std::filesystem::symlink_status(PathForIo(Current), StatusError);
 				if (StatusError == std::errc::no_such_file_or_directory) continue;
 				if (StatusError)
 					return std::unexpected(Error(AssetCookErrorCode::InvalidRoot,
@@ -99,17 +121,18 @@ namespace PulseForge
 		std::expected<std::vector<std::byte>, AssetCookError> ReadBounded(
 			const std::filesystem::path& Path, uint64_t Limit, AssetID Asset = {}, std::stop_token CancellationToken = {})
 		{
+			const std::filesystem::path IoPath = PathForIo(Path);
 			if (CancellationToken.stop_requested())
 				return std::unexpected(Error(AssetCookErrorCode::Cancelled, "Cook was cancelled before reading a source payload", Path, Asset));
 			std::error_code SizeError;
-			const uintmax_t Size = std::filesystem::file_size(Path, SizeError);
+			const uintmax_t Size = std::filesystem::file_size(IoPath, SizeError);
 			if (SizeError || Size > Limit || Size > static_cast<uintmax_t>((std::numeric_limits<size_t>::max)()) ||
 				Size > static_cast<uintmax_t>((std::numeric_limits<std::streamsize>::max)()))
 				return std::unexpected(Error(AssetCookErrorCode::SourceReadFailed,
 					SizeError ? "Could not inspect source payload: " + SizeError.message() : "Source payload exceeds its configured limit", Path, Asset));
 			if (CancellationToken.stop_requested())
 				return std::unexpected(Error(AssetCookErrorCode::Cancelled, "Cook was cancelled before allocating a source payload", Path, Asset));
-			std::ifstream Input(Path, std::ios::binary);
+			std::ifstream Input(IoPath, std::ios::binary);
 			if (!Input) return std::unexpected(Error(AssetCookErrorCode::SourceReadFailed, "Could not open source payload", Path, Asset));
 			std::vector<std::byte> Bytes(static_cast<size_t>(Size));
 			constexpr size_t ChunkBytes = 256 * 1024;
@@ -132,6 +155,7 @@ namespace PulseForge
 			const std::filesystem::path& Path, std::span<const std::byte> Bytes, std::stop_token CancellationToken,
 			const Assets::Detail::CookStagedWriteFailureForTesting* WriteFailurePolicy)
 		{
+			const std::filesystem::path IoPath = PathForIo(Path);
 			if (CancellationToken.stop_requested())
 				return std::unexpected(Error(AssetCookErrorCode::Cancelled, "Cook was cancelled before staging a file", Path));
 			if (WriteFailurePolicy && *WriteFailurePolicy)
@@ -146,9 +170,10 @@ namespace PulseForge
 				}
 			}
 			std::error_code CreateError;
-			std::filesystem::create_directories(Path.parent_path(), CreateError);
-			if (CreateError) return std::unexpected(Error(AssetCookErrorCode::StagingFailed, "Could not create staging directory: " + CreateError.message(), Path.parent_path()));
-			std::ofstream Output(Path, std::ios::binary | std::ios::trunc);
+			std::filesystem::create_directories(IoPath.parent_path(), CreateError);
+			if (CreateError) return std::unexpected(Error(AssetCookErrorCode::StagingFailed,
+				FilesystemFailure("Could not create staging directory: ", CreateError), IoPath.parent_path()));
+			std::ofstream Output(IoPath, std::ios::binary | std::ios::trunc);
 			if (!Output) return std::unexpected(Error(AssetCookErrorCode::StagingFailed, "Could not create staged payload", Path));
 			constexpr size_t ChunkBytes = 256 * 1024;
 			for (size_t Offset = 0; Offset < Bytes.size();)
@@ -357,7 +382,7 @@ namespace PulseForge
 				return std::unexpected(Error(AssetCookErrorCode::Cancelled, "Cook was cancelled after re-reading the project description", Request.SourceProjectFile));
 			const std::filesystem::path InputActionsPath = Request.SourceSnapshot->GetProjectRootPath() / "InputActions.json";
 			std::error_code InputError;
-			const bool InputPresent = std::filesystem::exists(InputActionsPath, InputError);
+			const bool InputPresent = std::filesystem::exists(PathForIo(InputActionsPath), InputError);
 			if (InputError || InputPresent != Plan.GameplayInputPresent)
 				return std::unexpected(Error(AssetCookErrorCode::SourceChanged, "Gameplay input defaults changed during cook", InputActionsPath));
 			if (Request.CancellationToken.stop_requested())
@@ -475,13 +500,14 @@ namespace PulseForge
 			std::set<std::filesystem::path> Expected;
 			for (const std::filesystem::path& File : ExpectedFiles) Expected.insert(File.lexically_normal());
 			std::error_code IterateError;
-			for (std::filesystem::recursive_directory_iterator It(Stage, IterateError), End; It != End && !IterateError; It.increment(IterateError))
+			for (std::filesystem::recursive_directory_iterator It(PathForIo(Stage, 160), IterateError), End;
+				It != End && !IterateError; It.increment(IterateError))
 			{
 				const auto Status = It->symlink_status(IterateError);
 				if (IterateError || std::filesystem::is_symlink(Status)) return false;
 				if (std::filesystem::is_regular_file(Status))
 				{
-					if (!Expected.contains(It->path().lexically_normal())) return false;
+					if (!Expected.contains(Platform::MakePathDisplayable(It->path()).lexically_normal())) return false;
 				}
 				else if (!std::filesystem::is_directory(Status)) return false;
 			}
@@ -495,7 +521,7 @@ namespace PulseForge
 			for (size_t Index = 0; Index < Files.size(); ++Index)
 			{
 				std::error_code StatusError;
-				const auto Status = std::filesystem::symlink_status(Files[Index], StatusError);
+				const auto Status = std::filesystem::symlink_status(PathForIo(Files[Index]), StatusError);
 				if (StatusError == std::errc::no_such_file_or_directory) continue;
 				if (StatusError || std::filesystem::is_symlink(Status) || !std::filesystem::is_regular_file(Status)) return false;
 				auto Bytes = ReadBounded(Files[Index], CookedAssetCatalog::MaximumPayloadBytes);
@@ -504,16 +530,18 @@ namespace PulseForge
 			}
 			std::error_code RemoveError;
 			for (const std::filesystem::path& File : Files)
-				if (!std::filesystem::remove(File, RemoveError) && RemoveError) return false;
+				if (!std::filesystem::remove(PathForIo(File), RemoveError) && RemoveError) return false;
 			std::vector<std::filesystem::path> Directories;
 			std::error_code IterateError;
-			for (std::filesystem::recursive_directory_iterator It(Stage, IterateError), End; It != End && !IterateError; It.increment(IterateError))
-				if (It->is_directory(IterateError) && !IterateError) Directories.push_back(It->path());
+			for (std::filesystem::recursive_directory_iterator It(PathForIo(Stage, 160), IterateError), End;
+				It != End && !IterateError; It.increment(IterateError))
+				if (It->is_directory(IterateError) && !IterateError)
+					Directories.push_back(Platform::MakePathDisplayable(It->path()));
 			if (IterateError) return false;
 			std::sort(Directories.begin(), Directories.end(), [](const auto& A, const auto& B) { return A.native().size() > B.native().size(); });
 			for (const auto& Directory : Directories)
-				if (!std::filesystem::remove(Directory, RemoveError) && RemoveError) return false;
-			return std::filesystem::remove(Stage, RemoveError) && !RemoveError;
+				if (!std::filesystem::remove(PathForIo(Directory), RemoveError) && RemoveError) return false;
+			return std::filesystem::remove(PathForIo(Stage), RemoveError) && !RemoveError;
 		}
 
 		struct ScopedCookStageCleanup final
@@ -784,7 +812,7 @@ namespace PulseForge
 		}
 		const std::filesystem::path InputActionsPath = Request.SourceSnapshot->GetProjectRootPath() / "InputActions.json";
 		std::error_code InputExistsError;
-		const bool HasInputActions = std::filesystem::exists(InputActionsPath, InputExistsError);
+		const bool HasInputActions = std::filesystem::exists(PathForIo(InputActionsPath), InputExistsError);
 		if (InputExistsError)
 			return std::unexpected(Error(AssetCookErrorCode::SourceReadFailed, "Could not inspect project gameplay input defaults: " + InputExistsError.message(), InputActionsPath));
 		if (HasInputActions)
@@ -828,26 +856,27 @@ namespace PulseForge
 			return std::unexpected(Error(AssetCookErrorCode::SourceChanged, "Cook plan no longer matches its retained source project and dependency snapshot"));
 		const auto& Request = Plan.Request;
 		std::error_code DirectoryError;
-		std::filesystem::create_directories(Request.OutputRoot, DirectoryError);
-		if (DirectoryError) return std::unexpected(Error(AssetCookErrorCode::StagingFailed, "Could not create cook output root: " + DirectoryError.message(), Request.OutputRoot));
 		auto OutputAbsolute = AbsoluteNormalized(Request.OutputRoot);
 		if (!OutputAbsolute) return std::unexpected(OutputAbsolute.error());
+		std::filesystem::create_directories(PathForIo(*OutputAbsolute, 160), DirectoryError);
+		if (DirectoryError) return std::unexpected(Error(AssetCookErrorCode::StagingFailed,
+			FilesystemFailure("Could not create cook output root: ", DirectoryError), *OutputAbsolute));
 		if (auto Links = RejectLinkedAncestors(*OutputAbsolute); !Links) return std::unexpected(Links.error());
 		const std::filesystem::path LockPath = *OutputAbsolute / ".pf-cook-lock";
-		if (!std::filesystem::create_directory(LockPath, DirectoryError))
+		if (!std::filesystem::create_directory(PathForIo(LockPath, 160), DirectoryError))
 			return std::unexpected(Error(AssetCookErrorCode::OutputConflict,
 				DirectoryError ? "Could not acquire cook output ownership: " + DirectoryError.message()
 					: "Another cook owns this destination or an interrupted cook lock requires inspection", LockPath));
 		struct LockGuard
 		{
 			std::filesystem::path Path;
-			~LockGuard() { std::error_code Ignored; std::filesystem::remove(Path, Ignored); }
+			~LockGuard() { std::error_code Ignored; std::filesystem::remove(PathForIo(Path), Ignored); }
 		} Lock{ LockPath };
 		const std::filesystem::path ManifestPath = *OutputAbsolute / CookedAssetCatalog::ManifestFileName;
 		std::optional<AssetContentFingerprint> ExistingManifestFingerprint;
 		std::shared_ptr<const CookedAssetCatalog> PreviousCatalog;
 		std::error_code ManifestStatusError;
-		const auto ManifestStatus = std::filesystem::symlink_status(ManifestPath, ManifestStatusError);
+		const auto ManifestStatus = std::filesystem::symlink_status(PathForIo(ManifestPath), ManifestStatusError);
 		if (ManifestStatusError != std::errc::no_such_file_or_directory && ManifestStatusError)
 			return std::unexpected(Error(AssetCookErrorCode::OutputConflict, "Could not inspect existing cook manifest: " + ManifestStatusError.message(), ManifestPath));
 		if (!ManifestStatusError && std::filesystem::exists(ManifestStatus))
@@ -1255,7 +1284,7 @@ namespace PulseForge
 		// interrupted staging data visibly contained by the lock that prevents another writer from entering.
 		const std::filesystem::path Stage = LockPath / "stage";
 		PF_INFO("Creating cooked generation staging directory ({} path characters)", Stage.native().size());
-		if (!std::filesystem::create_directory(Stage, DirectoryError) || DirectoryError)
+		if (!std::filesystem::create_directory(PathForIo(Stage, 160), DirectoryError) || DirectoryError)
 			return std::unexpected(Error(AssetCookErrorCode::StagingFailed, "Could not create unique cook staging directory: " + DirectoryError.message(), Stage));
 		PF_INFO("Cook generation staging directory created ({} path characters)", Stage.native().size());
 		std::vector<std::filesystem::path> StagedFiles;
@@ -1274,8 +1303,8 @@ namespace PulseForge
 			StagedFiles.push_back(Destination);
 			StagedExpectedBytes.emplace_back(Payloads[Index]);
 			if (Index == 0)
-				PF_INFO("Staging first cooked payload ({} bytes, {} path characters)",
-					Payloads[Index].size(), Destination.native().size());
+				PF_INFO("Staging first cooked payload ({} bytes, {} path characters, parent {} path characters)",
+					Payloads[Index].size(), Destination.native().size(), Destination.parent_path().native().size());
 			if (auto Written = WriteFile(Destination, Payloads[Index], Request.CancellationToken, WriteFailurePolicy); !Written)
 				return std::unexpected(Written.error());
 			if (Index == 0)
@@ -1288,10 +1317,10 @@ namespace PulseForge
 			return std::unexpected(Error(AssetCookErrorCode::Cancelled, "Cook was cancelled before cooked generation publication"));
 		const std::filesystem::path GenerationDirectory = *OutputAbsolute / "g" / Generation;
 		if (auto Links = RejectLinkedAncestors(GenerationDirectory); !Links) return std::unexpected(Links.error());
-		std::filesystem::create_directories(GenerationDirectory.parent_path(), DirectoryError);
+		std::filesystem::create_directories(PathForIo(GenerationDirectory.parent_path(), 40), DirectoryError);
 		if (DirectoryError) return std::unexpected(Error(AssetCookErrorCode::StagingFailed, "Could not create generation directory: " + DirectoryError.message(), GenerationDirectory.parent_path()));
 		std::error_code ExistsError;
-		const bool GenerationExists = std::filesystem::exists(GenerationDirectory, ExistsError);
+		const bool GenerationExists = std::filesystem::exists(PathForIo(GenerationDirectory), ExistsError);
 		if (ExistsError) return std::unexpected(Error(AssetCookErrorCode::OutputConflict, "Could not inspect existing cooked generation: " + ExistsError.message(), GenerationDirectory));
 		if (GenerationExists)
 		{
@@ -1303,21 +1332,22 @@ namespace PulseForge
 					return std::unexpected(Error(AssetCookErrorCode::Cancelled, "Cook was cancelled while validating deterministic payloads"));
 				const std::filesystem::path Existing = *OutputAbsolute / std::filesystem::u8path(Entries[Index].RelativePayloadPath);
 				std::error_code ExistingStatusError;
-				const auto ExistingStatus = std::filesystem::symlink_status(Existing, ExistingStatusError);
+				const auto ExistingStatus = std::filesystem::symlink_status(PathForIo(Existing), ExistingStatusError);
 				if (ExistingStatusError == std::errc::no_such_file_or_directory)
 				{
-					const std::filesystem::path Staged = Stage / "p" / std::filesystem::u8path(Entries[Index].RelativePayloadPath);
+					const std::filesystem::path Staged =
+						Stage / "p" / std::filesystem::u8path(Entries[Index].RelativePayloadPath);
 					if (auto Links = RejectLinkedAncestors(Existing); !Links)
 						return std::unexpected(Error(AssetCookErrorCode::OutputConflict, Links.error().Message, Existing, Entries[Index].Asset));
 					std::error_code ParentError;
-					std::filesystem::create_directories(Existing.parent_path(), ParentError);
+					std::filesystem::create_directories(PathForIo(Existing.parent_path(), 40), ParentError);
 					if (ParentError)
 						return std::unexpected(Error(AssetCookErrorCode::StagingFailed,
 							"Could not restore a missing deterministic payload parent: " + ParentError.message(), Existing.parent_path(), Entries[Index].Asset));
 					if (auto Links = RejectLinkedAncestors(Existing); !Links)
 						return std::unexpected(Error(AssetCookErrorCode::OutputConflict, Links.error().Message, Existing, Entries[Index].Asset));
 					std::error_code LinkError;
-					std::filesystem::create_hard_link(Staged, Existing, LinkError);
+					std::filesystem::create_hard_link(PathForIo(Staged), PathForIo(Existing), LinkError);
 					if (LinkError)
 						return std::unexpected(Error(AssetCookErrorCode::OutputConflict,
 							"Could not restore a missing deterministic payload without replacing an existing file: " + LinkError.message(), Existing, Entries[Index].Asset));
@@ -1335,11 +1365,11 @@ namespace PulseForge
 		else
 		{
 			std::filesystem::path StagedGeneration = Stage / "p" / "g" / Generation;
-			std::filesystem::create_directories(GenerationDirectory.parent_path(), DirectoryError);
+			std::filesystem::create_directories(PathForIo(GenerationDirectory.parent_path(), 40), DirectoryError);
 			if (DirectoryError) return std::unexpected(Error(AssetCookErrorCode::StagingFailed, "Could not prepare generation parent", GenerationDirectory.parent_path()));
 			if (Request.CancellationToken.stop_requested())
 				return std::unexpected(Error(AssetCookErrorCode::Cancelled, "Cook was cancelled before publishing cooked payloads"));
-			std::filesystem::rename(StagedGeneration, GenerationDirectory, DirectoryError);
+			std::filesystem::rename(PathForIo(StagedGeneration), PathForIo(GenerationDirectory), DirectoryError);
 			if (DirectoryError) return std::unexpected(Error(AssetCookErrorCode::OutputConflict, "Could not publish complete cooked generation: " + DirectoryError.message(), GenerationDirectory));
 		}
 
@@ -1355,7 +1385,7 @@ namespace PulseForge
 		if (Request.CancellationToken.stop_requested())
 			return std::unexpected(Error(AssetCookErrorCode::Cancelled, "Cook was cancelled before manifest publication"));
 		std::error_code ManifestCheckError;
-		const auto CurrentManifestStatus = std::filesystem::symlink_status(ManifestPath, ManifestCheckError);
+		const auto CurrentManifestStatus = std::filesystem::symlink_status(PathForIo(ManifestPath), ManifestCheckError);
 		if (ManifestCheckError != std::errc::no_such_file_or_directory && ManifestCheckError)
 			return std::unexpected(Error(AssetCookErrorCode::OutputConflict, "Could not revalidate existing manifest before publication", ManifestPath));
 		const bool ManifestExists = !ManifestCheckError && std::filesystem::exists(CurrentManifestStatus);
@@ -1375,9 +1405,9 @@ namespace PulseForge
 		std::error_code CleanupError;
 		const bool Cleaned = StageCleanup.Cleanup();
 		PF_INFO("Cook staging cleanup completed: {}", Cleaned);
-		AssetCookReport Report{ ManifestPath, Generation, PayloadBytes, Entries.size() };
+		AssetCookReport Report{ Platform::MakePathDisplayable(ManifestPath), Generation, PayloadBytes, Entries.size() };
 		Report.StagingCleanupPending = !Cleaned;
-		if (!Cleaned) Report.RetainedStagingPath = Stage;
+		if (!Cleaned) Report.RetainedStagingPath = Platform::MakePathDisplayable(Stage);
 		if (PreviousCatalog)
 		{
 			std::set<std::string> CurrentPayloads;
@@ -1385,9 +1415,10 @@ namespace PulseForge
 			for (const CookedAssetEntry& OldEntry : PreviousCatalog->GetEntries())
 			{
 				if (CurrentPayloads.contains(OldEntry.RelativePayloadPath)) continue;
-				const std::filesystem::path ObsoletePath = *OutputAbsolute / std::filesystem::u8path(OldEntry.RelativePayloadPath);
+				const std::filesystem::path ObsoletePath =
+					*OutputAbsolute / std::filesystem::u8path(OldEntry.RelativePayloadPath);
 				std::error_code StatusError;
-				const auto Status = std::filesystem::symlink_status(ObsoletePath, StatusError);
+				const auto Status = std::filesystem::symlink_status(PathForIo(ObsoletePath), StatusError);
 				const auto SafePath = RejectLinkedAncestors(ObsoletePath);
 				if (StatusError == std::errc::no_such_file_or_directory) continue;
 				bool Removed = false;
@@ -1398,7 +1429,7 @@ namespace PulseForge
 					{
 						const CookedAssetDigest ActualDigest = CookedAssetCatalog::ComputePayloadDigest(*ObsoleteBytes);
 						if (ActualDigest.Algorithm == OldEntry.DigestAlgorithm && ActualDigest.Value == OldEntry.Digest)
-							Removed = std::filesystem::remove(ObsoletePath, StatusError) && !StatusError;
+							Removed = std::filesystem::remove(PathForIo(ObsoletePath), StatusError) && !StatusError;
 					}
 				}
 				if (!Removed) Report.RetainedStalePayloads.push_back(ObsoletePath);
