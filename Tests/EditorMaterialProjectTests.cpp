@@ -2926,9 +2926,11 @@ namespace
 			FallbackGraph.Nodes = {
 				{ PulseForge::UUID(90, 2), MaterialGraphNodeKind::ColorConstant, 0.0f, {}, 80.0, 80.0 },
 				{ PulseForge::UUID(90, 3), MaterialGraphNodeKind::PbrOutput, 0.0f, {}, 520.0, 80.0 },
-				{ PulseForge::UUID(90, 4), MaterialGraphNodeKind::FloatConstant, 0.61f, {}, 80.0, 320.0 }
+				{ PulseForge::UUID(90, 4), MaterialGraphNodeKind::FloatConstant, 0.61f, {}, 80.0, 320.0 },
+				{ PulseForge::UUID(90, 5), MaterialGraphNodeKind::ColorConstant, 0.0f, {}, 80.0, 520.0 }
 			};
 			FallbackGraph.Nodes.front().Color = { 0.24f, 0.36f, 0.48f };
+			FallbackGraph.Nodes.back().Color = { 1.5f, -0.25f, 0.48f };
 			FallbackGraph.Connections = {
 				{ PulseForge::UUID(91, 1), PulseForge::UUID(90, 2), PulseForge::UUID(90, 3), 0 }
 			};
@@ -3056,6 +3058,64 @@ namespace
 											static_cast<float>(Maximum.X), static_cast<float>(Maximum.Y) };
 									}
 							return std::nullopt;
+						};
+						const auto ColorPinControl = [&](PulseForge::UUID NodeID) -> std::optional<std::array<float, 4>>
+						{
+							const auto Graph = CanvasGraph();
+							const auto Node = std::find_if(Graph.Nodes.begin(), Graph.Nodes.end(),
+								[NodeID](const auto& Candidate) { return Candidate.ID == NodeID; });
+							if (Node == Graph.Nodes.end()) return std::nullopt;
+							const auto ColorPin = std::find_if(Node->Pins.begin(), Node->Pins.end(),
+								[](const auto& Pin) { return Pin.Key == "color"; });
+							if (ColorPin == Node->Pins.end()) return std::nullopt;
+							const auto Presentations = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::GetPresentation(
+								*FallbackCanvas, *FallbackEmbedded);
+							for (const auto& PresentedNode : Presentations)
+								for (const auto& Pin : PresentedNode.Pins)
+									if (Pin.PinID == ColorPin->ID && Pin.PropertyControl)
+									{
+										const auto Minimum = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::CanvasToScreen(
+											*FallbackCanvas, *FallbackEmbedded, Pin.PropertyControl->Minimum);
+										const auto Maximum = PulseForgeEditor::EditorGraphDocumentEditorTestAccess::CanvasToScreen(
+											*FallbackCanvas, *FallbackEmbedded, Pin.PropertyControl->Maximum);
+										return std::array<float, 4>{ static_cast<float>(Minimum.X), static_cast<float>(Minimum.Y),
+											static_cast<float>(Maximum.X), static_cast<float>(Maximum.Y) };
+									}
+							return std::nullopt;
+						};
+						const auto ColorPinDefault = [&](PulseForge::UUID NodeID) -> std::optional<PulseForgeEditor::EditorGraphVector3>
+						{
+							const auto Graph = CanvasGraph();
+							const auto Node = std::find_if(Graph.Nodes.begin(), Graph.Nodes.end(),
+								[NodeID](const auto& Candidate) { return Candidate.ID == NodeID; });
+							if (Node == Graph.Nodes.end()) return std::nullopt;
+							const auto Pin = std::find_if(Node->Pins.begin(), Node->Pins.end(),
+								[](const auto& Candidate) { return Candidate.Key == "color"; });
+							if (Pin == Node->Pins.end() || !std::holds_alternative<PulseForgeEditor::EditorGraphVector3>(Pin->DefaultValue))
+								return std::nullopt;
+							return std::get<PulseForgeEditor::EditorGraphVector3>(Pin->DefaultValue);
+						};
+						const auto TypeColorComponent = [&](PulseForge::UUID NodeID, size_t Component, const char* Typed)
+						{
+							const auto Bounds = ColorPinControl(NodeID);
+							PF_CHECK(Tests, Bounds.has_value() && Component < 3);
+							if (!Bounds || Component >= 3) return;
+							const float Gap = ImGui::GetStyle().ItemInnerSpacing.x;
+							const float FieldWidth = ((*Bounds)[2] - (*Bounds)[0] - 2.0f * Gap) / 3.0f;
+							const std::array<float, 2> Point{
+								(*Bounds)[0] + Component * (FieldWidth + Gap) + FieldWidth * 0.5f,
+								((*Bounds)[1] + (*Bounds)[3]) * 0.5f };
+							const bool RestoreMacBehavior = FallbackIO.ConfigMacOSXBehaviors;
+							FallbackIO.ConfigMacOSXBehaviors = false;
+							DrawFallbackFrame(Point, false, true);
+							DrawFallbackFrame(Point, true, true);
+							DrawFallbackFrame(Point, false);
+							DrawFallbackFrame(Point, false, false, ImGuiKey_None, false, Typed);
+							DrawFallbackFrame(Point, false, false, ImGuiKey_Enter, true);
+							DrawFallbackFrame(Point, false, false, ImGuiKey_Enter, false);
+							FallbackIO.ConfigMacOSXBehaviors = RestoreMacBehavior;
+							Drafts.FinalizePendingEdits(ProjectValue, false, Documents);
+							DrawFallbackFrame();
 						};
 						const auto DragDetailsControl = [&](std::optional<std::array<float, 4>> Bounds, float DeltaX)
 						{
@@ -3198,6 +3258,89 @@ namespace
 					PF_CHECK(Tests, CanvasGraph() == GraphAfterToolbarNodes && Drafts.IsDirty(ProjectValue, FallbackAsset->ID));
 					PF_CHECK(Tests, EditorRegistry.Save(*FallbackSession) &&
 						!Drafts.IsDirty(ProjectValue, FallbackAsset->ID) && !FallbackSession->IsDirty());
+					// Exercise the Color Constant's three real shared-canvas scalar controls. A value
+					// that normalizes to the existing endpoint must not create a revision or history state.
+					const PulseForgeEditor::EditorGraphVector3 InitialColorValue{ 0.24, 0.36, 0.48 };
+					const PulseForgeEditor::EditorGraphVector3 ExistingOutOfRangeColor{ 1.5, -0.25, 0.48 };
+					const auto NearColor = [](const std::optional<PulseForgeEditor::EditorGraphVector3>& Actual,
+						const PulseForgeEditor::EditorGraphVector3& Expected)
+					{
+						return Actual && std::abs(Actual->X - Expected.X) < 1.0e-5 &&
+							std::abs(Actual->Y - Expected.Y) < 1.0e-5 && std::abs(Actual->Z - Expected.Z) < 1.0e-5;
+					};
+					const auto ColorBeforeEdits = ColorPinDefault(PulseForge::UUID(90, 2));
+					PF_CHECK(Tests, NearColor(ColorBeforeEdits, InitialColorValue));
+					PF_CHECK(Tests, NearColor(ColorPinDefault(PulseForge::UUID(90, 5)), ExistingOutOfRangeColor));
+					const auto ColorHistoryBefore = Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID);
+					const auto ColorRevisionBefore = Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID);
+					TypeColorComponent(PulseForge::UUID(90, 2), 0, "-2.5");
+					const auto RedClamped = ColorPinDefault(PulseForge::UUID(90, 2));
+					PF_CHECK(Tests, RedClamped && RedClamped->X == 0.0 && std::abs(RedClamped->Y - 0.36) < 1.0e-5 &&
+						std::abs(RedClamped->Z - 0.48) < 1.0e-5 &&
+						Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID) == ColorHistoryBefore + 1);
+					TypeColorComponent(PulseForge::UUID(90, 2), 1, "2.5");
+					const auto GreenClamped = ColorPinDefault(PulseForge::UUID(90, 2));
+					PF_CHECK(Tests, GreenClamped && GreenClamped->X == 0.0 && GreenClamped->Y == 1.0 &&
+						std::abs(GreenClamped->Z - 0.48) < 1.0e-5 &&
+						Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID) == ColorHistoryBefore + 2);
+					const auto NoOpAtColorBoundRevision = Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID);
+					const auto NoOpAtColorBoundHistory = Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID);
+					TypeColorComponent(PulseForge::UUID(90, 2), 1, "1.25");
+					PF_CHECK(Tests, ColorPinDefault(PulseForge::UUID(90, 2)) == GreenClamped &&
+						Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID) == NoOpAtColorBoundRevision &&
+						Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID) == NoOpAtColorBoundHistory);
+					TypeColorComponent(PulseForge::UUID(90, 2), 2, "0.375");
+					const auto ColorAfterEdits = ColorPinDefault(PulseForge::UUID(90, 2));
+					PF_CHECK(Tests, ColorAfterEdits && ColorAfterEdits->X == 0.0 && ColorAfterEdits->Y == 1.0 &&
+						ColorAfterEdits->Z == 0.375 && Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID) == ColorRevisionBefore + 3 &&
+						Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID) == ColorHistoryBefore + 3 &&
+						Drafts.IsDirty(ProjectValue, FallbackAsset->ID));
+					for (const auto Expected : { *GreenClamped, *RedClamped, InitialColorValue })
+					{
+						PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*FallbackSession,
+							PulseForgeEditor::EditorDocumentCommand::Undo));
+						DrawFallbackFrame();
+						const auto Undone = ColorPinDefault(PulseForge::UUID(90, 2));
+						PF_CHECK(Tests, NearColor(Undone, Expected));
+					}
+					PF_CHECK(Tests, !Drafts.IsDirty(ProjectValue, FallbackAsset->ID) && !FallbackSession->IsDirty());
+					PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*FallbackSession,
+						PulseForgeEditor::EditorDocumentCommand::Redo));
+					DrawFallbackFrame();
+					const auto RedoneRed = ColorPinDefault(PulseForge::UUID(90, 2));
+					PF_CHECK(Tests, NearColor(RedoneRed, *RedClamped));
+					PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*FallbackSession,
+						PulseForgeEditor::EditorDocumentCommand::Redo));
+					DrawFallbackFrame();
+					const auto RedoneGreen = ColorPinDefault(PulseForge::UUID(90, 2));
+					PF_CHECK(Tests, NearColor(RedoneGreen, *GreenClamped));
+					PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*FallbackSession,
+						PulseForgeEditor::EditorDocumentCommand::Redo));
+					DrawFallbackFrame();
+					PF_CHECK(Tests, ColorPinDefault(PulseForge::UUID(90, 2)) == ColorAfterEdits);
+					PF_CHECK(Tests, EditorRegistry.Save(*FallbackSession) && !Drafts.IsDirty(ProjectValue, FallbackAsset->ID));
+					const auto CleanColorRevision = Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID);
+					const auto CleanColorHistory = Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID);
+					TypeColorComponent(PulseForge::UUID(90, 2), 1, "1.25");
+					TypeColorComponent(PulseForge::UUID(90, 2), 0, "nan");
+					PF_CHECK(Tests, ColorPinDefault(PulseForge::UUID(90, 2)) == ColorAfterEdits &&
+						Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID) == CleanColorRevision &&
+						Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID) == CleanColorHistory &&
+						!Drafts.IsDirty(ProjectValue, FallbackAsset->ID) && !FallbackSession->IsDirty());
+					const auto LegacyEditHistory = Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID);
+					TypeColorComponent(PulseForge::UUID(90, 5), 2, "0.625");
+					const PulseForgeEditor::EditorGraphVector3 EditedOutOfRangeColor{ 1.5, -0.25, 0.625 };
+					PF_CHECK(Tests, NearColor(ColorPinDefault(PulseForge::UUID(90, 5)), EditedOutOfRangeColor) &&
+						Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID) == LegacyEditHistory + 1);
+					PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*FallbackSession,
+						PulseForgeEditor::EditorDocumentCommand::Undo));
+					DrawFallbackFrame();
+					PF_CHECK(Tests, NearColor(ColorPinDefault(PulseForge::UUID(90, 5)), ExistingOutOfRangeColor));
+					PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*FallbackSession,
+						PulseForgeEditor::EditorDocumentCommand::Redo));
+					DrawFallbackFrame();
+					PF_CHECK(Tests, NearColor(ColorPinDefault(PulseForge::UUID(90, 5)), EditedOutOfRangeColor));
+					PF_CHECK(Tests, EditorRegistry.Save(*FallbackSession) && !Drafts.IsDirty(ProjectValue, FallbackAsset->ID));
 
 
 					const auto TypeDetailsFactor = [&](bool Metallic, const char* Typed)
@@ -3528,6 +3671,8 @@ namespace
 							std::abs(Drafts.FindDraft(ProjectValue, FallbackAsset->ID)->RoughnessFactor - DetailsRoughness) < 1.0e-5f &&
 							std::abs(PinDefault("metallic") - DetailsMetallic) < 1.0e-5 &&
 							std::abs(PinDefault("roughness") - DetailsRoughness) < 1.0e-5 &&
+							ColorPinDefault(PulseForge::UUID(90, 2)) == ColorAfterEdits &&
+							NearColor(ColorPinDefault(PulseForge::UUID(90, 5)), EditedOutOfRangeColor) &&
 							!Drafts.IsDirty(ProjectValue, FallbackAsset->ID));
 						DragDetailsControl(PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::RoughnessControlBounds(MaterialPanel), 4.0f);
 					PF_CHECK(Tests, Drafts.IsDirty(ProjectValue, FallbackAsset->ID) &&

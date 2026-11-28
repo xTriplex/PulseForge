@@ -33,6 +33,16 @@ namespace
 	constexpr float GraphRerouteWidth = 40.0f;
 	constexpr float GraphRerouteHeight = 22.0f;
 
+	double NormalizeNumericEditValue(double Candidate, double Current,
+		const std::optional<EditorGraphNumericEditPolicy>& Policy)
+	{
+		if (!std::isfinite(Candidate)) return Current;
+		if (!Policy) return Candidate;
+		if (Policy->Minimum) Candidate = (std::max)(Candidate, *Policy->Minimum);
+		if (Policy->Maximum) Candidate = (std::min)(Candidate, *Policy->Maximum);
+		return Candidate;
+	}
+
 	struct GraphDocumentState;
 	struct PinAnchorMeasurement
 	{
@@ -2675,12 +2685,7 @@ namespace PulseForgeEditor
 					Changed = ImGui::InputDouble(Widget.c_str(), &Number, Step, FastStep, "%.3f");
 					if (Changed)
 					{
-						if (!std::isfinite(Number)) Number = std::get<double>(Value);
-						else if (NumericEdit)
-						{
-							if (NumericEdit->Minimum) Number = (std::max)(Number, *NumericEdit->Minimum);
-							if (NumericEdit->Maximum) Number = (std::min)(Number, *NumericEdit->Maximum);
-						}
+						Number = NormalizeNumericEditValue(Number, std::get<double>(Value), NumericEdit);
 						Value = Number;
 					}
 				}
@@ -2688,9 +2693,21 @@ namespace PulseForgeEditor
 				{
 					auto Vector = std::get<EditorGraphVector3>(Value);
 					std::array<double, 3> Components{ Vector.X, Vector.Y, Vector.Z };
+					const std::array<double, 3> OriginalComponents = Components;
 					Changed = ImGui::InputScalarN(Widget.c_str(), ImGuiDataType_Double, Components.data(),
 						static_cast<int>(Components.size()), nullptr, nullptr, "%.3f");
-					if (Changed) Value = EditorGraphVector3{ Components[0], Components[1], Components[2] };
+					if (Changed)
+					{
+						if (const auto& NumericEdit = Row.Definition->NumericEdit)
+						{
+							for (size_t Component = 0; Component < Components.size(); ++Component)
+								if (Components[Component] != OriginalComponents[Component])
+									Components[Component] = NormalizeNumericEditValue(Components[Component],
+										OriginalComponents[Component], NumericEdit);
+							Changed = Components != OriginalComponents;
+						}
+						if (Changed) Value = EditorGraphVector3{ Components[0], Components[1], Components[2] };
+					}
 				}
 				else if (Pin.Type == EditorGraphPinType::Boolean)
 				{

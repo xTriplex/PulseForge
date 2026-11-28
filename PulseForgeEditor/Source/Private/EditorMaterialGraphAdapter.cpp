@@ -218,6 +218,8 @@ namespace PulseForgeEditor
 		const auto Output = EditorGraphPinDirection::Output;
 		const auto Input = EditorGraphPinDirection::Input;
 		const auto Always = EditorGraphPinDefaultControl::Always;
+		const EditorGraphNumericEditPolicy UnitIntervalEdit{ .Step = 0.01, .FastStep = 0.01,
+			.Minimum = 0.0, .Maximum = 1.0 };
 		Schema.Nodes = {
 			{ "pulseforge.material.float-constant", "Scalar Constant",
 				{ MakePin("value", "Value", Output, EditorGraphPinType::Float, 0.0, Always) } },
@@ -250,8 +252,13 @@ namespace PulseForgeEditor
 		if (OutputDefinition != Schema.Nodes.end())
 			for (auto& Pin : OutputDefinition->Pins)
 				if (Pin.Key == "metallic" || Pin.Key == "roughness")
-					Pin.NumericEdit = EditorGraphNumericEditPolicy{ .Step = 0.01, .FastStep = 0.01,
-						.Minimum = 0.0, .Maximum = 1.0 };
+					Pin.NumericEdit = UnitIntervalEdit;
+		auto ColorConstantDefinition = std::find_if(Schema.Nodes.begin(), Schema.Nodes.end(), [](const auto& Node)
+			{ return Node.TypeKey == "pulseforge.material.color-constant"; });
+		if (ColorConstantDefinition != Schema.Nodes.end())
+			for (auto& Pin : ColorConstantDefinition->Pins)
+				if (Pin.Key == "color")
+					Pin.NumericEdit = UnitIntervalEdit;
 		return Schema;
 	}
 
