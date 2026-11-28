@@ -34,6 +34,8 @@ namespace PulseForge
 		size_t GraphMaterialCompiledCodeHighWaterEntries = 0;
 		size_t GraphMaterialCompiledCodeHighWaterCapacityBytes = 0;
 		uint64_t GraphMaterialCompileRequests = 0;
+		uint64_t GraphMaterialAdmissionAttempts = 0;
+		uint64_t GraphMaterialAdmissionDeferrals = 0;
 		uint64_t GraphMaterialCompileFailures = 0;
 		uint64_t GraphMaterialDxcProcessLaunches = 0;
 		uint64_t GraphMaterialShaderCreations = 0;

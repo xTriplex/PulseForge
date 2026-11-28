@@ -319,19 +319,23 @@ namespace PulseForge
 						"Blueprint program changed or became invalid during cook: " + Program.error().Message,
 						Product.SourcePath, Product.Asset));
 				if (Program->GetSourceRevision() == 0) continue;
-				const std::filesystem::path GraphPath = Request.SourceSnapshot->GetProjectRootPath() /
-					GetBlueprintGraphSourceRelativePath(Product.Asset);
-				std::ifstream GraphInput(GraphPath, std::ios::binary);
-				if (!GraphInput)
+				auto GraphSource = ReadBlueprintGraphSource(Request.SourceSnapshot->GetProjectRootPath(), Product.Asset,
+					BlueprintMaximumAssetBytes, Request.CancellationToken);
+				if (!GraphSource)
+				{
+					if (Request.CancellationToken.stop_requested())
+						return std::unexpected(Error(AssetCookErrorCode::Cancelled,
+							"Cook was cancelled while revalidating Blueprint graph source", Product.SourcePath, Product.Asset));
 					return std::unexpected(Error(AssetCookErrorCode::SourceChanged,
-						"Blueprint graph source is missing for the current compiled program", GraphPath, Product.Asset));
-				auto GraphBytes = ReadBounded(GraphPath, BlueprintMaximumAssetBytes, Product.Asset, Request.CancellationToken);
-				if (!GraphBytes)
+						"Blueprint graph source could not be revalidated: " + GraphSource.error(), {}, Product.Asset));
+				}
+				if (GraphSource->Missing)
 					return std::unexpected(Error(AssetCookErrorCode::SourceChanged,
-						"Blueprint graph source could not be revalidated", GraphPath, Product.Asset));
-				if (!VerifyBlueprintSourcePair(*Program, std::span<const std::byte>(*GraphBytes), GraphPath))
+						"Blueprint graph source is missing for the current compiled program", GraphSource->Path, Product.Asset));
+				const auto GraphBytes = std::as_bytes(std::span<const char>(GraphSource->Bytes.data(), GraphSource->Bytes.size()));
+				if (!VerifyBlueprintSourcePair(*Program, GraphBytes, GraphSource->Path))
 					return std::unexpected(Error(AssetCookErrorCode::SourceChanged,
-						"Compiled Blueprint program does not match the current graph source", GraphPath, Product.Asset));
+						"Compiled Blueprint program does not match the current graph source", GraphSource->Path, Product.Asset));
 			}
 			if (auto ReadSet = AssetDependencyExtractor::ValidateInputReceipts(
 				Request.SourceSnapshot->GetProjectRootPath(), Request.SourceSnapshot->GetInputReadSet(), Request.CancellationToken); !ReadSet)
@@ -1130,20 +1134,24 @@ namespace PulseForge
 					uint64_t CookedSourceRevision = Parsed->GetSourceRevision();
 					if (Parsed->GetSourceRevision() != 0)
 					{
-						const std::filesystem::path GraphPath = Request.SourceSnapshot->GetProjectRootPath() /
-							GetBlueprintGraphSourceRelativePath(Product.Asset);
-						std::ifstream GraphInput(GraphPath, std::ios::binary);
-						if (!GraphInput)
+						auto GraphSource = ReadBlueprintGraphSource(Request.SourceSnapshot->GetProjectRootPath(), Product.Asset,
+							BlueprintMaximumAssetBytes, Request.CancellationToken);
+						if (!GraphSource)
+						{
+							if (Request.CancellationToken.stop_requested())
+								return std::unexpected(Error(AssetCookErrorCode::Cancelled,
+									"Cook was cancelled while reading Blueprint graph source", Product.SourcePath, Product.Asset));
 							return std::unexpected(Error(AssetCookErrorCode::ProductProcessingFailed,
-								"Blueprint graph source is missing for the current compiled program", GraphPath, Product.Asset));
-						auto GraphBytes = ReadBounded(GraphPath, BlueprintMaximumAssetBytes, Product.Asset, Request.CancellationToken);
-						if (!GraphBytes)
+								"Blueprint graph source could not be read: " + GraphSource.error(), {}, Product.Asset));
+						}
+						if (GraphSource->Missing)
 							return std::unexpected(Error(AssetCookErrorCode::ProductProcessingFailed,
-								"Blueprint graph source could not be read", GraphPath, Product.Asset));
-						if (!VerifyBlueprintSourcePair(*Parsed, std::span<const std::byte>(*GraphBytes), GraphPath))
+								"Blueprint graph source is missing for the current compiled program", GraphSource->Path, Product.Asset));
+						const auto GraphBytes = std::as_bytes(std::span<const char>(GraphSource->Bytes.data(), GraphSource->Bytes.size()));
+						if (!VerifyBlueprintSourcePair(*Parsed, GraphBytes, GraphSource->Path))
 							return std::unexpected(Error(AssetCookErrorCode::ProductProcessingFailed,
-								"Compiled Blueprint program does not match the current graph source", GraphPath, Product.Asset));
-						CookedSourceRevision = ComputeBlueprintSourceRevision(*GraphBytes);
+								"Compiled Blueprint program does not match the current graph source", GraphSource->Path, Product.Asset));
+						CookedSourceRevision = ComputeBlueprintSourceRevision(GraphBytes);
 					}
 					std::vector<BlueprintEventProgramSource> Events;
 					Events.reserve(Parsed->GetEvents().size());

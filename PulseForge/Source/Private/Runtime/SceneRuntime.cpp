@@ -1495,7 +1495,7 @@ namespace PulseForge
 			}
 		}
 
-		void ReconcileBlueprintEntities(Scene& SceneValue, const SceneRuntimeServices& Services)
+		bool ReconcileBlueprintEntities(Scene& SceneValue, const SceneRuntimeServices& Services)
 		{
 			std::unordered_map<UUID, Entity, UUIDHash> LiveEntities;
 			const std::vector<Entity> Entities = SceneValue.GetEntities();
@@ -1587,9 +1587,15 @@ namespace PulseForge
 				bool Deferred = false;
 				DispatchBlueprintEvent(SceneValue, EntityValue, BlueprintEventKind::OnCreate, Services, {}, &Deferred);
 				if (!Deferred) PendingBlueprintCreates.erase(Pending);
-				else break;
+				if (BoundaryRequestStatus == RequestStatus::Pending || BoundaryRequestStatus == RequestStatus::Committed)
+				{
+					ApplyQueuedEntityDestructions(SceneValue);
+					return true;
+				}
+				if (Deferred) break;
 			}
 			ApplyQueuedEntityDestructions(SceneValue);
+			return BoundaryRequestStatus == RequestStatus::Pending || BoundaryRequestStatus == RequestStatus::Committed;
 		}
 	};
 
@@ -2424,7 +2430,8 @@ namespace PulseForge
 		if (m_Impl->BoundaryRequestStatus == Impl::RequestStatus::Pending ||
 			m_Impl->BoundaryRequestStatus == Impl::RequestStatus::Committed)
 			return MakeFrameResult();
-		m_Impl->ReconcileBlueprintEntities(Source, m_Impl->Services);
+		if (m_Impl->ReconcileBlueprintEntities(Source, m_Impl->Services))
+			return MakeFrameResult();
 		if (auto Result = m_Impl->Scripting->ServicePendingReloads(Source); !Result)
 			return std::unexpected(MakeError(SceneRuntimeErrorCode::UpdateFailed, SceneRuntimeSubsystem::Scripting,
 				"Could not service queued script reloads: " + Result.error().Message));
@@ -2596,15 +2603,18 @@ namespace PulseForge
 			const auto Current = Source.FindEntity(Identifier);
 			return Current && *Current == Target;
 		};
+		bool BlueprintContactDispatchDeferred = false;
 		for (size_t ContactIndex = 0; ContactIndex < ContactEventsToDispatch; ++ContactIndex)
 		{
-			auto& Delivery = m_Impl->PendingContactEvents.front();
+			auto& Delivery = m_Impl->PendingContactEvents[ContactIndex];
 			const PhysicsContactEvent& Event = Delivery.Event;
 			if (Event.SessionGeneration != m_Impl->SessionGeneration ||
 				!IsCurrentContactEndpoint(Event.First, Event.FirstIdentifier) ||
 				!IsCurrentContactEndpoint(Event.Second, Event.SecondIdentifier))
 			{
-				m_Impl->PendingContactEvents.pop_front();
+				Delivery.LuaDelivered = true;
+				Delivery.FirstBlueprintDelivered = true;
+				Delivery.SecondBlueprintDelivered = true;
 				continue;
 			}
 			if (!Delivery.LuaDelivered)
@@ -2622,13 +2632,18 @@ namespace PulseForge
 					: Event.Phase == PhysicsContactPhase::Stay ? BlueprintEventKind::OnTriggerStay : BlueprintEventKind::OnTriggerExit
 				: Event.Phase == PhysicsContactPhase::Begin ? BlueprintEventKind::OnCollisionBegin
 					: Event.Phase == PhysicsContactPhase::Stay ? BlueprintEventKind::OnCollisionStay : BlueprintEventKind::OnCollisionEnd;
-			if (!Delivery.FirstBlueprintDelivered)
+			if (!BlueprintContactDispatchDeferred && !Delivery.FirstBlueprintDelivered)
 			{
 				bool Deferred = false;
 				m_Impl->DispatchBlueprintEvent(Source, Event.First, BlueprintEvent, m_Impl->Services, {}, &Deferred);
-				if (Deferred) break;
+				if (Deferred)
+				{
+					BlueprintContactDispatchDeferred = true;
+					continue;
+				}
 				Delivery.FirstBlueprintDelivered = true;
 			}
+			if (BlueprintContactDispatchDeferred) continue;
 			if (m_Impl->BoundaryRequestStatus == Impl::RequestStatus::Pending ||
 				m_Impl->BoundaryRequestStatus == Impl::RequestStatus::Committed)
 			{
@@ -2639,15 +2654,22 @@ namespace PulseForge
 			{
 				bool Deferred = false;
 				m_Impl->DispatchBlueprintEvent(Source, Event.Second, BlueprintEvent, m_Impl->Services, {}, &Deferred);
-				if (Deferred) break;
+				if (Deferred)
+				{
+					BlueprintContactDispatchDeferred = true;
+					continue;
+				}
 				Delivery.SecondBlueprintDelivered = true;
 			}
 			m_Impl->ApplyQueuedEntityDestructions(Source);
 			if (m_Impl->BoundaryRequestStatus == Impl::RequestStatus::Pending ||
 				m_Impl->BoundaryRequestStatus == Impl::RequestStatus::Committed)
 				return MakeFrameResult(*PhysicsResult);
-			m_Impl->PendingContactEvents.pop_front();
 		}
+		std::erase_if(m_Impl->PendingContactEvents, [](const Impl::PendingContactDelivery& Delivery)
+		{
+			return Delivery.LuaDelivered && Delivery.FirstBlueprintDelivered && Delivery.SecondBlueprintDelivered;
+		});
 		if (auto Result = m_Impl->Audio->ProcessPendingCommands(); !Result)
 			return std::unexpected(MakeError(SceneRuntimeErrorCode::UpdateFailed, SceneRuntimeSubsystem::Audio,
 				"Could not apply queued contact audio controls: " + Result.error().Message));

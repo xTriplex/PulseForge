@@ -1,6 +1,7 @@
 #include "TestEngineSupport.h"
 
 #include "Assets/AssetOperations.h"
+#include "Assets/BlueprintSource.h"
 #include "Scene/Components/AudioListenerComponent.h"
 #include "Scene/Components/AudioSourceComponent.h"
 #include "Scene/Components/BlueprintComponent.h"
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <fstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -837,6 +839,119 @@ namespace
 		PF_CHECK(Tests, StaleContactUpdateResolutions < BlueprintMaximumEventDispatchesPerFrame && Phases.empty() &&
 			LuaTriggerEnterCalls == 1);
 		StaleContactRuntime.Stop();
+
+		// A full Blueprint dispatch budget defers the first contact's Blueprint handler, but must not
+		// prevent a later independent Lua contact from being delivered during this frame.
+		Scene DeferredContactScene;
+		constexpr UUID DeferredTriggerId{ 0x5800000000004000ull, 0x8000000000000001ull };
+		constexpr UUID DeferredBodyId{ 0x5800000000004000ull, 0x8000000000000002ull };
+		constexpr UUID LuaOnlyTriggerId{ 0x5800000000004000ull, 0x8000000000000003ull };
+		constexpr UUID LuaOnlyBodyId{ 0x5800000000004000ull, 0x8000000000000004ull };
+		const auto DeferredTrigger = DeferredContactScene.CreateEntityWithUUID(DeferredTriggerId, "Deferred Blueprint trigger");
+		const auto DeferredBody = DeferredContactScene.CreateEntityWithUUID(DeferredBodyId, "Deferred Blueprint body");
+		const auto LuaOnlyTrigger = DeferredContactScene.CreateEntityWithUUID(LuaOnlyTriggerId, "Lua-only trigger");
+		const auto LuaOnlyBody = DeferredContactScene.CreateEntityWithUUID(LuaOnlyBodyId, "Lua-only body");
+		PF_CHECK(Tests, DeferredTrigger && DeferredBody && LuaOnlyTrigger && LuaOnlyBody);
+		if (!DeferredTrigger || !DeferredBody || !LuaOnlyTrigger || !LuaOnlyBody) return;
+		PF_CHECK(Tests, DeferredTrigger->SetRigidbody({ RigidbodyMotionType::Static }).has_value());
+		PF_CHECK(Tests, DeferredTrigger->SetCollider(TriggerCollider).has_value());
+		PF_CHECK(Tests, DeferredBody->SetRigidbody({ RigidbodyMotionType::Dynamic, 1.0f, 0.5f, 0.0f, true }).has_value());
+		PF_CHECK(Tests, DeferredBody->SetBoxCollider(BoxColliderComponent{}).has_value());
+		PF_CHECK(Tests, DeferredBody->SetScript(ScriptComponent{ ContactScriptAsset->ID }).has_value());
+		PF_CHECK(Tests, LuaOnlyTrigger->SetRigidbody({ RigidbodyMotionType::Static }).has_value());
+		PF_CHECK(Tests, LuaOnlyTrigger->SetCollider(TriggerCollider).has_value());
+		PF_CHECK(Tests, LuaOnlyBody->SetRigidbody({ RigidbodyMotionType::Dynamic, 1.0f, 0.5f, 0.0f, true }).has_value());
+		PF_CHECK(Tests, LuaOnlyBody->SetBoxCollider(BoxColliderComponent{}).has_value());
+		PF_CHECK(Tests, LuaOnlyBody->SetScript(ScriptComponent{ ContactScriptAsset->ID }).has_value());
+		TransformComponent LuaOnlyTransform;
+		LuaOnlyTransform.Translation.x = 10.0f;
+		PF_CHECK(Tests, LuaOnlyTrigger->SetTransform(LuaOnlyTransform).has_value());
+		PF_CHECK(Tests, LuaOnlyBody->SetTransform(LuaOnlyTransform).has_value());
+
+		std::vector<Entity> DeferredBudgetEntities;
+		DeferredBudgetEntities.reserve(BlueprintMaximumEventDispatchesPerFrame);
+		BlueprintProgramSource DeferredBudgetSource;
+		DeferredBudgetSource.Instructions = { { BlueprintOpcode::Return, 0, 0, UUID(0x5d, 30) } };
+		const auto VerifiedDeferredBudget = VerifyBlueprintProgram(std::move(DeferredBudgetSource));
+		PF_CHECK(Tests, VerifiedDeferredBudget.has_value());
+		if (!VerifiedDeferredBudget) return;
+		const auto DeferredBudgetProgram = std::make_shared<const VerifiedBlueprintProgram>(
+			std::move(*VerifiedDeferredBudget));
+		BlueprintProgramSource DeferredContactSource;
+		DeferredContactSource.Constants = { 7.0f };
+		DeferredContactSource.ScalarPropertyIds = { "deferred_contact" };
+		DeferredContactSource.Instructions = {
+			{ BlueprintOpcode::PushConstant, 0, 0, UUID(0x5d, 31) },
+			{ BlueprintOpcode::WriteScalarProperty, 0, 0, UUID(0x5d, 32) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x5d, 33) }
+		};
+		const auto VerifiedDeferredContact = VerifyBlueprintProgram(std::move(DeferredContactSource));
+		PF_CHECK(Tests, VerifiedDeferredContact.has_value());
+		if (!VerifiedDeferredContact) return;
+		const auto DeferredContactProgram = std::make_shared<const VerifiedBlueprintProgram>(
+			std::move(*VerifiedDeferredContact));
+		for (uint64_t Index = 0; Index < BlueprintMaximumEventDispatchesPerFrame; ++Index)
+		{
+			const UUID Identifier{ 0x5e00000000004000ull, 0x8000000000000001ull + Index };
+			auto Filler = DeferredContactScene.CreateEntityWithUUID(Identifier, "Blueprint budget filler");
+			PF_CHECK(Tests, Filler.has_value());
+			if (!Filler) return;
+			DeferredBudgetEntities.push_back(*Filler);
+		}
+		std::unordered_map<UUID, uint32_t, UUIDHash> LuaDeliveries;
+		std::vector<UUID> LuaDeliveryOrder;
+		struct LuaContactObservation final
+		{
+			std::unordered_map<UUID, uint32_t, UUIDHash>* Deliveries = nullptr;
+			std::vector<UUID>* Order = nullptr;
+		} LuaContactState{ &LuaDeliveries, &LuaDeliveryOrder };
+		SceneRuntimeServices DeferredContactServices;
+		DeferredContactServices.ResolveBlueprintProgram = [&](const Entity& Target, BlueprintEventKind Event)
+			-> std::optional<BlueprintProgramBinding>
+		{
+			if (Event == BlueprintEventKind::OnUpdate && Target.GetUUID().GetHigh() == 0x5e00000000004000ull)
+				return BlueprintProgramBinding{ ProgramAsset, 1, DeferredBudgetProgram };
+			if (Target.GetUUID() == DeferredBodyId && Event == BlueprintEventKind::OnTriggerEnter)
+				return BlueprintProgramBinding{ ProgramAsset, 2, DeferredContactProgram };
+			return std::nullopt;
+		};
+		uint32_t DeferredContactWrites = 0;
+		DeferredContactServices.ApplyBlueprintPropertyWrites = [&](const Entity& Target,
+			std::span<const BlueprintScalarPropertyWrite> Writes)
+		{
+			if (Target.GetUUID() != DeferredBodyId || Writes.size() != 1 ||
+				Writes[0].PropertyId != "deferred_contact" || Writes[0].Value != 7.0f) return false;
+			++DeferredContactWrites;
+			return true;
+		};
+		DeferredContactServices.ScriptObserver = { &LuaContactState,
+			[](void* Context, const ScriptRuntimeObservation& Observation) noexcept
+			{
+				if (Observation.Kind == ScriptRuntimeObservationKind::CallbackEntered &&
+					Observation.Callback == ScriptRuntimeCallback::OnTriggerEnter)
+				{
+					auto& State = *static_cast<LuaContactObservation*>(Context);
+					++(*State.Deliveries)[Observation.Entity];
+					State.Order->push_back(Observation.Entity);
+				}
+			} };
+		SceneRuntime DeferredContactRuntime(*ProjectResult, Description, DeferredContactServices);
+		PF_CHECK(Tests, DeferredContactRuntime.Start(DeferredContactScene).has_value());
+		const auto DeferredLuaFrame = DeferredContactRuntime.Advance(DeferredContactScene, Timestep(1.0 / 60.0));
+		PF_CHECK(Tests, DeferredLuaFrame.has_value());
+		if (DeferredLuaFrame)
+			PF_CHECK(Tests, DeferredLuaFrame->BlueprintInstructionsExecuted == BlueprintMaximumEventDispatchesPerFrame);
+		const std::vector<UUID> ExpectedLuaDeliveryOrder{ DeferredBodyId, LuaOnlyBodyId };
+		PF_CHECK(Tests, LuaDeliveries[DeferredBodyId] == 1 && DeferredContactWrites == 0);
+		PF_CHECK(Tests, LuaDeliveries[LuaOnlyBodyId] == 1 &&
+			LuaDeliveryOrder == ExpectedLuaDeliveryOrder);
+		for (const Entity& Filler : DeferredBudgetEntities)
+			PF_CHECK(Tests, DeferredContactScene.DestroyEntity(Filler).has_value());
+		const auto ResumedBlueprintFrame = DeferredContactRuntime.Advance(DeferredContactScene, Timestep(1.0 / 60.0));
+		PF_CHECK(Tests, ResumedBlueprintFrame && DeferredContactWrites == 1 &&
+			LuaDeliveries[DeferredBodyId] == 1 && LuaDeliveries[LuaOnlyBodyId] == 1 &&
+			LuaDeliveryOrder == ExpectedLuaDeliveryOrder);
+		DeferredContactRuntime.Stop();
 	}
 
 	void TestSceneRuntimeBlueprintDeferredStop(TestRunner& Tests)
@@ -2164,6 +2279,230 @@ namespace
 		CapacityRearmRuntime.Stop();
 		PF_CHECK(Tests, SceneRuntimeTimerTestAccess::PendingTimers(CapacityRearmRuntime) == 0);
 	}
+
+	void TestBlueprintPendingCreateStopsAtRuntimeBoundary(TestRunner& Tests)
+	{
+		const auto Identifier = UUID::Generate();
+		PF_CHECK(Tests, Identifier.has_value());
+		if (!Identifier) return;
+		std::error_code Error;
+		const auto Root = std::filesystem::temp_directory_path(Error) /
+			("PulseForge Blueprint Create Boundary " + Identifier->ToString());
+		struct DirectoryCleanup final
+		{
+			std::filesystem::path Path;
+			~DirectoryCleanup() { std::error_code Ignore; std::filesystem::remove_all(Path, Ignore); }
+		} Cleanup{ Root };
+		auto ProjectResult = Project::Create(Root / "CreateBoundary.pfproj", "Create Boundary");
+		PF_CHECK(Tests, ProjectResult.has_value());
+		if (!ProjectResult) return;
+
+		constexpr UUID FirstID{ 0x7600000000004000ull, 0x8000000000000001ull };
+		constexpr UUID SecondID{ 0x7600000000004000ull, 0x8000000000000002ull };
+		constexpr UUID LuaID{ 0x7600000000004000ull, 0x8000000000000003ull };
+		constexpr AssetID FirstAsset{ 0x7610000000004000ull, 0x8000000000000001ull };
+		constexpr AssetID SecondAsset{ 0x7610000000004000ull, 0x8000000000000002ull };
+		constexpr AssetID Destination{ 0x7610000000004000ull, 0x8000000000000003ull };
+		Scene TestScene;
+		const auto First = TestScene.CreateEntityWithUUID(FirstID, "Boundary request source");
+		const auto Second = TestScene.CreateEntityWithUUID(SecondID, "Deferred OnCreate");
+		const auto LuaActor = TestScene.CreateEntityWithUUID(LuaID, "Unrelated Lua actor");
+		PF_CHECK(Tests, First && Second && LuaActor);
+		if (!First || !Second || !LuaActor) return;
+		constexpr std::string_view LuaSource =
+			"function OnUpdate() assert(entity:set_translation(1, 0, 0)) end\n";
+		const auto ScriptBytes = std::as_bytes(std::span(LuaSource.data(), LuaSource.size()));
+		const auto ScriptAsset = AssetOperations::CreateAssetFromBytes(ProjectResult->GetAssetRegistry(),
+			ProjectResult->GetRootPath(), ScriptBytes, "Assets/BoundaryObserver.lua");
+		PF_CHECK(Tests, ScriptAsset && LuaActor->SetScript(ScriptComponent{ ScriptAsset->ID }).has_value());
+		if (!ScriptAsset) return;
+
+		BlueprintProgramSource FirstSource;
+		FirstSource.Constants = { 1.0f };
+		FirstSource.ScalarPropertyIds = { "first_create" };
+		FirstSource.SceneTransitionAssets = { Destination };
+		FirstSource.Instructions = {
+			{ BlueprintOpcode::PushConstant, 0, 0, UUID(0x76, 1) },
+			{ BlueprintOpcode::WriteScalarProperty, 0, 0, UUID(0x76, 2) },
+			{ BlueprintOpcode::RequestSceneTransition, 0, 0, UUID(0x76, 3) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x76, 4) }
+		};
+		const auto VerifiedFirst = VerifyBlueprintProgram(std::move(FirstSource));
+		PF_CHECK(Tests, VerifiedFirst.has_value());
+		if (!VerifiedFirst) return;
+		const auto FirstProgram = std::make_shared<const VerifiedBlueprintProgram>(std::move(*VerifiedFirst));
+		BlueprintProgramSource SecondSource;
+		SecondSource.Constants = { 2.0f };
+		SecondSource.ScalarPropertyIds = { "second_create" };
+		SecondSource.Instructions = {
+			{ BlueprintOpcode::PushConstant, 0, 0, UUID(0x76, 5) },
+			{ BlueprintOpcode::WriteScalarProperty, 0, 0, UUID(0x76, 6) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x76, 7) }
+		};
+		const auto VerifiedSecond = VerifyBlueprintProgram(std::move(SecondSource));
+		PF_CHECK(Tests, VerifiedSecond.has_value());
+		if (!VerifiedSecond) return;
+		const auto SecondProgram = std::make_shared<const VerifiedBlueprintProgram>(std::move(*VerifiedSecond));
+		std::unordered_map<std::string, float> Writes;
+		uint32_t FirstCreateResolutions = 0;
+		uint32_t SecondCreateResolutions = 0;
+		uint32_t QueuedTransitions = 0;
+		uint32_t LuaUpdates = 0;
+		SceneRuntimeServices Services;
+		Services.GetBlueprintBindingAsset = [](const Entity& Target)
+		{
+			const auto Component = Target.GetBlueprint();
+			return Component && Component->has_value() && (**Component).Enabled
+				? (**Component).BlueprintAsset : AssetID{};
+		};
+		Services.ResolveBlueprintProgram = [&](const Entity& Target, BlueprintEventKind Event)
+			-> std::optional<BlueprintProgramBinding>
+		{
+			if (Event != BlueprintEventKind::OnCreate) return std::nullopt;
+			const auto Component = Target.GetBlueprint();
+			if (!Component || !Component->has_value() || !(**Component).Enabled) return std::nullopt;
+			if (Target.GetUUID() == FirstID)
+			{
+				++FirstCreateResolutions;
+				return BlueprintProgramBinding{ FirstAsset, 1, FirstProgram };
+			}
+			if (Target.GetUUID() == SecondID)
+			{
+				++SecondCreateResolutions;
+				return BlueprintProgramBinding{ SecondAsset, 1, SecondProgram };
+			}
+			return std::nullopt;
+		};
+		Services.ApplyBlueprintPropertyWrites = [&](const Entity&, std::span<const BlueprintScalarPropertyWrite> Values)
+		{
+			for (const BlueprintScalarPropertyWrite& Value : Values) Writes[Value.PropertyId] = Value.Value;
+			return !Values.empty();
+		};
+		Services.QueueSceneTransition = [&](const AssetID& Asset)
+		{
+			if (Asset != Destination) return false;
+			++QueuedTransitions;
+			return true;
+		};
+		Services.ScriptObserver = { &LuaUpdates,
+			[](void* Context, const ScriptRuntimeObservation& Observation) noexcept
+			{
+				if (Observation.Kind == ScriptRuntimeObservationKind::CallbackEntered &&
+					Observation.Callback == ScriptRuntimeCallback::OnUpdate)
+					++*static_cast<uint32_t*>(Context);
+			} };
+		SceneRuntimeDesc Description;
+		Description.Audio.OutputBackend = AudioOutputBackend::Null;
+		SceneRuntime Runtime(*ProjectResult, Description, Services);
+		PF_CHECK(Tests, Runtime.Start(TestScene).has_value());
+		PF_CHECK(Tests, First->SetBlueprint(BlueprintComponent{ FirstAsset, true }).has_value());
+		PF_CHECK(Tests, Second->SetBlueprint(BlueprintComponent{ SecondAsset, true }).has_value());
+		const auto OutgoingBoundaryFrame = Runtime.Advance(TestScene, Timestep(1.0 / 60.0));
+		PF_CHECK(Tests, OutgoingBoundaryFrame && Runtime.GetPendingBoundaryRequest().has_value());
+		PF_CHECK(Tests, FirstCreateResolutions == 1 && SecondCreateResolutions == 0 && QueuedTransitions == 1);
+		PF_CHECK(Tests, Writes.contains("first_create") && !Writes.contains("second_create") && LuaUpdates == 0);
+		const auto Request = Runtime.GetPendingBoundaryRequest();
+		if (!Request) return;
+		PF_CHECK(Tests, Runtime.ResolveBoundaryRequest(*Request, SceneRuntimeBoundaryResolution::Rejected));
+		const auto ResumedFrame = Runtime.Advance(TestScene, Timestep(1.0 / 60.0));
+		PF_CHECK(Tests, ResumedFrame && !Runtime.GetPendingBoundaryRequest());
+		PF_CHECK(Tests, FirstCreateResolutions == 1 && SecondCreateResolutions == 1 && QueuedTransitions == 1);
+		PF_CHECK(Tests, Writes["first_create"] == 1.0f && Writes["second_create"] == 2.0f && LuaUpdates == 1);
+		const auto LuaTransform = LuaActor->GetTransform();
+		PF_CHECK(Tests, LuaTransform && LuaTransform->Translation.x == 1.0f);
+		Runtime.Stop();
+	}
+
+	void TestManagedBlueprintGraphSourceReadContract(TestRunner& Tests)
+	{
+		const auto Identifier = UUID::Generate();
+		PF_CHECK(Tests, Identifier.has_value());
+		if (!Identifier) return;
+		std::error_code Error;
+		const auto Root = std::filesystem::temp_directory_path(Error) /
+			("PulseForge Blueprint Graph Source Contract " + Identifier->ToString());
+		struct DirectoryCleanup final
+		{
+			std::filesystem::path Path;
+			~DirectoryCleanup() { std::error_code Ignore; std::filesystem::remove_all(Path, Ignore); }
+		} Cleanup{ Root };
+		auto ProjectResult = Project::Create(Root / "GraphSourceContract.pfproj", "Graph Source Contract");
+		PF_CHECK(Tests, ProjectResult.has_value());
+		if (!ProjectResult) return;
+		const AssetID Asset{ 0x7620000000004000ull, 0x8000000000000001ull };
+		const std::filesystem::path ProgramRelativePath = std::filesystem::path("Assets") / "GraphSourceContract.pfblueprint";
+		const std::filesystem::path ProgramPath = Root / ProgramRelativePath;
+		const std::filesystem::path GraphPath = Root / GetBlueprintGraphSourceRelativePath(Asset);
+		std::error_code DirectoryError;
+		std::filesystem::create_directories(ProgramPath.parent_path(), DirectoryError);
+		PF_CHECK(Tests, !DirectoryError);
+		if (DirectoryError) return;
+		const auto WriteBytes = [&](const std::filesystem::path& Path, std::span<const std::byte> Bytes)
+		{
+			std::error_code CreateError;
+			std::filesystem::create_directories(Path.parent_path(), CreateError);
+			if (CreateError) return false;
+			std::ofstream Output(Path, std::ios::binary | std::ios::trunc);
+			if (!Output) return false;
+			Output.write(reinterpret_cast<const char*>(Bytes.data()), static_cast<std::streamsize>(Bytes.size()));
+			return static_cast<bool>(Output);
+		};
+		BlueprintProgramSource Source;
+		Source.Instructions = { { BlueprintOpcode::Return, 0, 0, UUID(0x76, 20) } };
+		const std::array Events{ BlueprintEventProgramSource{ BlueprintEventKind::OnUpdate, Source } };
+		const auto LegacyProgram = SerializeBlueprintAsset(Events);
+		PF_CHECK(Tests, LegacyProgram.has_value());
+		if (!LegacyProgram) return;
+		PF_CHECK(Tests, WriteBytes(ProgramPath, *LegacyProgram));
+		auto LegacyWithoutGraph = ReadBlueprintSource(Root, ProgramRelativePath, Asset);
+		PF_CHECK(Tests, LegacyWithoutGraph && LegacyWithoutGraph->Status == BlueprintSourceVerificationStatus::Verified &&
+			LegacyWithoutGraph->Program && LegacyWithoutGraph->Program->GetSourceRevision() == 0 &&
+			LegacyWithoutGraph->GraphSourceBytes.empty());
+
+		constexpr std::string_view GraphText = "graph source bytes for verification";
+		const auto GraphBytes = std::as_bytes(std::span(GraphText.data(), GraphText.size()));
+		PF_CHECK(Tests, WriteBytes(GraphPath, GraphBytes));
+		const uint64_t SourceRevision = ComputeBlueprintSourceRevision(GraphBytes);
+		const auto TaggedProgram = SerializeBlueprintAsset(Events, SourceRevision);
+		PF_CHECK(Tests, TaggedProgram.has_value());
+		if (!TaggedProgram) return;
+		PF_CHECK(Tests, WriteBytes(ProgramPath, *TaggedProgram));
+		auto Tagged = ReadBlueprintSource(Root, ProgramRelativePath, Asset);
+		PF_CHECK(Tests, Tagged && Tagged->Status == BlueprintSourceVerificationStatus::Verified &&
+			Tagged->GraphSourceBytes == GraphText && Tagged->Program && Tagged->Program->GetSourceRevision() == SourceRevision);
+		std::string CorruptText = "corrupt program payload";
+		PF_CHECK(Tests, WriteBytes(ProgramPath, std::as_bytes(std::span(CorruptText.data(), CorruptText.size()))));
+		auto Corrupt = ReadBlueprintSource(Root, ProgramRelativePath, Asset);
+		PF_CHECK(Tests, Corrupt && Corrupt->Status == BlueprintSourceVerificationStatus::InvalidProgram &&
+			Corrupt->GraphSourceBytes == GraphText && !Corrupt->Message.empty());
+		PF_CHECK(Tests, std::filesystem::remove(ProgramPath));
+		auto MissingProgram = ReadBlueprintSource(Root, ProgramRelativePath, Asset);
+		PF_CHECK(Tests, MissingProgram && MissingProgram->Status == BlueprintSourceVerificationStatus::MissingProgram &&
+			MissingProgram->GraphSourceBytes == GraphText);
+		PF_CHECK(Tests, WriteBytes(ProgramPath, *TaggedProgram));
+		PF_CHECK(Tests, std::filesystem::remove(GraphPath));
+		auto MissingGraph = ReadBlueprintSource(Root, ProgramRelativePath, Asset);
+		PF_CHECK(Tests, MissingGraph && MissingGraph->Status == BlueprintSourceVerificationStatus::MissingGraphSource &&
+			MissingGraph->GraphSourcePath == GraphPath);
+		PF_CHECK(Tests, WriteBytes(ProgramPath, *LegacyProgram));
+		auto LegacyAfterRemoval = ReadBlueprintSource(Root, ProgramRelativePath, Asset);
+		PF_CHECK(Tests, LegacyAfterRemoval && LegacyAfterRemoval->Status == BlueprintSourceVerificationStatus::Verified &&
+			LegacyAfterRemoval->Program && LegacyAfterRemoval->GraphSourceBytes.empty());
+
+		std::filesystem::remove_all(GraphPath.parent_path(), DirectoryError);
+		PF_CHECK(Tests, !DirectoryError);
+		std::filesystem::create_directories(GraphPath, DirectoryError);
+		PF_CHECK(Tests, !DirectoryError);
+		auto UnsafeGraph = ReadBlueprintGraphSource(Root, Asset);
+		PF_CHECK(Tests, !UnsafeGraph && UnsafeGraph.error().find("regular file") != std::string::npos);
+		std::filesystem::remove_all(GraphPath, DirectoryError);
+		std::filesystem::create_directories(GraphPath.parent_path(), DirectoryError);
+		PF_CHECK(Tests, !DirectoryError);
+		std::string OversizedText(16, 'x');
+		PF_CHECK(Tests, WriteBytes(GraphPath, std::as_bytes(std::span(OversizedText.data(), OversizedText.size()))));
+		auto OversizedGraph = ReadBlueprintGraphSource(Root, Asset, 8);
+		PF_CHECK(Tests, !OversizedGraph && OversizedGraph.error().find("supported size") != std::string::npos);
+	}
 }
 
 void RunBlueprintSceneRuntimeTests(TestRunner& Tests)
@@ -2175,4 +2514,6 @@ void RunBlueprintSceneRuntimeTests(TestRunner& Tests)
 	TestSceneRuntimeBlueprintDeferredStop(Tests);
 	TestSceneRuntimeBlueprintPhysicsRaycastParity(Tests);
 	TestBlueprintTimerOwnershipAndCapacity(Tests);
+	TestBlueprintPendingCreateStopsAtRuntimeBoundary(Tests);
+	TestManagedBlueprintGraphSourceReadContract(Tests);
 }

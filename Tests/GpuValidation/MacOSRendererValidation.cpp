@@ -11,6 +11,7 @@
 #include "Editor/EditorMaterialDetailsPanel.h"
 #include "Editor/EditorMaterialDocumentEditor.h"
 #include "Editor/EditorMaterialDraftController.h"
+#include "Editor/EditorMaterialPreviewService.h"
 #include "Editor/EditorStyle.h"
 #include "Runtime/CookedContentProvider.h"
 #endif
@@ -93,6 +94,67 @@ namespace
 		bool Released = false;
 	};
 
+	struct PreparationSaturationGate final
+	{
+		void Hold(std::stop_token StopToken)
+		{
+			std::unique_lock Lock(Mutex);
+			++Active;
+			Changed.notify_all();
+			std::stop_callback NotifyOnStop(StopToken, [this] { Changed.notify_all(); });
+			Changed.wait(Lock, [&] { return Released || StopToken.stop_requested(); });
+			--Active;
+			Changed.notify_all();
+		}
+
+		[[nodiscard]] bool WaitForEntered(size_t Minimum, std::chrono::milliseconds Timeout)
+		{
+			std::unique_lock Lock(Mutex);
+			return Changed.wait_for(Lock, Timeout, [&] { return Active >= Minimum; });
+		}
+
+		void Release()
+		{
+			{
+				std::lock_guard Lock(Mutex);
+				Released = true;
+			}
+			Changed.notify_all();
+		}
+
+		[[nodiscard]] bool WaitForIdle(std::chrono::milliseconds Timeout)
+		{
+			std::unique_lock Lock(Mutex);
+			return Changed.wait_for(Lock, Timeout, [&] { return Active == 0; });
+		}
+
+		std::mutex Mutex;
+		std::condition_variable Changed;
+		size_t Active = 0;
+		bool Released = false;
+	};
+
+	PulseForge::AssetPreparationService::Processor MakeSaturationProcessor(
+		const std::shared_ptr<PreparationSaturationGate>& Gate)
+	{
+		return [Gate](std::stop_token StopToken)
+			-> std::expected<PulseForge::AssetPreparationService::CpuPayload, PulseForge::AssetPreparationError>
+		{
+			Gate->Hold(StopToken);
+			return PulseForge::AssetPreparationService::CpuPayload(
+				PulseForge::MakeAssetPreparationValue(uint8_t{ 1 }, sizeof(uint8_t)));
+		};
+	}
+
+	bool ReleaseSaturatedPreparations(std::vector<PulseForge::AssetPreparationService::Subscription>& Subscriptions,
+		const std::shared_ptr<PreparationSaturationGate>& Gate)
+	{
+		if (Gate) Gate->Release();
+		for (auto& Subscription : Subscriptions) Subscription.Cancel();
+		Subscriptions.clear();
+		return !Gate || Gate->WaitForIdle(std::chrono::seconds(5));
+	}
+
 	struct HdrDifference final
 	{
 		size_t ChangedComponents = 0;
@@ -152,6 +214,13 @@ namespace
 		GraphMaterialCompileFailureBaselineFrame,
 		GraphMaterialCompileFailureFrame,
 		GraphMaterialCompileRetryFrame,
+		SourceGraphAdmissionDeferredFrame,
+		SourceGraphAdmissionRecoveryFrame,
+#if defined(PF_G22_MATERIAL_DOCUMENT_COOKED_RENDER_VALIDATION)
+		EditorMaterialPreviewBaselineFrame,
+		EditorMaterialPreviewAdmissionDeferredFrame,
+		EditorMaterialPreviewAdmissionRecoveryFrame,
+#endif
 		SourceGraphParityFrame,
 		CookedGraphMaterialFrame,
 		TransientGraphFallbackFrame,
@@ -290,6 +359,13 @@ namespace
 				Fail("Timed out waiting for rendered output, native resize, exposure comparison, or shutdown");
 				return;
 			}
+			#if defined(PF_G22_MATERIAL_DOCUMENT_COOKED_RENDER_VALIDATION)
+			if (IsEditorMaterialPreviewAdmissionPhase())
+			{
+				AdvanceEditorMaterialPreviewAdmissionTest();
+				return;
+			}
+			#endif
 
 			auto& App = PulseForge::Application::Get();
 			if (m_FramePendingCapture)
@@ -749,8 +825,92 @@ namespace
 					PF_INFO("MACOS_GRAPH_MATERIAL_FAILED_RECIPE_RETRY=PASS; requests_delta=1; failures_delta=0; dxc_launches_delta=1; "
 						"changed_pixels={}", ChangedPixels);
 					m_SourceGraphReadback = m_CapturedColor;
-					m_SourceGraphParityRenderPending = true;
-					m_Phase = ValidationPhase::SourceGraphParityFrame;
+					try
+					{
+						BeginSourceGraphAdmissionPressureTest();
+					}
+					catch (const std::exception& Exception)
+					{
+						Fail(std::string("Could not prepare source graph admission-pressure regression: ") + Exception.what());
+					}
+					return;
+				}
+				if (m_Phase == ValidationPhase::SourceGraphAdmissionDeferredFrame)
+				{
+					const auto Stats = m_SceneRenderer->GetResourceCacheStats();
+					const size_t ChangedPixels = PulseForge::GpuValidation::MacOSRenderer::CountChangedPixels(
+						m_SourceGraphReadback, m_CapturedColor);
+					++m_SourceGraphAdmissionPressureFrames;
+					const uint64_t ExpectedAttemptDelta = 1 + (m_SourceGraphAdmissionPressureFrames >= 2 ? 1u : 0u) +
+						(m_SourceGraphAdmissionPressureFrames >= 4 ? 1u : 0u);
+					if (Stats.GraphMaterialAdmissionAttempts != m_SourceGraphAdmissionBaseline.GraphMaterialAdmissionAttempts +
+						ExpectedAttemptDelta || Stats.GraphMaterialAdmissionDeferrals !=
+						m_SourceGraphAdmissionBaseline.GraphMaterialAdmissionDeferrals + ExpectedAttemptDelta ||
+						Stats.GraphMaterialCompileRequests != m_SourceGraphAdmissionBaseline.GraphMaterialCompileRequests ||
+						Stats.GraphMaterialDxcProcessLaunches != m_SourceGraphAdmissionBaseline.GraphMaterialDxcProcessLaunches ||
+						Stats.GraphMaterialCompileFailures != m_SourceGraphAdmissionBaseline.GraphMaterialCompileFailures ||
+						ChangedPixels > 4 || !m_SceneRenderer->IsAssetPreparationPending())
+					{
+						Fail("SceneRenderer did not retain its last-good material and apply bounded admission backoff under saturation "
+							"(attempts=" + std::to_string(Stats.GraphMaterialAdmissionAttempts -
+								m_SourceGraphAdmissionBaseline.GraphMaterialAdmissionAttempts) + ", deferrals=" +
+							std::to_string(Stats.GraphMaterialAdmissionDeferrals -
+								m_SourceGraphAdmissionBaseline.GraphMaterialAdmissionDeferrals) + ", changed_pixels=" +
+							std::to_string(ChangedPixels) + ")");
+						return;
+					}
+					if (m_SourceGraphAdmissionPressureFrames < 4) return;
+					if (!ReleaseSaturatedPreparations(m_SourceGraphAdmissionSubscriptions, m_SourceGraphAdmissionGate))
+					{
+						Fail("SceneRenderer preparation saturation jobs did not retire after controlled release");
+						return;
+					}
+					PF_INFO("MACOS_SOURCE_GRAPH_ADMISSION_DEFERRED=PASS; held_frames=4; compile_requests_delta=0; "
+						"admission_attempts_delta={}; backoff_reduced_retries=true; last_good_pixels_retained=true",
+						Stats.GraphMaterialAdmissionAttempts - m_SourceGraphAdmissionBaseline.GraphMaterialAdmissionAttempts);
+					m_SourceGraphAdmissionWaitFrames = 0;
+					m_Phase = ValidationPhase::SourceGraphAdmissionRecoveryFrame;
+					return;
+				}
+				if (m_Phase == ValidationPhase::SourceGraphAdmissionRecoveryFrame)
+				{
+					const auto Stats = m_SceneRenderer->GetResourceCacheStats();
+					const size_t ChangedPixels = PulseForge::GpuValidation::MacOSRenderer::CountChangedPixels(
+						m_SourceGraphReadback, m_CapturedColor);
+					if (Stats.GraphMaterialCompileRequests == m_SourceGraphAdmissionBaseline.GraphMaterialCompileRequests + 1 &&
+						!m_SceneRenderer->IsAssetPreparationPending())
+					{
+						if (Stats.GraphMaterialCompileFailures != m_SourceGraphAdmissionBaseline.GraphMaterialCompileFailures ||
+							Stats.GraphMaterialDxcProcessLaunches != m_SourceGraphAdmissionBaseline.GraphMaterialDxcProcessLaunches + 1 ||
+							ChangedPixels < 16 || !m_CookedGraphMaterialDrawObserved)
+						{
+							Fail("SceneRenderer did not compile and publish the unchanged deferred recipe after capacity recovered "
+								"(requests_delta=" + std::to_string(Stats.GraphMaterialCompileRequests -
+									m_SourceGraphAdmissionBaseline.GraphMaterialCompileRequests) + ", dxc_delta=" +
+								std::to_string(Stats.GraphMaterialDxcProcessLaunches -
+									m_SourceGraphAdmissionBaseline.GraphMaterialDxcProcessLaunches) + ", changed_pixels=" +
+								std::to_string(ChangedPixels) + ")");
+							return;
+						}
+						PF_INFO("MACOS_SOURCE_GRAPH_ADMISSION_RECOVERY=PASS; unchanged_request=true; compile_requests_delta=1; "
+							"dxc_launches_delta=1; changed_pixels={}", ChangedPixels);
+#if defined(PF_G22_MATERIAL_DOCUMENT_COOKED_RENDER_VALIDATION)
+						try { BeginEditorMaterialPreviewAdmissionTest(); }
+						catch (const std::exception& Exception)
+						{
+							Fail(std::string("Could not initialize editor Material preview admission test: ") + Exception.what());
+						}
+#else
+						m_SourceGraphParityRenderPending = true;
+						m_Phase = ValidationPhase::SourceGraphParityFrame;
+#endif
+						return;
+					}
+					if (++m_SourceGraphAdmissionWaitFrames > 180)
+					{
+						Fail("SceneRenderer did not recover the deferred graph recipe within 180 rendered frames");
+						return;
+					}
 					return;
 				}
 				if (m_Phase == ValidationPhase::SourceGraphParityFrame)
@@ -989,6 +1149,8 @@ namespace
 				m_Phase == ValidationPhase::GraphMaterialCompileFailureBaselineFrame ||
 				m_Phase == ValidationPhase::GraphMaterialCompileFailureFrame ||
 				m_Phase == ValidationPhase::GraphMaterialCompileRetryFrame ||
+				m_Phase == ValidationPhase::SourceGraphAdmissionDeferredFrame ||
+				m_Phase == ValidationPhase::SourceGraphAdmissionRecoveryFrame ||
 				m_Phase == ValidationPhase::SourceGraphParityFrame ||
 				m_Phase == ValidationPhase::CookedGraphMaterialFrame || m_Phase == ValidationPhase::TransientGraphFallbackFrame ||
 				m_Phase == ValidationPhase::GraphMaterialFrame ||
@@ -1091,6 +1253,12 @@ namespace
 					{
 						// The CPU result is ready, but this frame intentionally keeps the already frozen R0 resolution.
 					}
+					else if (m_Phase == ValidationPhase::SourceGraphAdmissionDeferredFrame ||
+						m_Phase == ValidationPhase::SourceGraphAdmissionRecoveryFrame)
+					{
+						// Admission pressure defers only the new graph recipe. Keep drawing the successfully prepared
+						// scene so the last-good material remains observable while the controlled queue gate is held.
+					}
 					else return;
 				}
 				if (!m_SceneRenderer->HasPreparedEnvironmentLighting())
@@ -1165,6 +1333,8 @@ namespace
 				m_Phase == ValidationPhase::GraphMaterialCompileFailureBaselineFrame ||
 				m_Phase == ValidationPhase::GraphMaterialCompileFailureFrame ||
 				m_Phase == ValidationPhase::GraphMaterialCompileRetryFrame ||
+				m_Phase == ValidationPhase::SourceGraphAdmissionDeferredFrame ||
+				m_Phase == ValidationPhase::SourceGraphAdmissionRecoveryFrame ||
 				m_Phase == ValidationPhase::SourceGraphParityFrame ||
 					m_Phase == ValidationPhase::CookedGraphMaterialFrame || m_Phase == ValidationPhase::GraphMaterialFrame)
 				{
@@ -1215,6 +1385,26 @@ namespace
 			ImGui::TextColored(ImVec4(0.20f, 0.88f, 0.56f, 1.0f), "Production Dear ImGui renderer is active");
 			ImGui::Text("PBR, HDR, depth, shadow readback, native resize");
 			ImGui::End();
+#if defined(PF_G22_MATERIAL_DOCUMENT_COOKED_RENDER_VALIDATION)
+			if (IsEditorMaterialPreviewAdmissionPhase() && m_EditorMaterialPreviewService)
+			{
+				ImGui::SetNextWindowPos(ImVec2(24.0f, 180.0f), ImGuiCond_Always);
+				ImGui::SetNextWindowSize(ImVec2(360.0f, 300.0f), ImGuiCond_Always);
+				ImGui::Begin("Material preview admission validation", nullptr,
+					ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse);
+				const bool DrewPreview = m_EditorMaterialPreviewService->Draw(
+					m_EditorMaterialPreviewSession, m_EditorMaterialPreviewContentRevision, 320.0f, 240.0f);
+				const auto PreviewStats = m_EditorMaterialPreviewService->GetValidationStats(m_EditorMaterialPreviewSession);
+				if (PreviewStats.HasPublishedFrame && !DrewPreview)
+					Fail("The Material preview service retained a published frame without drawing its published image");
+				ImGui::Text("Compile attempts: %llu; accepted: %llu; deferred: %llu",
+					static_cast<unsigned long long>(PreviewStats.CompileAdmissionAttempts),
+					static_cast<unsigned long long>(PreviewStats.AcceptedCompileRequests),
+					static_cast<unsigned long long>(PreviewStats.TemporaryAdmissionDeferrals));
+				ImGui::TextWrapped("%s", m_EditorMaterialPreviewService->GetError(m_EditorMaterialPreviewSession).c_str());
+				ImGui::End();
+			}
+#endif
 			ImGui::Render();
 			const ImDrawData* DrawData = ImGui::GetDrawData();
 			if (!DrawData || DrawData->TotalVtxCount == 0 || DrawData->TotalIdxCount == 0)
@@ -1241,6 +1431,14 @@ namespace
 
 		void ShutdownFixture() noexcept
 		{
+			if (!m_SourceGraphAdmissionSubscriptions.empty())
+				(void)ReleaseSaturatedPreparations(m_SourceGraphAdmissionSubscriptions, m_SourceGraphAdmissionGate);
+#if defined(PF_G22_MATERIAL_DOCUMENT_COOKED_RENDER_VALIDATION)
+			if (!m_EditorMaterialPreviewAdmissionSubscriptions.empty())
+				(void)ReleaseSaturatedPreparations(m_EditorMaterialPreviewAdmissionSubscriptions,
+					m_EditorMaterialPreviewAdmissionGate);
+			m_EditorMaterialPreviewService.reset();
+#endif
 			if (m_ImGuiRenderer)
 			{
 				m_ImGuiRenderer->Shutdown();
@@ -1302,6 +1500,238 @@ namespace
 			if (!Created) throw std::runtime_error("Could not create the PBR readback target: " + Created.error().Message);
 			m_OutputTarget = std::move(*Created);
 		}
+
+		void SaveGraphColorRevision(const glm::vec3& ColorValue)
+		{
+			using namespace PulseForge;
+			if (!m_GraphValidationMaterial)
+				throw std::runtime_error("The source graph pressure fixture lost its Material identity");
+			auto Changed = MaterialAssetService::Load(
+				*m_GraphValidationMaterial, m_Project->GetRootPath(), m_Project->GetAssetRegistry());
+			if (!Changed || !Changed->Graph)
+				throw std::runtime_error("Could not load the saved graph before testing temporary admission pressure");
+			auto Color = std::ranges::find(Changed->Graph->Nodes, UUID(0x475055, 3), &MaterialGraphNode::ID);
+			if (Color == Changed->Graph->Nodes.end() || Color->Kind != MaterialGraphNodeKind::ColorConstant)
+				throw std::runtime_error("The saved graph lost its stable color constant before admission pressure");
+			Color->Color = { ColorValue.x, ColorValue.y, ColorValue.z };
+			if (auto Saved = MaterialAssetService::Save(*m_GraphValidationMaterial, m_Project->GetRootPath(),
+					m_Project->GetAssetRegistry(), *Changed); !Saved)
+				throw std::runtime_error("Could not save the semantic graph change for admission pressure: " + Saved.error().Message);
+			m_GraphValidationDescription = std::move(*Changed);
+		}
+
+		void BeginSourceGraphAdmissionPressureTest()
+		{
+			if (!m_GraphValidationMaterial || !m_SceneRenderer)
+				throw std::runtime_error("The source graph renderer was unavailable for admission-pressure coverage");
+			m_SourceGraphAdmissionBaseline = m_SceneRenderer->GetResourceCacheStats();
+			m_SourceGraphReadback = m_CapturedColor;
+			m_SourceGraphAdmissionGate = std::make_shared<PreparationSaturationGate>();
+			bool QueueFullObserved = false;
+			for (size_t Index = 0; Index < 64; ++Index)
+			{
+				auto Requested = m_SceneRenderer->EnqueuePreparationForValidation(
+					MakeSaturationProcessor(m_SourceGraphAdmissionGate));
+				if (!Requested)
+				{
+					if (Requested.error().Code != PulseForge::AssetPreparationErrorCode::QueueFull)
+						throw std::runtime_error("SceneRenderer saturation request stopped before queue-full admission: " +
+							Requested.error().Message);
+					QueueFullObserved = true;
+					break;
+				}
+				m_SourceGraphAdmissionSubscriptions.push_back(std::move(*Requested));
+			}
+			if (!QueueFullObserved || m_SourceGraphAdmissionSubscriptions.empty() ||
+				!m_SourceGraphAdmissionGate->WaitForEntered(1, std::chrono::seconds(5)))
+				throw std::runtime_error("SceneRenderer did not reach a controlled, worker-held full preparation queue");
+
+			SaveGraphColorRevision({ 0.025f, 0.06f, 0.94f });
+			m_SceneRenderer->RefreshMaterialAsset(*m_GraphValidationMaterial);
+			m_SceneRenderer->SetGraphMaterialResolutionInterleaveForValidation({});
+			m_CookedGraphMaterialDrawObserved = false;
+			m_SourceGraphAdmissionPressureFrames = 0;
+			m_SourceGraphAdmissionWaitFrames = 0;
+			m_Phase = ValidationPhase::SourceGraphAdmissionDeferredFrame;
+		}
+
+#if defined(PF_G22_MATERIAL_DOCUMENT_COOKED_RENDER_VALIDATION)
+		[[nodiscard]] bool IsEditorMaterialPreviewAdmissionPhase() const noexcept
+		{
+			return m_Phase == ValidationPhase::EditorMaterialPreviewBaselineFrame ||
+				m_Phase == ValidationPhase::EditorMaterialPreviewAdmissionDeferredFrame ||
+				m_Phase == ValidationPhase::EditorMaterialPreviewAdmissionRecoveryFrame;
+		}
+
+		void BeginEditorMaterialPreviewAdmissionTest()
+		{
+			if (!m_GraphValidationMaterial || !m_GraphValidationDescription.Graph || !m_ImGuiRenderer || !m_Project)
+				throw std::runtime_error("The production editor preview fixture lacks its graph, renderer, or project");
+			m_EditorMaterialPreviewService = std::make_unique<PulseForgeEditor::EditorMaterialPreviewService>();
+			m_EditorMaterialPreviewDraft = m_GraphValidationDescription;
+			m_EditorMaterialPreviewRevision = 1;
+			m_EditorMaterialPreviewContentRevision = 1;
+			m_EditorMaterialPreviewFrames = 0;
+			m_Phase = ValidationPhase::EditorMaterialPreviewBaselineFrame;
+		}
+
+		void AdvanceEditorMaterialPreviewAdmissionTest()
+		{
+			using namespace PulseForge;
+			if (!m_EditorMaterialPreviewService || !m_GraphValidationMaterial || !m_Project || !m_ImGuiRenderer)
+			{
+				Fail("The production Material preview service was not alive during its admission-pressure test");
+				return;
+			}
+			auto& App = PulseForge::Application::Get();
+			m_EditorMaterialPreviewService->BeginFrame();
+			m_EditorMaterialPreviewService->Prepare(App, *m_ImGuiRenderer, *m_Project, *m_GraphValidationMaterial,
+				m_EditorMaterialPreviewSession, m_EditorMaterialPreviewRevision, m_EditorMaterialPreviewContentRevision,
+				m_EditorMaterialPreviewDraft, std::filesystem::path(PF_MACOS_RENDERER_SCENE_SHADER_DIRECTORY));
+			++m_EditorMaterialPreviewFrames;
+
+			if (m_Phase == ValidationPhase::EditorMaterialPreviewBaselineFrame)
+			{
+				const auto Stats = m_EditorMaterialPreviewService->GetValidationStats(m_EditorMaterialPreviewSession);
+				if (!Stats.HasPublishedFrame)
+				{
+					if (m_EditorMaterialPreviewFrames > 180)
+						Fail("The registered Material preview service did not publish its valid baseline within 180 frames");
+					return;
+				}
+				const Texture* const Published = m_EditorMaterialPreviewService->GetPublishedTextureForValidation(
+					m_EditorMaterialPreviewSession);
+				if (!Published)
+				{
+					Fail("The Material preview service published a frame without retaining its display texture");
+					return;
+				}
+				const auto Baseline = App.ReadTextureForValidation(*Published);
+				if (!Baseline)
+				{
+					Fail("Could not read back the production Material preview baseline: " + Baseline.error().Message);
+					return;
+				}
+				m_EditorMaterialPreviewBaselineReadback = std::move(*Baseline);
+				m_EditorMaterialPreviewBaselineStats = Stats;
+				m_EditorMaterialPreviewAdmissionGate = std::make_shared<PreparationSaturationGate>();
+				bool QueueFullObserved = false;
+				for (size_t Index = 0; Index < 64; ++Index)
+				{
+					auto Requested = m_EditorMaterialPreviewService->EnqueuePreparationForValidation(
+						MakeSaturationProcessor(m_EditorMaterialPreviewAdmissionGate));
+					if (!Requested)
+					{
+						if (Requested.error().Code != AssetPreparationErrorCode::QueueFull)
+						{
+							Fail("Material preview saturation stopped before queue-full admission: " + Requested.error().Message);
+						return;
+						}
+						QueueFullObserved = true;
+						break;
+					}
+					m_EditorMaterialPreviewAdmissionSubscriptions.push_back(std::move(*Requested));
+				}
+				if (!QueueFullObserved || m_EditorMaterialPreviewAdmissionSubscriptions.empty() ||
+					!m_EditorMaterialPreviewAdmissionGate->WaitForEntered(1, std::chrono::seconds(5)))
+				{
+					Fail("The Material preview service did not reach a controlled, worker-held full preparation queue");
+					return;
+				}
+				auto Color = std::ranges::find(m_EditorMaterialPreviewDraft.Graph->Nodes, UUID(0x475055, 3),
+					&MaterialGraphNode::ID);
+				if (Color == m_EditorMaterialPreviewDraft.Graph->Nodes.end() ||
+					Color->Kind != MaterialGraphNodeKind::ColorConstant)
+				{
+					Fail("The preview draft lost its stable graph color constant before the deferred revision");
+					return;
+				}
+				Color->Color = { 0.94f, 0.025f, 0.72f };
+				++m_EditorMaterialPreviewRevision;
+				++m_EditorMaterialPreviewContentRevision;
+				m_EditorMaterialPreviewAdmissionFrames = 0;
+				m_Phase = ValidationPhase::EditorMaterialPreviewAdmissionDeferredFrame;
+				return;
+			}
+
+			if (m_Phase == ValidationPhase::EditorMaterialPreviewAdmissionDeferredFrame)
+			{
+				const auto Stats = m_EditorMaterialPreviewService->GetValidationStats(m_EditorMaterialPreviewSession);
+				++m_EditorMaterialPreviewAdmissionFrames;
+				const uint64_t ExpectedAttemptDelta = 1 + (m_EditorMaterialPreviewAdmissionFrames >= 2 ? 1u : 0u) +
+					(m_EditorMaterialPreviewAdmissionFrames >= 4 ? 1u : 0u);
+				const Texture* const Published = m_EditorMaterialPreviewService->GetPublishedTextureForValidation(
+					m_EditorMaterialPreviewSession);
+				if (!Published || Stats.CompileAdmissionAttempts != m_EditorMaterialPreviewBaselineStats.CompileAdmissionAttempts +
+					ExpectedAttemptDelta || Stats.TemporaryAdmissionDeferrals !=
+					m_EditorMaterialPreviewBaselineStats.TemporaryAdmissionDeferrals + ExpectedAttemptDelta ||
+					Stats.AcceptedCompileRequests != m_EditorMaterialPreviewBaselineStats.AcceptedCompileRequests ||
+					Stats.RequestedFingerprint == m_EditorMaterialPreviewBaselineStats.RequestedFingerprint ||
+					Stats.PublishedFingerprint != m_EditorMaterialPreviewBaselineStats.PublishedFingerprint ||
+					!Stats.HasPublishedFrame || m_EditorMaterialPreviewService->GetError(m_EditorMaterialPreviewSession).find(
+						"capacity is busy") == std::string::npos)
+				{
+					Fail("EditorMaterialPreviewService did not defer the same recipe with bounded retry while retaining its last-good frame");
+					return;
+				}
+				const auto Current = App.ReadTextureForValidation(*Published);
+				if (!Current || Current->Pixels != m_EditorMaterialPreviewBaselineReadback.Pixels)
+				{
+					Fail("The production Material preview changed its displayed pixels while the replacement recipe was deferred");
+					return;
+				}
+				if (m_EditorMaterialPreviewAdmissionFrames < 4) return;
+				if (!ReleaseSaturatedPreparations(m_EditorMaterialPreviewAdmissionSubscriptions,
+					m_EditorMaterialPreviewAdmissionGate))
+				{
+					Fail("Material preview saturation jobs did not retire after controlled release");
+					return;
+				}
+				PF_INFO("MACOS_EDITOR_MATERIAL_PREVIEW_ADMISSION_DEFERRED=PASS; held_frames=4; accepted_compile_delta=0; "
+					"attempts_delta={}; last_good_pixels_retained=true", ExpectedAttemptDelta);
+				m_EditorMaterialPreviewFrames = 0;
+				m_Phase = ValidationPhase::EditorMaterialPreviewAdmissionRecoveryFrame;
+				return;
+			}
+
+			const auto Stats = m_EditorMaterialPreviewService->GetValidationStats(m_EditorMaterialPreviewSession);
+			if (Stats.AcceptedCompileRequests == m_EditorMaterialPreviewBaselineStats.AcceptedCompileRequests + 1 &&
+				Stats.HasPublishedFrame && Stats.PublishedFingerprint !=
+					m_EditorMaterialPreviewBaselineStats.PublishedFingerprint &&
+				Stats.PublishedFingerprint == Stats.RequestedFingerprint)
+			{
+				const Texture* const Published = m_EditorMaterialPreviewService->GetPublishedTextureForValidation(
+					m_EditorMaterialPreviewSession);
+				if (!Published)
+				{
+					Fail("The recovered Material preview frame lost its display texture");
+					return;
+				}
+				const auto Current = App.ReadTextureForValidation(*Published);
+				const size_t ChangedPixels = Current
+					? PulseForge::GpuValidation::MacOSRenderer::CountChangedPixels(
+						m_EditorMaterialPreviewBaselineReadback, *Current) : 0;
+				if (Stats.TemporaryAdmissionDeferrals != m_EditorMaterialPreviewBaselineStats.TemporaryAdmissionDeferrals + 3 ||
+					!Current || ChangedPixels < 16 || !m_EditorMaterialPreviewService->GetError(
+						m_EditorMaterialPreviewSession).empty())
+				{
+					Fail("The deferred Material preview recipe was admitted but did not publish a changed, complete frame "
+						"in the same open preview session");
+					return;
+				}
+				PF_INFO("MACOS_EDITOR_MATERIAL_PREVIEW_ADMISSION_RECOVERY=PASS; same_draft_revision=true; accepted_compile_delta=1; "
+					"published_fingerprint_matches_request=true; deferrals_delta=3; changed_pixels={}; publication_error_cleared=true",
+					ChangedPixels);
+				m_EditorMaterialPreviewService.reset();
+				m_SourceGraphParityRenderPending = false;
+				m_Phase = ValidationPhase::SourceGraphParityFrame;
+				return;
+			}
+			if (++m_EditorMaterialPreviewFrames > 180)
+				Fail("The deferred Material preview recipe did not publish within 180 frames after capacity recovered: " +
+					m_EditorMaterialPreviewService->GetError(m_EditorMaterialPreviewSession));
+		}
+#endif
 
 		void PrepareGraphMaterialEquivalence()
 		{
@@ -2064,6 +2494,11 @@ namespace
 		size_t m_GraphCompileFailureWaitFrames = 0;
 		size_t m_SourceGraphGeometryDrawCount = 0;
 		PulseForge::SceneRendererResourceCacheStats m_SourceGraphMaterialBaselineStats;
+		PulseForge::SceneRendererResourceCacheStats m_SourceGraphAdmissionBaseline;
+		std::shared_ptr<PreparationSaturationGate> m_SourceGraphAdmissionGate;
+		std::vector<PulseForge::AssetPreparationService::Subscription> m_SourceGraphAdmissionSubscriptions;
+		size_t m_SourceGraphAdmissionPressureFrames = 0;
+		size_t m_SourceGraphAdmissionWaitFrames = 0;
 		PulseForge::TextureReadback m_FixedMaterialHdrBaseline;
 		PulseForge::TextureReadback m_FixedMaterialDepthBaseline;
 		PulseForge::TextureReadback m_FixedMaterialShadowBaseline;
@@ -2097,6 +2532,19 @@ namespace
 		bool m_ValidationSucceeded = false;
 		bool m_ShutdownComplete = false;
 		std::string m_Failure;
+	#if defined(PF_G22_MATERIAL_DOCUMENT_COOKED_RENDER_VALIDATION)
+		std::unique_ptr<PulseForgeEditor::EditorMaterialPreviewService> m_EditorMaterialPreviewService;
+		PulseForge::MaterialAssetDesc m_EditorMaterialPreviewDraft;
+		PulseForge::TextureReadback m_EditorMaterialPreviewBaselineReadback;
+		PulseForgeEditor::EditorMaterialPreviewService::ValidationStats m_EditorMaterialPreviewBaselineStats;
+		std::shared_ptr<PreparationSaturationGate> m_EditorMaterialPreviewAdmissionGate;
+		std::vector<PulseForge::AssetPreparationService::Subscription> m_EditorMaterialPreviewAdmissionSubscriptions;
+		uint64_t m_EditorMaterialPreviewSession = 0x475055;
+		uint64_t m_EditorMaterialPreviewRevision = 1;
+		uint64_t m_EditorMaterialPreviewContentRevision = 1;
+		size_t m_EditorMaterialPreviewAdmissionFrames = 0;
+		size_t m_EditorMaterialPreviewFrames = 0;
+	#endif
 	};
 
 	class MacOSRendererValidationApplication final : public PulseForge::Application

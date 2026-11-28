@@ -19,6 +19,7 @@ namespace PulseForge
 	class DerivedDataArtifactStore;
 	class Project;
 	class RenderDevice;
+	class Texture;
 }
 
 namespace PulseForgeEditor
@@ -41,6 +42,16 @@ namespace PulseForgeEditor
 	class EditorMaterialPreviewService final
 	{
 	public:
+		struct ValidationStats final
+		{
+			uint64_t CompileAdmissionAttempts = 0;
+			uint64_t AcceptedCompileRequests = 0;
+			uint64_t TemporaryAdmissionDeferrals = 0;
+			uint64_t RequestedFingerprint = 0;
+			uint64_t PublishedFingerprint = 0;
+			bool HasPublishedFrame = false;
+		};
+
 		EditorMaterialPreviewService();
 		EditorMaterialPreviewService(const EditorMaterialPreviewService&) = delete;
 		EditorMaterialPreviewService& operator=(const EditorMaterialPreviewService&) = delete;
@@ -57,6 +68,13 @@ namespace PulseForgeEditor
 		[[nodiscard]] bool Draw(uint64_t SessionGeneration, uint64_t CurrentDraftContentRevision, float Width, float Height);
 		[[nodiscard]] bool RequestRetry(uint64_t SessionGeneration, uint64_t CurrentDraftContentRevision) noexcept;
 		[[nodiscard]] const std::string& GetError(uint64_t SessionGeneration) const noexcept;
+#if defined(PF_G11_GPU_VALIDATION_TESTS)
+		[[nodiscard]] std::expected<PulseForge::AssetPreparationService::Subscription,
+			PulseForge::AssetPreparationError> EnqueuePreparationForValidation(PulseForge::AssetPreparationService::Processor Processor);
+		[[nodiscard]] PulseForge::AssetPreparationServiceStats GetPreparationStatsForValidation() const noexcept;
+		[[nodiscard]] ValidationStats GetValidationStats(uint64_t SessionGeneration) const noexcept;
+		[[nodiscard]] const PulseForge::Texture* GetPublishedTextureForValidation(uint64_t SessionGeneration) const noexcept;
+#endif
 
 	private:
 		struct Entry;
@@ -72,5 +90,8 @@ namespace PulseForgeEditor
 		uint64_t m_Frame = 0;
 		uint64_t m_AssetRevision = 1;
 		PulseForge::UUID m_ProjectID;
+#if defined(PF_G11_GPU_VALIDATION_TESTS)
+		uint64_t m_ValidationPreparationRequest = 0;
+#endif
 	};
 }

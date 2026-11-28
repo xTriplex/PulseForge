@@ -1678,6 +1678,177 @@ namespace
 		PF_CHECK(Tests, Session.TakeSkeletalAnimationEvents().empty());
 		PF_CHECK(Tests, !Session.PlaySkeletalAnimation(*CookedEntity, AnimationClipKey));
 	}
+
+	void TestCookedPlayerReconcilesLiveBlueprintBindingAndRetiresTimer(TestRunner& Tests)
+	{
+		using namespace PulseForge;
+
+		const auto ProjectID = UUID::Generate();
+		const auto SceneID = UUID::Generate();
+		const auto FirstBlueprintID = UUID::Generate();
+		const auto SecondBlueprintID = UUID::Generate();
+		const auto FirstEntityID = UUID::Generate();
+		const auto SharedEntityID = UUID::Generate();
+		PF_CHECK(Tests, ProjectID && SceneID && FirstBlueprintID && SecondBlueprintID && FirstEntityID && SharedEntityID);
+		if (!ProjectID || !SceneID || !FirstBlueprintID || !SecondBlueprintID || !FirstEntityID || !SharedEntityID) return;
+		std::error_code Error;
+		const auto Temp = std::filesystem::canonical(std::filesystem::temp_directory_path(Error), Error);
+		PF_CHECK(Tests, !Error);
+		if (Error) return;
+		const auto Root = Temp / ("PulseForge Cooked Player Blueprint Rebind " + ProjectID->ToString());
+		std::filesystem::create_directories(Root / "products", Error);
+		PF_CHECK(Tests, !Error);
+		if (Error) return;
+		struct DirectoryCleanup final
+		{
+			std::filesystem::path Path;
+			~DirectoryCleanup() { std::error_code Ignore; std::filesystem::remove_all(Path, Ignore); }
+		} Cleanup{ Root };
+
+		Scene AuthoredScene;
+		const auto FirstEntity = AuthoredScene.CreateEntityWithUUID(*FirstEntityID, "Rebound cooked Blueprint entity");
+		const auto SharedEntity = AuthoredScene.CreateEntityWithUUID(*SharedEntityID, "Unaffected shared Blueprint entity");
+		PF_CHECK(Tests, FirstEntity && SharedEntity);
+		if (!FirstEntity || !SharedEntity) return;
+		BlueprintComponent FirstBinding{ *FirstBlueprintID, true };
+		PF_CHECK(Tests, FirstBinding.SetFloatProperty("timer_a", 0.0f).has_value());
+		BlueprintComponent SecondBinding{ *SecondBlueprintID, true };
+		PF_CHECK(Tests, SecondBinding.SetFloatProperty("create_b", 0.0f).has_value());
+		PF_CHECK(Tests, SecondBinding.SetFloatProperty("update_b", 0.0f).has_value());
+		PF_CHECK(Tests, FirstEntity->SetBlueprint(FirstBinding).has_value());
+		PF_CHECK(Tests, SharedEntity->SetBlueprint(FirstBinding).has_value());
+		const auto SceneText = SceneSerializer::Serialize(AuthoredScene);
+		PF_CHECK(Tests, SceneText.has_value());
+		if (!SceneText) return;
+		const auto Write = [&](std::string_view RelativePath, std::span<const std::byte> Bytes)
+		{
+			const std::filesystem::path Path = Root / RelativePath;
+			std::ofstream Output(Path, std::ios::binary | std::ios::trunc);
+			if (!Output) return false;
+			Output.write(reinterpret_cast<const char*>(Bytes.data()), static_cast<std::streamsize>(Bytes.size()));
+			return static_cast<bool>(Output);
+		};
+		const auto SceneBytes = std::as_bytes(std::span(SceneText->data(), SceneText->size()));
+		PF_CHECK(Tests, Write("products/startup.scene", SceneBytes));
+		const CookedAssetCompatibility Compatibility{ "test-target", "test-renderer", "test-runtime-abi" };
+		const CookedAssetDigest SceneDigest = CookedAssetCatalog::ComputePayloadDigest(SceneBytes);
+		CookedAssetEntry SceneEntry{ *SceneID, CookedAssetProductKind::Scene, {}, "products/startup.scene", 1,
+			SceneBytes.size(), SceneDigest.Algorithm, SceneDigest.Value, {} };
+
+		BlueprintProgramSource ScheduleSource;
+		ScheduleSource.Constants = { 0.05f };
+		ScheduleSource.ScalarPropertyIds = { "timer_a" };
+		ScheduleSource.TimerNames = { "obsolete" };
+		ScheduleSource.Instructions = {
+			{ BlueprintOpcode::RequestTimerSelf, 0, 0, UUID(0x77, 1) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x77, 2) }
+		};
+		BlueprintProgramSource TimerSource;
+		TimerSource.Constants = { 101.0f };
+		TimerSource.ScalarPropertyIds = { "timer_a" };
+		TimerSource.TimerNames = { "obsolete" };
+		TimerSource.Instructions = {
+			{ BlueprintOpcode::PushConstant, 0, 0, UUID(0x77, 3) },
+			{ BlueprintOpcode::WriteScalarProperty, 0, 0, UUID(0x77, 4) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x77, 5) }
+		};
+		const std::vector<BlueprintEventProgramSource> FirstEvents{
+			{ BlueprintEventKind::OnCreate, ScheduleSource }, { BlueprintEventKind::OnTimer, TimerSource } };
+		const auto FirstProgramBytes = SerializeBlueprintAsset(FirstEvents);
+		PF_CHECK(Tests, FirstProgramBytes.has_value());
+		if (!FirstProgramBytes) return;
+		const auto FirstBytes = std::as_bytes(std::span(FirstProgramBytes->data(), FirstProgramBytes->size()));
+		PF_CHECK(Tests, Write("products/first.pfbp", FirstBytes));
+		const CookedAssetDigest FirstDigest = CookedAssetCatalog::ComputePayloadDigest(FirstBytes);
+		CookedAssetEntry FirstEntry{ *FirstBlueprintID, CookedAssetProductKind::BlueprintProgram, {}, "products/first.pfbp",
+			BlueprintAssetFormatVersion, FirstBytes.size(), FirstDigest.Algorithm, FirstDigest.Value, {} };
+
+		BlueprintProgramSource SecondCreateSource;
+		SecondCreateSource.Constants = { 202.0f };
+		SecondCreateSource.ScalarPropertyIds = { "create_b", "update_b" };
+		SecondCreateSource.Instructions = {
+			{ BlueprintOpcode::PushConstant, 0, 0, UUID(0x77, 6) },
+			{ BlueprintOpcode::WriteScalarProperty, 0, 0, UUID(0x77, 7) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x77, 8) }
+		};
+		BlueprintProgramSource SecondUpdateSource;
+		SecondUpdateSource.Constants = { 303.0f };
+		SecondUpdateSource.ScalarPropertyIds = { "create_b", "update_b" };
+		SecondUpdateSource.Instructions = {
+			{ BlueprintOpcode::PushConstant, 0, 0, UUID(0x77, 9) },
+			{ BlueprintOpcode::WriteScalarProperty, 1, 0, UUID(0x77, 10) },
+			{ BlueprintOpcode::Return, 0, 0, UUID(0x77, 11) }
+		};
+		const std::vector<BlueprintEventProgramSource> SecondEvents{
+			{ BlueprintEventKind::OnCreate, SecondCreateSource }, { BlueprintEventKind::OnUpdate, SecondUpdateSource } };
+		const auto SecondProgramBytes = SerializeBlueprintAsset(SecondEvents);
+		PF_CHECK(Tests, SecondProgramBytes.has_value());
+		if (!SecondProgramBytes) return;
+		const auto SecondBytes = std::as_bytes(std::span(SecondProgramBytes->data(), SecondProgramBytes->size()));
+		PF_CHECK(Tests, Write("products/second.pfbp", SecondBytes));
+		const CookedAssetDigest SecondDigest = CookedAssetCatalog::ComputePayloadDigest(SecondBytes);
+		CookedAssetEntry SecondEntry{ *SecondBlueprintID, CookedAssetProductKind::BlueprintProgram, {}, "products/second.pfbp",
+			BlueprintAssetFormatVersion, SecondBytes.size(), SecondDigest.Algorithm, SecondDigest.Value, {} };
+		const auto Manifest = CookedAssetCatalog::SerializeManifest(*ProjectID, *SceneID, Compatibility, {},
+			{ std::move(SceneEntry), std::move(FirstEntry), std::move(SecondEntry) });
+		PF_CHECK(Tests, Manifest.has_value());
+		if (!Manifest) return;
+		{
+			std::ofstream Output(Root / CookedAssetCatalog::ManifestFileName, std::ios::binary | std::ios::trunc);
+			Output.write(Manifest->data(), static_cast<std::streamsize>(Manifest->size()));
+			PF_CHECK(Tests, static_cast<bool>(Output));
+		}
+		auto Provider = CookedContentProvider::Open(Root, Compatibility);
+		PF_CHECK(Tests, Provider.has_value());
+		if (!Provider) return;
+		SceneRuntimeDesc RuntimeDescription;
+		RuntimeDescription.Audio.OutputBackend = AudioOutputBackend::Null;
+		PlayerSession Session(*Provider, RuntimeDescription);
+		PF_CHECK(Tests, Session.Start().has_value() && Session.IsCookedSession());
+		PF_CHECK(Tests, Session.Advance(Timestep(0.016)).has_value());
+		auto ChangingEntity = Session.GetActiveScene()->FindEntity(*FirstEntityID);
+		PF_CHECK(Tests, ChangingEntity.has_value());
+		if (!ChangingEntity) return;
+		PF_CHECK(Tests, ChangingEntity->SetBlueprint(SecondBinding).has_value());
+		PF_CHECK(Tests, Session.Advance(Timestep(0.1)).has_value());
+		// A newly reconciled Blueprint runs OnCreate at the boundary before normal frame work.
+		// The following tick proves its OnUpdate and the unaffected actor's timer resume normally.
+		PF_CHECK(Tests, Session.Advance(Timestep(0.016)).has_value());
+		const auto ReboundEntity = Session.GetActiveScene()->FindEntity(*FirstEntityID);
+		const auto SharedStillOnFirst = Session.GetActiveScene()->FindEntity(*SharedEntityID);
+		PF_CHECK(Tests, ReboundEntity && SharedStillOnFirst);
+		if (!ReboundEntity || !SharedStillOnFirst) return;
+		const auto ReboundComponent = ReboundEntity->GetBlueprint();
+		const auto SharedComponent = SharedStillOnFirst->GetBlueprint();
+		const auto FindValue = [](const auto& Component, std::string_view Name)
+		{
+			return Component && Component->has_value()
+				? (**Component).FindFloatProperty(Name).value_or(-9999.0f) : -9999.0f;
+		};
+		if (!ReboundComponent || !ReboundComponent->has_value() ||
+			(**ReboundComponent).BlueprintAsset != *SecondBlueprintID || FindValue(ReboundComponent, "create_b") != 202.0f ||
+			FindValue(ReboundComponent, "update_b") != 303.0f || FindValue(ReboundComponent, "timer_a") != -9999.0f ||
+			!SharedComponent || !SharedComponent->has_value() || (**SharedComponent).BlueprintAsset != *FirstBlueprintID ||
+			FindValue(SharedComponent, "timer_a") != 101.0f)
+		{
+			std::cerr << "Cooked Player Blueprint rebind: rebound_asset=" <<
+				(ReboundComponent && ReboundComponent->has_value() ? (**ReboundComponent).BlueprintAsset.ToString() : "missing") <<
+				" create_b=" << FindValue(ReboundComponent, "create_b") << " update_b=" << FindValue(ReboundComponent, "update_b") <<
+				" timer_a=" << FindValue(ReboundComponent, "timer_a") << " shared_asset=" <<
+				(SharedComponent && SharedComponent->has_value() ? (**SharedComponent).BlueprintAsset.ToString() : "missing") <<
+				" shared_timer_a=" << FindValue(SharedComponent, "timer_a") << '\n';
+			for (const BlueprintRuntimeTrace& Trace : Session.GetBlueprintTraces())
+				std::cerr << "  trace entity=" << Trace.Handle.Target.GetUUID().ToString() << " asset=" <<
+					Trace.Handle.Asset.ToString() << " event=" << static_cast<unsigned>(Trace.Event) << '\n';
+		}
+		PF_CHECK(Tests, ReboundComponent && ReboundComponent->has_value() && (**ReboundComponent).BlueprintAsset == *SecondBlueprintID &&
+			(**ReboundComponent).FindFloatProperty("create_b") == 202.0f &&
+			(**ReboundComponent).FindFloatProperty("update_b") == 303.0f &&
+			!(**ReboundComponent).FindFloatProperty("timer_a"));
+		PF_CHECK(Tests, SharedComponent && SharedComponent->has_value() && (**SharedComponent).BlueprintAsset == *FirstBlueprintID &&
+			(**SharedComponent).FindFloatProperty("timer_a") == 101.0f);
+		Session.Stop();
+	}
 } // namespace
 
 void RunPlayerSessionTests(TestRunner& Tests)
@@ -1686,4 +1857,5 @@ void RunPlayerSessionTests(TestRunner& Tests)
 	TestSourcePlayerReconcilesBlueprintBindings(Tests);
 	TestSourcePlayerRejectsStaleBlueprintGraphPair(Tests);
 	TestCookedPlayerSessionDoesNotOpenSourceProject(Tests);
+	TestCookedPlayerReconcilesLiveBlueprintBindingAndRetiresTimer(Tests);
 }

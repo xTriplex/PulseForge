@@ -45,6 +45,7 @@ namespace PulseForgeEditor
 			float Color[4];
 			float UV[2];
 			float Normal[3];
+			float Tangent[4];
 		};
 
 		PulseForge::MeshCreateResult CreatePreviewSphere(PulseForge::RenderDevice& Runtime)
@@ -64,7 +65,8 @@ namespace PulseForgeEditor
 					const float X = std::sin(Latitude) * std::cos(Longitude);
 					const float Y = std::cos(Latitude);
 					const float Z = std::sin(Latitude) * std::sin(Longitude);
-					Vertices.push_back({ { X, Y, Z }, { 1.0f, 1.0f, 1.0f, 1.0f }, { U, V }, { X, Y, Z } });
+					Vertices.push_back({ { X, Y, Z }, { 1.0f, 1.0f, 1.0f, 1.0f }, { U, V }, { X, Y, Z },
+						{ -std::sin(Longitude), 0.0f, std::cos(Longitude), 1.0f } });
 				}
 			}
 			for (uint32_t Ring = 0; Ring < SphereRings; ++Ring)
@@ -81,7 +83,8 @@ namespace PulseForgeEditor
 				{ PulseForge::VertexSemantic::Position, PulseForge::VertexFormat::Float3, offsetof(PreviewVertex, Position) },
 				{ PulseForge::VertexSemantic::Color, PulseForge::VertexFormat::Float4, offsetof(PreviewVertex, Color) },
 				{ PulseForge::VertexSemantic::TexCoord, PulseForge::VertexFormat::Float2, offsetof(PreviewVertex, UV) },
-				{ PulseForge::VertexSemantic::Normal, PulseForge::VertexFormat::Float3, offsetof(PreviewVertex, Normal) } };
+				{ PulseForge::VertexSemantic::Normal, PulseForge::VertexFormat::Float3, offsetof(PreviewVertex, Normal) },
+				{ PulseForge::VertexSemantic::Tangent, PulseForge::VertexFormat::Float4, offsetof(PreviewVertex, Tangent) } };
 			Description.VertexData = std::as_bytes(std::span(Vertices));
 			Description.Indices = Indices;
 			Description.DebugName = "PulseForge editor fixed-PBR material preview sphere";
@@ -123,6 +126,9 @@ namespace PulseForgeEditor
 		uint64_t GraphCompileToolchainGeneration = 0;
 		std::string GraphCompileIdentityError;
 		std::shared_ptr<const PulseForge::MaterialGraphCompiledCode> GraphCompiledCode;
+		uint64_t ValidationCompileAdmissionAttempts = 0;
+		uint64_t ValidationAcceptedCompileRequests = 0;
+		uint64_t ValidationTemporaryAdmissionDeferrals = 0;
 
 		~Entry()
 		{
@@ -461,6 +467,7 @@ namespace PulseForgeEditor
 				const std::string RequestRecipe = Preview->GraphCompileIdentity->RecipeFingerprint;
 				PulseForge::AssetPreparationRequestIdentity RequestIdentity =
 					MakeEditorMaterialPreviewCompileRequestIdentity(Preview->Project, m_AssetRevision, RequestRecipe);
+				++Preview->ValidationCompileAdmissionAttempts;
 				auto Requested = m_ToolchainPreparation.Request(std::move(RequestIdentity),
 					PulseForge::AssetPreparationPriority::Interactive, 96ull * 1024ull * 1024ull,
 					[Graph = std::move(Graph), CompileFingerprint, CapturedToolchainIdentity, ArtifactStore]
@@ -502,11 +509,13 @@ namespace PulseForgeEditor
 				});
 				if (Requested)
 				{
+					++Preview->ValidationAcceptedCompileRequests;
 					Preview->GraphCompileSubscription = std::move(*Requested);
 					Preview->CompileAdmissionBackoff.Reset();
 				}
 				else if (PulseForge::IsAssetPreparationAdmissionTemporarilyUnavailable(Requested.error().Code))
 				{
+					++Preview->ValidationTemporaryAdmissionDeferrals;
 					Preview->CompileAdmissionBackoff.Defer(m_Frame);
 					Preview->Error = "Material compiler capacity is busy; the request will retry while the last complete preview remains available.";
 				}
@@ -675,4 +684,44 @@ namespace PulseForgeEditor
 		const auto Found = m_Entries.find(SessionGeneration);
 		return Found == m_Entries.end() ? Empty : Found->second->Error;
 	}
+
+#if defined(PF_G11_GPU_VALIDATION_TESTS)
+	std::expected<PulseForge::AssetPreparationService::Subscription, PulseForge::AssetPreparationError>
+	EditorMaterialPreviewService::EnqueuePreparationForValidation(PulseForge::AssetPreparationService::Processor Processor)
+	{
+		if (!Processor)
+			return std::unexpected(PulseForge::AssetPreparationError{
+				PulseForge::AssetPreparationErrorCode::InvalidRequest, "Validation processor is empty" });
+		const std::string Recipe = "preview-validation/" + std::to_string(++m_ValidationPreparationRequest);
+		return m_ToolchainPreparation.Request({ "editor-material-preview-validation", Recipe },
+			PulseForge::AssetPreparationPriority::Interactive, 1, std::move(Processor));
+	}
+
+	PulseForge::AssetPreparationServiceStats EditorMaterialPreviewService::GetPreparationStatsForValidation() const noexcept
+	{
+		return m_ToolchainPreparation.GetStats();
+	}
+
+	EditorMaterialPreviewService::ValidationStats EditorMaterialPreviewService::GetValidationStats(
+		uint64_t SessionGeneration) const noexcept
+	{
+		const auto Found = m_Entries.find(SessionGeneration);
+		if (Found == m_Entries.end()) return {};
+		const Entry& Preview = *Found->second;
+		return { Preview.ValidationCompileAdmissionAttempts, Preview.ValidationAcceptedCompileRequests,
+			Preview.ValidationTemporaryAdmissionDeferrals, Preview.RequestedFingerprint,
+			Preview.Publication.GetPublishedFingerprint(), Preview.Publication.HasPublishedFrame() };
+	}
+
+	const PulseForge::Texture* EditorMaterialPreviewService::GetPublishedTextureForValidation(
+		uint64_t SessionGeneration) const noexcept
+	{
+		const auto Found = m_Entries.find(SessionGeneration);
+		if (Found == m_Entries.end() || !Found->second->Publication.HasPublishedFrame()) return nullptr;
+		const Entry& Preview = *Found->second;
+		const size_t Slot = Preview.Publication.GetDisplayedSlot();
+		return Slot < Preview.Targets.size() && Preview.Targets[Slot]
+			? Preview.Targets[Slot]->GetColorTexture() : nullptr;
+	}
+#endif
 }

@@ -535,6 +535,8 @@ namespace PulseForge
 		Stats.GraphMaterialCompiledCodeHighWaterEntries = CodeStats.HighWaterEntries;
 		Stats.GraphMaterialCompiledCodeHighWaterCapacityBytes = CodeStats.HighWaterRetainedCapacityBytes;
 		Stats.GraphMaterialCompileRequests = m_GraphMaterialCompileRequests;
+		Stats.GraphMaterialAdmissionAttempts = m_GraphMaterialAdmissionAttempts;
+		Stats.GraphMaterialAdmissionDeferrals = m_GraphMaterialAdmissionDeferrals;
 		Stats.GraphMaterialCompileFailures = m_GraphMaterialCompileFailures;
 #if !defined(PF_COOKED_RUNTIME_ONLY)
 		Stats.GraphMaterialDxcProcessLaunches = m_ProjectAssetCaches->GraphMaterialDxcProcessLaunches->load(
@@ -1632,6 +1634,7 @@ namespace PulseForge
 									auto Payload = MakeAssetPreparationValue(std::move(*Compiled), RetainedBytes);
 									return AssetPreparationService::CpuPayload(std::move(Payload));
 								};
+								++m_GraphMaterialAdmissionAttempts;
 								auto Requested = m_ProjectAssetCaches->Preparation.Request(
 									{ m_ProjectAssetCaches->SessionKey, RequestKey }, AssetPreparationPriority::Interactive,
 									32ull * 1024ull * 1024ull, std::move(Processor));
@@ -1639,7 +1642,10 @@ namespace PulseForge
 								{
 									State->Failure = Requested.error().Message;
 									if (IsAssetPreparationAdmissionTemporarilyUnavailable(Requested.error().Code))
+									{
+										++m_GraphMaterialAdmissionDeferrals;
 										State->DeferAdmission(m_PreparationFrame);
+									}
 									else
 									{
 										State->AdmissionBackoff.Reset();

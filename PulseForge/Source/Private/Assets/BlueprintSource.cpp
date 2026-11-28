@@ -4,6 +4,7 @@
 #include "Assets/AssetTypes.h"
 #include "Core/BoundedInput.h"
 
+#include <algorithm>
 #include <fstream>
 #include <array>
 #include <span>
@@ -63,6 +64,63 @@ namespace PulseForge
 			}
 			return Current;
 		}
+
+		std::expected<std::string, std::string> ReadGraphFile(
+			const std::filesystem::path& Path, size_t MaximumBytes, std::stop_token CancellationToken)
+		{
+			if (CancellationToken.stop_requested())
+				return std::unexpected("Blueprint graph source read was cancelled");
+			std::ifstream Input(Path, std::ios::binary);
+			if (!Input) return std::unexpected("Could not open Blueprint graph source file: " + PathForMessage(Path));
+			std::string Data;
+			std::array<char, 8192> Buffer{};
+			try
+			{
+				Data.reserve(std::min<size_t>(MaximumBytes, 64 * 1024));
+				while (true)
+				{
+					if (CancellationToken.stop_requested())
+						return std::unexpected("Blueprint graph source read was cancelled");
+					const size_t Remaining = MaximumBytes - Data.size();
+					const size_t Count = (std::min)(Buffer.size(), Remaining + 1);
+					Input.read(Buffer.data(), static_cast<std::streamsize>(Count));
+					const size_t Read = static_cast<size_t>(Input.gcount());
+					if (Read > Remaining)
+						return std::unexpected("Blueprint graph source exceeds its supported size: " + PathForMessage(Path));
+					Data.append(Buffer.data(), Read);
+					if (Input.bad())
+						return std::unexpected("Could not read Blueprint graph source file: " + PathForMessage(Path));
+					if (Input.eof()) break;
+					if (Input.fail() || Read == 0)
+						return std::unexpected("Could not read Blueprint graph source file: " + PathForMessage(Path));
+				}
+			}
+			catch (const std::exception&)
+			{
+				return std::unexpected("Could not allocate Blueprint graph source bytes: " + PathForMessage(Path));
+			}
+			if (CancellationToken.stop_requested())
+				return std::unexpected("Blueprint graph source read was cancelled");
+			return Data;
+		}
+	}
+
+	std::expected<BlueprintGraphSource, std::string> ReadBlueprintGraphSource(
+		const std::filesystem::path& ProjectRoot,
+		const AssetID& Asset,
+		size_t MaximumBytes,
+		std::stop_token CancellationToken)
+	{
+		if (Asset.IsNil()) return std::unexpected("Blueprint graph source identity is nil");
+		if (ProjectRoot.empty()) return std::unexpected("Blueprint graph source project root is empty");
+		if (CancellationToken.stop_requested()) return std::unexpected("Blueprint graph source read was cancelled");
+		bool Missing = false;
+		auto Path = ResolveGraphSourcePath(ProjectRoot, Asset, Missing);
+		if (!Path) return std::unexpected(Path.error());
+		if (Missing) return BlueprintGraphSource{ .Path = std::move(*Path), .Missing = true };
+		auto Bytes = ReadGraphFile(*Path, MaximumBytes, CancellationToken);
+		if (!Bytes) return std::unexpected(Bytes.error());
+		return BlueprintGraphSource{ .Path = std::move(*Path), .Bytes = std::move(*Bytes) };
 	}
 
 	std::expected<void, std::string> VerifyBlueprintSourcePair(
@@ -98,6 +156,10 @@ namespace PulseForge
 			}
 			else return std::unexpected("Could not resolve managed Blueprint program path: " + ProgramPath.error().Message);
 		}
+		auto GraphSource = ReadBlueprintGraphSource(ProjectRoot, Asset, MaximumBytes);
+		if (!GraphSource) return std::unexpected(GraphSource.error());
+		Result.GraphSourcePath = GraphSource->Path;
+		Result.GraphSourceBytes = std::move(GraphSource->Bytes);
 		std::optional<VerifiedBlueprintAsset> Program;
 		if (!ProgramMissing)
 		{
@@ -120,26 +182,14 @@ namespace PulseForge
 				return Result;
 			}
 		}
-
-		bool MissingGraph = false;
-		auto GraphPath = ResolveGraphSourcePath(ProjectRoot, Asset, MissingGraph);
-		if (!GraphPath) return std::unexpected(GraphPath.error());
-		Result.GraphSourcePath = *GraphPath;
-		if (MissingGraph)
+		if (GraphSource->Missing)
 		{
 			if (ProgramMissing)
-				return std::unexpected("Blueprint graph source is missing for recovery: " + PathForMessage(*GraphPath));
+				return std::unexpected("Blueprint graph source is missing for recovery: " + PathForMessage(GraphSource->Path));
 			Result.Status = BlueprintSourceVerificationStatus::MissingGraphSource;
-			Result.Message = "Blueprint graph source is missing for a revision-tagged program: " + PathForMessage(*GraphPath);
+			Result.Message = "Blueprint graph source is missing for a revision-tagged program: " + PathForMessage(GraphSource->Path);
 			return Result;
 		}
-		std::error_code StatusError;
-		const auto FinalStatus = std::filesystem::symlink_status(*GraphPath, StatusError);
-		if (StatusError || std::filesystem::is_symlink(FinalStatus) || !std::filesystem::is_regular_file(FinalStatus))
-			return std::unexpected("Blueprint graph source must be a regular, non-symlink file: " + PathForMessage(*GraphPath));
-		auto GraphBytes = ReadRegularFile(*GraphPath, MaximumBytes);
-		if (!GraphBytes) return std::unexpected(GraphBytes.error());
-		Result.GraphSourceBytes = std::move(*GraphBytes);
 		if (ProgramMissing)
 		{
 			Result.Status = BlueprintSourceVerificationStatus::MissingProgram;
@@ -148,7 +198,7 @@ namespace PulseForge
 		}
 		const auto GraphSpan = std::as_bytes(std::span<const char>(Result.GraphSourceBytes.data(),
 			Result.GraphSourceBytes.size()));
-		if (auto Match = VerifyBlueprintSourcePair(*Program, GraphSpan, *GraphPath); !Match)
+		if (auto Match = VerifyBlueprintSourcePair(*Program, GraphSpan, GraphSource->Path); !Match)
 		{
 			Result.Status = BlueprintSourceVerificationStatus::RevisionMismatch;
 			Result.Message = Match.error();

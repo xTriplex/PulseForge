@@ -417,6 +417,8 @@ namespace PulseForge
 		uint64_t m_GraphMaterialShaderCreations = 0;
 		uint64_t m_GraphMaterialBindingLayoutCreations = 0;
 		uint64_t m_GraphMaterialCompileRequests = 0;
+		uint64_t m_GraphMaterialAdmissionAttempts = 0;
+		uint64_t m_GraphMaterialAdmissionDeferrals = 0;
 		uint64_t m_GraphMaterialCompileFailures = 0;
 		uint64_t m_GraphMaterialParameterBufferCreations = 0;
 		uint64_t m_GraphMaterialBindingSetCreations = 0;

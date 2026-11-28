@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 
 namespace PulseForge
@@ -33,6 +34,22 @@ namespace PulseForge
 		std::optional<VerifiedBlueprintAsset> Program;
 		std::string Message;
 	};
+
+	struct BlueprintGraphSource final
+	{
+		std::filesystem::path Path;
+		std::string Bytes;
+		bool Missing = false;
+	};
+
+	// Reads the managed authoring sidecar beneath .pulseforge/blueprint-graphs. The reader rejects linked
+	// path components and non-regular files, bounds the bytes, and checks cancellation between chunks.
+	// A missing file is represented as Missing so revision-zero runtime programs can remain graph-independent.
+	[[nodiscard]] PULSEFORGE_API std::expected<BlueprintGraphSource, std::string> ReadBlueprintGraphSource(
+		const std::filesystem::path& ProjectRoot,
+		const AssetID& Asset,
+		size_t MaximumBytes = BlueprintMaximumAssetBytes,
+		std::stop_token CancellationToken = {});
 
 	// Shared source-host contract. Managed paths are resolved beneath Assets, both payloads are bounded,
 	// and tagged programs are accepted only when the graph source revision matches. Editor recovery may

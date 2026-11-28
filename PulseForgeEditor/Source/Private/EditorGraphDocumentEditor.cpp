@@ -996,12 +996,12 @@ namespace PulseForgeEditor
 				if (!BlueprintSource)
 					return std::unexpected("Could not verify Blueprint asset source: " + BlueprintSource.error());
 				ProgramPath = BlueprintSource->ProgramPath;
-				SourcePath = Context.ProjectRoot / GetBlueprintGraphPath(Asset->ID);
+				SourcePath = BlueprintSource->GraphSourcePath;
+				VerifiedGraphSourceBytes.emplace(std::move(BlueprintSource->GraphSourceBytes));
 				ProgramSourceMissing = BlueprintSource->Status == PulseForge::BlueprintSourceVerificationStatus::MissingProgram;
 				if (ProgramSourceMissing)
 				{
 					RecoveryMessage = "The compiled Blueprint program is missing; the saved graph is available for repair by saving.";
-					VerifiedGraphSourceBytes.emplace(std::move(BlueprintSource->GraphSourceBytes));
 				}
 				else
 				{
