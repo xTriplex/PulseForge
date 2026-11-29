@@ -207,7 +207,7 @@ namespace PulseForge::ScriptEnvironment
 		{
 			int IsNumber = 0;
 			const lua_Number Number = lua_tonumberx(State, Index, &IsNumber);
-			if (!IsNumber || !std::isfinite(Number)) return false;
+			if (!IsNumber || !std::isfinite(Number) || std::abs(Number) > std::numeric_limits<float>::max()) return false;
 			Value = static_cast<float>(Number);
 			return std::isfinite(Value);
 		}
@@ -536,13 +536,11 @@ namespace PulseForge::ScriptEnvironment
 			LuaEntity* UserData = GetLuaEntity(State);
 			if (!UserData) return ReturnHostError(State, "entity method requires an Entity value as self");
 
-			int IsXNumber = 0;
-			int IsYNumber = 0;
-			int IsZNumber = 0;
-			const lua_Number X = lua_tonumberx(State, 2, &IsXNumber);
-			const lua_Number Y = lua_tonumberx(State, 3, &IsYNumber);
-			const lua_Number Z = lua_tonumberx(State, 4, &IsZNumber);
-			if (!IsXNumber || !IsYNumber || !IsZNumber || !std::isfinite(X) || !std::isfinite(Y) || !std::isfinite(Z))
+			float TranslationX = 0.0f;
+			float TranslationY = 0.0f;
+			float TranslationZ = 0.0f;
+			if (!ReadFiniteFloat(State, 2, TranslationX) ||
+				!ReadFiniteFloat(State, 3, TranslationY) || !ReadFiniteFloat(State, 4, TranslationZ))
 				return ReturnHostError(State, "set_translation requires three finite numbers");
 
 			const char* Failure = nullptr;
@@ -551,11 +549,8 @@ namespace PulseForge::ScriptEnvironment
 				if (!Transform) Failure = "entity is no longer valid in its scene";
 				else
 				{
-					Transform->Translation = { static_cast<float>(X), static_cast<float>(Y), static_cast<float>(Z) };
-					if (!std::isfinite(Transform->Translation.x) || !std::isfinite(Transform->Translation.y) ||
-						!std::isfinite(Transform->Translation.z))
-						Failure = "translation values are outside the supported range";
-					else if (!UserData->Value.SetTransform(*Transform)) Failure = "scene rejected the entity transform";
+					Transform->Translation = { TranslationX, TranslationY, TranslationZ };
+					if (!UserData->Value.SetTransform(*Transform)) Failure = "scene rejected the entity transform";
 				}
 			}
 			if (Failure) return ReturnHostError(State, Failure);
@@ -571,18 +566,14 @@ namespace PulseForge::ScriptEnvironment
 			if (!Instance || !Instance->Services.Physics)
 				return ReturnHostError(State, "physics service is unavailable to this script runtime");
 
-			int IsXNumber = 0;
-			int IsYNumber = 0;
-			int IsZNumber = 0;
-			const lua_Number X = lua_tonumberx(State, 2, &IsXNumber);
-			const lua_Number Y = lua_tonumberx(State, 3, &IsYNumber);
-			const lua_Number Z = lua_tonumberx(State, 4, &IsZNumber);
-			if (!IsXNumber || !IsYNumber || !IsZNumber || !std::isfinite(X) || !std::isfinite(Y) || !std::isfinite(Z))
+			float ForceX = 0.0f;
+			float ForceY = 0.0f;
+			float ForceZ = 0.0f;
+			if (!ReadFiniteFloat(State, 2, ForceX) ||
+				!ReadFiniteFloat(State, 3, ForceY) || !ReadFiniteFloat(State, 4, ForceZ))
 				return ReturnHostError(State, "apply_force requires three finite numbers");
 
-			const glm::vec3 Force{ static_cast<float>(X), static_cast<float>(Y), static_cast<float>(Z) };
-			if (!std::isfinite(Force.x) || !std::isfinite(Force.y) || !std::isfinite(Force.z))
-				return ReturnHostError(State, "force values are outside the supported range");
+			const glm::vec3 Force{ ForceX, ForceY, ForceZ };
 			if (!IsCurrentEntity(*Instance, UserData->Value)) return ReturnHostError(State, "entity is no longer valid in its scene");
 
 			std::array<char, 512> Failure{};

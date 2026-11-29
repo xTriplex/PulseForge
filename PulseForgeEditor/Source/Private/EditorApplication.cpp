@@ -9508,7 +9508,10 @@ namespace
 				}
 				ImGui::EndCombo();
 			}
-			ImGui::DragFloat("Crossfade duration", &m_SkeletalAnimationCrossfadeSeconds, 0.01f, 0.0f, 10.0f, "%.2f s");
+			float CrossfadeCandidate = m_SkeletalAnimationCrossfadeSeconds;
+			if (ImGui::DragFloat("Crossfade duration", &CrossfadeCandidate, 0.01f, 0.0f, 10.0f, "%.2f s") &&
+				std::isfinite(CrossfadeCandidate))
+				m_SkeletalAnimationCrossfadeSeconds = std::clamp(CrossfadeCandidate, 0.0f, 10.0f);
 			if (ImGui::Button("Transition skeletal clip") && !m_SkeletalAnimationTargetClip.empty())
 			{
 				if (const auto Result = m_SceneRuntime->TransitionSkeletalAnimation(

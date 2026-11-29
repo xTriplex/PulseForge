@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <unordered_set>
 
@@ -39,6 +40,32 @@ namespace
 	std::expected<EditorGraph, std::string> FixtureGraph(const EditorGraphSchema& Schema)
 	{
 		return CreateEditorGraph(Schema, ID(1));
+	}
+
+	void TestNumericEditPolicyValidation(TestRunner& Tests)
+	{
+		for (size_t InvalidKind = 0; InvalidKind < 5; ++InvalidKind)
+		{
+			auto Schema = MakeMaterialExpressionFixtureSchema();
+			Schema.Key += ".numeric-policy-" + std::to_string(InvalidKind);
+			if (Schema.Nodes.empty() || Schema.Nodes.front().Pins.empty())
+			{
+				PF_CHECK(Tests, false);
+				return;
+			}
+			EditorGraphNumericEditPolicy Policy;
+			switch (InvalidKind)
+			{
+			case 0: Policy.Minimum = std::numeric_limits<double>::quiet_NaN(); break;
+			case 1: Policy.Maximum = std::numeric_limits<double>::infinity(); break;
+			case 2: Policy.Minimum = 2.0; Policy.Maximum = 1.0; break;
+			case 3: Policy.Step = 0.0; break;
+			case 4: Policy.FastStep = -1.0; break;
+			}
+			Schema.Nodes.front().Pins.front().NumericEdit = Policy;
+			EditorGraphSchemaRegistry Registry;
+			PF_CHECK(Tests, !Registry.Register(std::move(Schema)));
+		}
 	}
 
 	bool AppendNode(EditorGraph& Graph, const EditorGraphSchema& Schema, std::string_view Type, double X)
@@ -2211,6 +2238,7 @@ void RunEditorGraphModelTests(TestRunner& Tests)
 			}
 		}
 	}
+	TestNumericEditPolicyValidation(Tests);
 	TestMaterialSchemaAndSerialization(Tests);
 	TestGameplaySchemaAndTransactions(Tests);
 	TestPropertyEditCoordinator(Tests);
@@ -2311,6 +2339,19 @@ void RunEditorGraphModelTests(TestRunner& Tests)
 				PF_CHECK(Tests, Link(FindPin(*ConstantA, "value"), FindPin(*Add, "a"), 0x7B21));
 				PF_CHECK(Tests, Link(FindPin(*ConstantB, "value"), FindPin(*Add, "b"), 0x7B22));
 				PF_CHECK(Tests, Link(FindPin(*Add, "value"), FindPin(*Write, "value"), 0x7B23));
+				auto UnrepresentableGraph = *Graph;
+				const auto UnrepresentableConstant = std::find_if(UnrepresentableGraph.Nodes.begin(),
+					UnrepresentableGraph.Nodes.end(), [ConstantA](const auto& Node) { return Node.ID == ConstantA->ID; });
+				if (UnrepresentableConstant != UnrepresentableGraph.Nodes.end())
+				{
+					auto ValuePin = std::find_if(UnrepresentableConstant->Pins.begin(), UnrepresentableConstant->Pins.end(),
+						[](const auto& Pin) { return Pin.Key == "value"; });
+					if (ValuePin != UnrepresentableConstant->Pins.end())
+						ValuePin->DefaultValue = std::numeric_limits<double>::max();
+				}
+				const auto RejectedUnrepresentable = CompileBlueprintGraph(UnrepresentableGraph, Schema);
+				PF_CHECK(Tests, !RejectedUnrepresentable &&
+					RejectedUnrepresentable.error().Code == BlueprintGraphDiagnosticCode::InvalidExpression);
 				const auto Compiled = CompileBlueprintGraph(*Graph, Schema);
 				PF_CHECK(Tests, Compiled && Compiled->GetEvents().size() == 1 &&
 					Compiled->GetEvents().front().Event == PulseForge::BlueprintEventKind::OnActionPressed);

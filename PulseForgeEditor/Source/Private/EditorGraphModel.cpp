@@ -715,8 +715,18 @@ namespace PulseForgeEditor
 				return std::unexpected("Graph node keys cannot reuse reserved typed-reroute identities");
 			std::unordered_set<std::string> PinKeys;
 			for (const auto& Pin : Node.Pins)
+			{
 				if (Pin.Key.empty() || !PinKeys.insert(Pin.Key).second || !IsValueCompatible(Pin.Type, Pin.DefaultValue))
 					return std::unexpected("A graph schema contains an invalid or duplicate pin definition");
+				if (Pin.NumericEdit)
+				{
+					const auto& Edit = *Pin.NumericEdit;
+					if (!std::isfinite(Edit.Step) || Edit.Step <= 0.0 || !std::isfinite(Edit.FastStep) || Edit.FastStep <= 0.0 ||
+						(Edit.Minimum && !std::isfinite(*Edit.Minimum)) || (Edit.Maximum && !std::isfinite(*Edit.Maximum)) ||
+						(Edit.Minimum && Edit.Maximum && *Edit.Minimum > *Edit.Maximum))
+						return std::unexpected("A graph pin has an invalid numeric edit policy");
+				}
+			}
 		}
 		if (m_Schemas.contains(Schema.Key))
 			return std::unexpected("A graph schema with this stable key is already registered");
@@ -2535,8 +2545,48 @@ namespace PulseForgeEditor
 		const EditorGraphSchema& Schema, PulseForge::UUID PinID, EditorGraphValue Value)
 	{
 		const EditorGraphPin* ExistingPin = nullptr;
-		(void)FindNodeForPin(History.Graph(), PinID, &ExistingPin);
-		if (!ExistingPin) return std::unexpected("The graph pin no longer exists");
+		const EditorGraphNode* ExistingNode = FindNodeForPin(History.Graph(), PinID, &ExistingPin);
+		if (!ExistingPin || !ExistingNode) return std::unexpected("The graph pin no longer exists");
+		const EditorGraphPinDefinition* PinDefinition = nullptr;
+		if (const auto* NodeDefinition = FindDefinition(Schema, ExistingNode->TypeKey))
+			if (const auto Definition = std::find_if(NodeDefinition->Pins.begin(), NodeDefinition->Pins.end(),
+				[ExistingPin](const auto& Candidate) { return Candidate.Key == ExistingPin->Key; });
+				Definition != NodeDefinition->Pins.end())
+				PinDefinition = &*Definition;
+		if (PinDefinition && PinDefinition->NumericEdit)
+		{
+			const auto& Policy = *PinDefinition->NumericEdit;
+			const auto NormalizeChanged = [&Policy](double Candidate, double Current, double& Result)
+			{
+				if (!std::isfinite(Candidate)) return false;
+				Result = Candidate;
+				if (Candidate == Current) return true;
+				if (Policy.Minimum) Result = (std::max)(Result, *Policy.Minimum);
+				if (Policy.Maximum) Result = (std::min)(Result, *Policy.Maximum);
+				return true;
+			};
+			if (std::holds_alternative<double>(Value) && std::holds_alternative<double>(ExistingPin->DefaultValue))
+			{
+				double Normalized = 0.0;
+				if (!NormalizeChanged(std::get<double>(Value), std::get<double>(ExistingPin->DefaultValue), Normalized))
+					return std::unexpected("Numeric graph pin values must be finite");
+				Value = Normalized;
+			}
+			else if (std::holds_alternative<EditorGraphVector3>(Value) &&
+				std::holds_alternative<EditorGraphVector3>(ExistingPin->DefaultValue))
+			{
+				auto Candidate = std::get<EditorGraphVector3>(Value);
+				const auto Current = std::get<EditorGraphVector3>(ExistingPin->DefaultValue);
+				for (size_t Component = 0; Component < 3; ++Component)
+				{
+					double* CandidateValue = Component == 0 ? &Candidate.X : Component == 1 ? &Candidate.Y : &Candidate.Z;
+					const double CurrentValue = Component == 0 ? Current.X : Component == 1 ? Current.Y : Current.Z;
+					if (!NormalizeChanged(*CandidateValue, CurrentValue, *CandidateValue))
+						return std::unexpected("Numeric graph pin values must be finite");
+				}
+				Value = Candidate;
+			}
+		}
 		if (ExistingPin->Type == EditorGraphPinType::String && std::holds_alternative<std::string>(Value) &&
 			!IsValidUtf8(std::get<std::string>(Value)))
 			return std::unexpected("String graph defaults must contain valid UTF-8");

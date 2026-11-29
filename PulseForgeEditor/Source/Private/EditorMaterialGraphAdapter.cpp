@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -109,7 +110,7 @@ namespace PulseForgeEditor
 			return Pin == Node.Pins.end() ? EditorGraphValue{} : Pin->DefaultValue;
 		}
 
-		PulseForge::MaterialGraphSource ToSourceUnchecked(const EditorGraph& Graph)
+		std::expected<PulseForge::MaterialGraphSource, std::string> ToSourceUnchecked(const EditorGraph& Graph)
 		{
 			MaterialGraphSource Source;
 			Source.GraphID = Graph.ID;
@@ -128,7 +129,13 @@ namespace PulseForgeEditor
 				if (*Kind == MaterialGraphNodeKind::FloatConstant || *Kind == MaterialGraphNodeKind::FloatParameter)
 				{
 					const auto Value = PinValue(Node, "value");
-					if (std::holds_alternative<double>(Value)) Record.Value = static_cast<float>(std::get<double>(Value));
+					if (std::holds_alternative<double>(Value))
+					{
+						const double Number = std::get<double>(Value);
+						if (!std::isfinite(Number) || std::abs(Number) > std::numeric_limits<float>::max())
+							return std::unexpected("Material scalar graph values must be finite and representable as float");
+						Record.Value = static_cast<float>(Number);
+					}
 					if (*Kind == MaterialGraphNodeKind::FloatParameter)
 						Record.ParameterName = Node.CustomData.empty() ? "Parameter_" + Node.ID.ToString().substr(0, 8) : Node.CustomData;
 				}
@@ -138,6 +145,11 @@ namespace PulseForgeEditor
 					if (std::holds_alternative<EditorGraphVector3>(Value))
 					{
 						const auto Color = std::get<EditorGraphVector3>(Value);
+						if (!std::isfinite(Color.X) || !std::isfinite(Color.Y) || !std::isfinite(Color.Z) ||
+							std::abs(Color.X) > std::numeric_limits<float>::max() ||
+							std::abs(Color.Y) > std::numeric_limits<float>::max() ||
+							std::abs(Color.Z) > std::numeric_limits<float>::max())
+							return std::unexpected("Material color graph values must be finite and representable as float");
 						Record.Color = { static_cast<float>(Color.X), static_cast<float>(Color.Y), static_cast<float>(Color.Z) };
 					}
 				}
@@ -208,7 +220,9 @@ namespace PulseForgeEditor
 		{
 			if (const auto Fallbacks = GetEditorMaterialGraphFallbackValues(Graph); !Fallbacks)
 				return EditorGraphDiagnostic{ "material.fallback", Fallbacks.error(), Graph.ID };
-			const auto Validation = PulseForge::ValidateMaterialGraphSource(ToSourceUnchecked(Graph));
+			auto Source = ToSourceUnchecked(Graph);
+			if (!Source) return EditorGraphDiagnostic{ "material.source", Source.error(), Graph.ID };
+			const auto Validation = PulseForge::ValidateMaterialGraphSource(*Source);
 			const auto Invalid = std::find_if(Validation.Diagnostics.begin(), Validation.Diagnostics.end(),
 				[](const auto& Diagnostic) { return Diagnostic.Kind != MaterialGraphDiagnosticKind::IncompleteAuthoring; });
 			if (Invalid == Validation.Diagnostics.end()) return std::nullopt;
@@ -356,10 +370,11 @@ namespace PulseForgeEditor
 		const auto Diagnostics = ValidateEditorGraph(Graph, Schema);
 		if (!Diagnostics.empty()) return std::unexpected(Diagnostics.front().Message);
 		auto Source = ToSourceUnchecked(Graph);
-		const auto Validation = PulseForge::ValidateMaterialGraphSource(Source);
+		if (!Source) return std::unexpected(Source.error());
+		const auto Validation = PulseForge::ValidateMaterialGraphSource(*Source);
 		const auto Invalid = std::find_if(Validation.Diagnostics.begin(), Validation.Diagnostics.end(),
 			[](const auto& Diagnostic) { return Diagnostic.Kind != PulseForge::MaterialGraphDiagnosticKind::IncompleteAuthoring; });
 		if (Invalid != Validation.Diagnostics.end()) return std::unexpected(Invalid->Message);
-		return Source;
+		return *Source;
 	}
 }

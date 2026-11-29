@@ -2700,11 +2700,17 @@ namespace PulseForgeEditor
 					{
 						if (const auto& NumericEdit = Row.Definition->NumericEdit)
 						{
-							for (size_t Component = 0; Component < Components.size(); ++Component)
-								if (Components[Component] != OriginalComponents[Component])
-									Components[Component] = NormalizeNumericEditValue(Components[Component],
-										OriginalComponents[Component], NumericEdit);
-							Changed = Components != OriginalComponents;
+							if (std::any_of(Components.begin(), Components.end(),
+								[](double Component) { return !std::isfinite(Component); }))
+								Changed = false;
+							else
+							{
+								for (size_t Component = 0; Component < Components.size(); ++Component)
+									if (Components[Component] != OriginalComponents[Component])
+										Components[Component] = NormalizeNumericEditValue(Components[Component],
+											OriginalComponents[Component], NumericEdit);
+								Changed = Components != OriginalComponents;
+							}
 						}
 						if (Changed) Value = EditorGraphVector3{ Components[0], Components[1], Components[2] };
 					}

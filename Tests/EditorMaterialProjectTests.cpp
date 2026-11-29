@@ -431,6 +431,48 @@ namespace
 			const auto Parsed = Bytes ? DeserializeMaterialGraphSource(*Bytes) : std::unexpected(std::string("serialization failed"));
 			PF_CHECK(Tests, Parsed && *Parsed == Source);
 		}
+		auto LegacyColorGraph = *Graph;
+		const auto LegacyColorNode = std::find_if(LegacyColorGraph.Nodes.begin(), LegacyColorGraph.Nodes.end(),
+			[ColorConstant](const auto& Node) { return Node.ID == ColorConstant; });
+		PF_CHECK(Tests, LegacyColorNode != LegacyColorGraph.Nodes.end());
+		if (LegacyColorNode != LegacyColorGraph.Nodes.end())
+		{
+			const auto ColorPin = std::find_if(LegacyColorNode->Pins.begin(), LegacyColorNode->Pins.end(),
+				[](const auto& Pin) { return Pin.Key == "color"; });
+			PF_CHECK(Tests, ColorPin != LegacyColorNode->Pins.end());
+			if (ColorPin != LegacyColorNode->Pins.end())
+			{
+				const auto OriginalColor = EditorGraphVector3{ -2.0, 2.0, 0.875 };
+				ColorPin->DefaultValue = OriginalColor;
+				const auto ColorPinID = ColorPin->ID;
+				EditorGraphCommandHistory History(std::move(LegacyColorGraph));
+				const auto DirectEdit = SetEditorGraphPinDefaultValue(History, MakeMaterialGraphEditorSchema(), ColorPinID,
+					EditorGraphVector3{ -3.0, 2.0, 0.875 });
+				PF_CHECK(Tests, DirectEdit && History.CanUndo());
+				const auto ReadColor = [&History, ColorPinID]() -> std::optional<EditorGraphVector3>
+				{
+					for (const auto& Node : History.Graph().Nodes)
+						for (const auto& Pin : Node.Pins)
+							if (Pin.ID == ColorPinID && std::holds_alternative<EditorGraphVector3>(Pin.DefaultValue))
+								return std::get<EditorGraphVector3>(Pin.DefaultValue);
+					return std::nullopt;
+				};
+				const auto ClampedColor = EditorGraphVector3{ 0.0, 2.0, 0.875 };
+				PF_CHECK(Tests, ReadColor() == std::optional<EditorGraphVector3>(ClampedColor));
+				const auto InvalidEdit = SetEditorGraphPinDefaultValue(History, MakeMaterialGraphEditorSchema(), ColorPinID,
+					EditorGraphVector3{ std::numeric_limits<double>::quiet_NaN(), 0.25, 0.5 });
+				PF_CHECK(Tests, !InvalidEdit && ReadColor() == std::optional<EditorGraphVector3>(ClampedColor) && History.CanUndo());
+				PF_CHECK(Tests, History.Undo() && ReadColor() == std::optional<EditorGraphVector3>(OriginalColor));
+				PF_CHECK(Tests, History.Redo() &&
+					ReadColor() == std::optional<EditorGraphVector3>(EditorGraphVector3{ 0.0, 2.0, 0.875 }));
+				auto UnrepresentableColorGraph = History.Graph();
+				for (auto& Node : UnrepresentableColorGraph.Nodes)
+					for (auto& Pin : Node.Pins)
+						if (Pin.ID == ColorPinID)
+							Pin.DefaultValue = EditorGraphVector3{ std::numeric_limits<double>::max(), 0.25, 0.5 };
+				PF_CHECK(Tests, !FromEditorMaterialGraph(UnrepresentableColorGraph));
+			}
+		}
 		MaterialGraphSource Unsupported = Source;
 		Unsupported.Version = MaterialGraphSource::CurrentVersion + 1;
 		PF_CHECK(Tests, !ToEditorMaterialGraph(Unsupported));
@@ -2939,6 +2981,11 @@ namespace
 			FallbackDescription.BaseColorTexture = {};
 			FallbackDescription.MetallicFactor = 0.37f;
 			FallbackDescription.RoughnessFactor = 0.92f;
+			FallbackDescription.AlphaMode = MaterialAlphaMode::Mask;
+			FallbackDescription.AlphaCutoff = 0.4f;
+			FallbackDescription.NormalScale = 1.25f;
+			FallbackDescription.OcclusionStrength = 0.6f;
+			FallbackDescription.EmissiveFactor = { 0.5f, 1.25f, 2.0f };
 			auto FallbackAsset = MaterialAssetService::Create(ProjectValue.GetAssetRegistry(), ProjectValue.GetRootPath(),
 				"Assets/Materials/OutputFallback.material", Initial);
 			PF_CHECK(Tests, FallbackAsset.has_value());
@@ -2983,6 +3030,7 @@ namespace
 						ClipboardPlatform.Platform_SetClipboardTextFn = SetMaterialGraphTestClipboard;
 						bool FallbackMouseDown = false;
 						bool FocusFallbackHost = true;
+						bool FocusFallbackBrowser = true;
 						const auto DrawFallbackFrame = [&](std::optional<std::array<float, 2>> Pointer = std::nullopt,
 							std::optional<bool> LeftDown = std::nullopt, bool Control = false,
 							ImGuiKey Key = ImGuiKey_None, bool KeyDown = false, const char* Typed = nullptr)
@@ -3016,6 +3064,44 @@ namespace
 							ImGui::Begin("RegisteredMaterialFallbackHost", nullptr,
 								ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
 							PF_CHECK(Tests, EditorRegistry.DrawWorkspace(*FallbackSession));
+							ImGui::End();
+							ImGui::Render();
+						};
+						const auto DrawFallbackBrowserDetailsFrame = [&](std::optional<std::array<float, 2>> Pointer = std::nullopt,
+							std::optional<bool> LeftDown = std::nullopt, bool Control = false,
+							ImGuiKey Key = ImGuiKey_None, bool KeyDown = false, const char* Typed = nullptr)
+						{
+							if (Typed) FallbackIO.AddInputCharactersUTF8(Typed);
+							if (Pointer) FallbackIO.AddMousePosEvent((*Pointer)[0], (*Pointer)[1]);
+							if (LeftDown)
+							{
+								FallbackIO.AddMouseButtonEvent(ImGuiMouseButton_Left, *LeftDown);
+								FallbackMouseDown = *LeftDown;
+							}
+							FallbackIO.AddKeyEvent(ImGuiMod_Ctrl, Control);
+							if (Key != ImGuiKey_None) FallbackIO.AddKeyEvent(Key, KeyDown);
+							ImGui::NewFrame();
+							if (Pointer) FallbackIO.MousePos = ImVec2((*Pointer)[0], (*Pointer)[1]);
+							FallbackIO.MouseDown[ImGuiMouseButton_Left] = FallbackMouseDown;
+							FallbackIO.KeyCtrl = Control;
+							if (Key != ImGuiKey_None)
+							{
+								auto* Data = ImGui::GetKeyData(Key);
+								Data->Down = KeyDown;
+								Data->DownDuration = KeyDown ? 0.0f : -1.0f;
+							}
+							if (FocusFallbackBrowser)
+							{
+								ImGui::SetNextWindowFocus();
+								FocusFallbackBrowser = false;
+							}
+							ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+							ImGui::SetNextWindowSize(FallbackIO.DisplaySize);
+							ImGui::Begin("RegisteredMaterialBrowserDetailsHost", nullptr,
+								ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+							std::optional<PulseForge::AssetID> Selected = FallbackAsset->ID;
+							const auto Assets = ProjectValue.GetAssetRegistry().GetAssets();
+							MaterialPanel.DrawContents(&ProjectValue, Selected, Assets, Drafts, AssetSelector, Style, Actions);
 							ImGui::End();
 							ImGui::Render();
 						};
@@ -3365,6 +3451,27 @@ namespace
 						Drafts.FinalizePendingEdits(ProjectValue, false, Documents);
 						DrawFallbackFrame();
 					};
+						const auto TypeDetailsControl = [&](auto&& DrawFrame,
+							std::optional<std::array<float, 4>> Bounds, size_t Component, size_t Count, const char* Typed)
+						{
+							PF_CHECK(Tests, Bounds.has_value() && Count > 0 && Component < Count);
+							if (!Bounds || Count == 0 || Component >= Count) return;
+							const float Gap = ImGui::GetStyle().ItemInnerSpacing.x;
+							const float Width = ((*Bounds)[2] - (*Bounds)[0] - (Count - 1) * Gap) / Count;
+							const std::array<float, 2> Point{ (*Bounds)[0] + Component * (Width + Gap) + Width * 0.5f,
+								((*Bounds)[1] + (*Bounds)[3]) * 0.5f };
+							const bool RestoreMacBehavior = FallbackIO.ConfigMacOSXBehaviors;
+							FallbackIO.ConfigMacOSXBehaviors = false;
+							DrawFrame(Point, false, true);
+							DrawFrame(Point, true, true);
+							DrawFrame(Point, false);
+							DrawFrame(Point, false, false, ImGuiKey_None, false, Typed);
+							DrawFrame(Point, false, false, ImGuiKey_Enter, true);
+							DrawFrame(Point, false, false, ImGuiKey_Enter, false);
+							FallbackIO.ConfigMacOSXBehaviors = RestoreMacBehavior;
+							Drafts.FinalizePendingEdits(ProjectValue, false, Documents);
+							DrawFrame();
+						};
 					for (const bool Metallic : { true, false })
 					{
 						const char* Key = Metallic ? "metallic" : "roughness";
@@ -3393,6 +3500,94 @@ namespace
 						DrawFallbackFrame();
 						PF_CHECK(Tests, Factor() == Original && !Drafts.IsDirty(ProjectValue, FallbackAsset->ID));
 					}
+
+					const auto ReadDetailsMaterial = [&]() -> const MaterialAssetDesc&
+						{ return *Drafts.FindDraft(ProjectValue, FallbackAsset->ID); };
+					const auto InitialDetailsRevision = Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID);
+					const auto InitialDetailsHistory = Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID);
+					PF_CHECK(Tests, !Drafts.IsDirty(ProjectValue, FallbackAsset->ID));
+					TypeDetailsControl(DrawFallbackFrame,
+						PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::BaseColorFactorControlBounds(MaterialPanel),
+						3, 4, "1.25");
+					TypeDetailsControl(DrawFallbackFrame,
+						PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::BaseColorFactorControlBounds(MaterialPanel),
+						1, 4, "nan");
+					PF_CHECK(Tests, ReadDetailsMaterial().BaseColorFactor.a == 1.0f &&
+						std::abs(ReadDetailsMaterial().BaseColorFactor.g - 0.3f) < 1.0e-5f &&
+						Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID) == InitialDetailsRevision &&
+						Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID) == InitialDetailsHistory &&
+						!Drafts.IsDirty(ProjectValue, FallbackAsset->ID));
+					TypeDetailsControl(DrawFallbackFrame,
+						PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::BaseColorFactorControlBounds(MaterialPanel),
+						0, 4, "-0.25");
+					TypeDetailsControl(DrawFallbackFrame,
+						PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::BaseColorFactorControlBounds(MaterialPanel),
+						2, 4, "0.625");
+					TypeDetailsControl(DrawFallbackFrame,
+						PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::BaseColorFactorControlBounds(MaterialPanel),
+						3, 4, "0.75");
+					TypeDetailsControl(DrawFallbackFrame,
+						PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::BaseColorFactorControlBounds(MaterialPanel),
+						3, 4, "1.25");
+					const auto BoundedBaseColor = ReadDetailsMaterial().BaseColorFactor;
+					PF_CHECK(Tests, BoundedBaseColor.r == 0.0f && std::abs(BoundedBaseColor.g - 0.3f) < 1.0e-5f &&
+						std::abs(BoundedBaseColor.b - 0.625f) < 1.0e-5f && BoundedBaseColor.a == 1.0f);
+				const auto BaseColorAfterEditsRevision = Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID);
+				const auto BaseColorAfterEditsHistory = Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID);
+				TypeDetailsControl(DrawFallbackFrame,
+					PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::BaseColorFactorControlBounds(MaterialPanel),
+					0, 4, "-2.0");
+				PF_CHECK(Tests, Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID) == BaseColorAfterEditsRevision &&
+					Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID) == BaseColorAfterEditsHistory &&
+					ReadDetailsMaterial().BaseColorFactor == BoundedBaseColor);
+				PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*FallbackSession,
+					PulseForgeEditor::EditorDocumentCommand::Undo));
+				DrawFallbackFrame();
+			PF_CHECK(Tests, std::abs(ReadDetailsMaterial().BaseColorFactor.a - 0.75f) < 1.0e-5f);
+			PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*FallbackSession,
+				PulseForgeEditor::EditorDocumentCommand::Redo));
+			DrawFallbackFrame();
+				PF_CHECK(Tests, glm::all(glm::equal(ReadDetailsMaterial().BaseColorFactor, BoundedBaseColor)));
+
+			TypeDetailsControl(DrawFallbackFrame,
+				PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::AlphaCutoffControlBounds(MaterialPanel), 0, 1, "1.5");
+			PF_CHECK(Tests, ReadDetailsMaterial().AlphaMode == MaterialAlphaMode::Mask &&
+				ReadDetailsMaterial().AlphaCutoff == 1.0f);
+		TypeDetailsControl(DrawFallbackFrame,
+			PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::NormalScaleControlBounds(MaterialPanel), 0, 1, "10.0");
+		PF_CHECK(Tests, ReadDetailsMaterial().NormalScale == 4.0f);
+		PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*FallbackSession,
+			PulseForgeEditor::EditorDocumentCommand::Undo));
+		DrawFallbackFrame();
+		PF_CHECK(Tests, std::abs(ReadDetailsMaterial().NormalScale - 1.25f) < 1.0e-5f);
+		PF_CHECK(Tests, EditorRegistry.DispatchFocusedCommand(*FallbackSession,
+			PulseForgeEditor::EditorDocumentCommand::Redo));
+		DrawFallbackFrame();
+		PF_CHECK(Tests, ReadDetailsMaterial().NormalScale == 4.0f);
+		TypeDetailsControl(DrawFallbackFrame,
+			PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::OcclusionStrengthControlBounds(MaterialPanel), 0, 1, "-1.0");
+		PF_CHECK(Tests, ReadDetailsMaterial().OcclusionStrength == 0.0f);
+		TypeDetailsControl(DrawFallbackFrame,
+			PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::OcclusionStrengthControlBounds(MaterialPanel), 0, 1, "0.95");
+		DragDetailsControl(PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::OcclusionStrengthControlBounds(MaterialPanel), 6.0f);
+		PF_CHECK(Tests, ReadDetailsMaterial().OcclusionStrength == 1.0f);
+		TypeDetailsControl(DrawFallbackFrame,
+			PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::EmissiveFactorControlBounds(MaterialPanel), 0, 3, "5000.25");
+		TypeDetailsControl(DrawFallbackFrame,
+			PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::EmissiveFactorControlBounds(MaterialPanel), 1, 3, "-1.0");
+		const glm::vec3 BoundedEmissive = ReadDetailsMaterial().EmissiveFactor;
+		const auto EmissiveInvalidRevision = Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID);
+		const auto EmissiveInvalidHistory = Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID);
+		TypeDetailsControl(DrawFallbackFrame,
+			PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::EmissiveFactorControlBounds(MaterialPanel), 2, 3, "nan");
+		PF_CHECK(Tests, std::abs(BoundedEmissive.x - 5000.25f) < 1.0e-3f && BoundedEmissive.y == 0.0f &&
+			std::abs(BoundedEmissive.z - 2.0f) < 1.0e-5f &&
+			glm::all(glm::equal(ReadDetailsMaterial().EmissiveFactor, BoundedEmissive)) &&
+			Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID) == EmissiveInvalidRevision &&
+			Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID) == EmissiveInvalidHistory);
+		PF_CHECK(Tests, Drafts.GetContentRevision(ProjectValue, FallbackAsset->ID) > InitialDetailsRevision &&
+			Drafts.GetHistoryStateCount(ProjectValue, FallbackAsset->ID) > InitialDetailsHistory &&
+			Drafts.IsDirty(ProjectValue, FallbackAsset->ID));
 
 					// The actual Details widgets edit the same values displayed on the shared canvas pins.
 					DragDetailsControl(PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::MetallicControlBounds(MaterialPanel), 10.0f);
@@ -3654,6 +3849,11 @@ namespace
 							PF_CHECK(Tests, SameGraphContent(*FallbackLoaded->Description.Graph, GraphBeforeFallbackSave));
 						PF_CHECK(Tests, std::abs(FallbackLoaded->Description.MetallicFactor - DetailsMetallic) < 1.0e-5f);
 						PF_CHECK(Tests, std::abs(FallbackLoaded->Description.RoughnessFactor - DetailsRoughness) < 1.0e-5f);
+						PF_CHECK(Tests, glm::all(glm::equal(FallbackLoaded->Description.BaseColorFactor, BoundedBaseColor)) &&
+							FallbackLoaded->Description.AlphaMode == MaterialAlphaMode::Mask &&
+							FallbackLoaded->Description.AlphaCutoff == 1.0f && FallbackLoaded->Description.NormalScale == 4.0f &&
+							FallbackLoaded->Description.OcclusionStrength == 1.0f &&
+							glm::all(glm::equal(FallbackLoaded->Description.EmissiveFactor, BoundedEmissive)));
 					}
 					PF_CHECK(Tests, Documents.Close(FallbackIdentity, PulseForgeEditor::EditorDocumentCloseChoice::Discard, {},
 						[](const auto&) { return true; }) == PulseForgeEditor::EditorDocumentCloseStatus::Closed);
@@ -3673,7 +3873,19 @@ namespace
 							std::abs(PinDefault("roughness") - DetailsRoughness) < 1.0e-5 &&
 							ColorPinDefault(PulseForge::UUID(90, 2)) == ColorAfterEdits &&
 							NearColor(ColorPinDefault(PulseForge::UUID(90, 5)), EditedOutOfRangeColor) &&
+							glm::all(glm::equal(Drafts.FindDraft(ProjectValue, FallbackAsset->ID)->BaseColorFactor, BoundedBaseColor)) &&
+							Drafts.FindDraft(ProjectValue, FallbackAsset->ID)->AlphaCutoff == 1.0f &&
+							Drafts.FindDraft(ProjectValue, FallbackAsset->ID)->NormalScale == 4.0f &&
+							Drafts.FindDraft(ProjectValue, FallbackAsset->ID)->OcclusionStrength == 1.0f &&
+							glm::all(glm::equal(Drafts.FindDraft(ProjectValue, FallbackAsset->ID)->EmissiveFactor, BoundedEmissive)) &&
 							!Drafts.IsDirty(ProjectValue, FallbackAsset->ID));
+						DrawFallbackBrowserDetailsFrame();
+						TypeDetailsControl(DrawFallbackBrowserDetailsFrame,
+							PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::OcclusionStrengthControlBounds(MaterialPanel),
+							0, 1, "0.35");
+						PF_CHECK(Tests, std::abs(Drafts.FindDraft(ProjectValue, FallbackAsset->ID)->OcclusionStrength - 0.35f) < 1.0e-5f &&
+							Drafts.IsDirty(ProjectValue, FallbackAsset->ID));
+						DrawFallbackFrame();
 						DragDetailsControl(PulseForgeEditor::EditorMaterialDetailsPanelTestAccess::RoughnessControlBounds(MaterialPanel), 4.0f);
 					PF_CHECK(Tests, Drafts.IsDirty(ProjectValue, FallbackAsset->ID) &&
 						EditorRegistry.Discard(*FallbackSession));

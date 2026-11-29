@@ -141,7 +141,7 @@ namespace PulseForgeEditor
 
 		PulseForge::RuntimeUIDocument Draft = Current->Document;
 		bool Changed = false;
-		Changed |= ImGui::DragFloat2("Design size", &Draft.DesignSize.x, 1.0f, 1.0f, 8192.0f);
+		Changed |= ImGui::DragFloat2("Design size", &Draft.DesignSize.x, 1.0f, 1.0f, 16384.0f);
 		ImGui::Text("Version %u · %zu / %zu elements", Draft.Version, Draft.Elements.size(),
 			PulseForge::RuntimeUIDocument::MaximumElements);
 		ImGui::Separator();

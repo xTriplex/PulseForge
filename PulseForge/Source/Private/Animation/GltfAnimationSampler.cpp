@@ -58,9 +58,11 @@ namespace PulseForge
 			const double LengthSquaredValue = LengthSquared(Value);
 			if (!std::isfinite(LengthSquaredValue) || LengthSquaredValue <= 0.0)
 				return { 0.0f, 0.0f, 0.0f, 1.0f };
-			const float InverseLength = static_cast<float>(1.0 / std::sqrt(LengthSquaredValue));
-			return { Value[0] * InverseLength, Value[1] * InverseLength,
-				Value[2] * InverseLength, Value[3] * InverseLength };
+			const double Length = std::sqrt(LengthSquaredValue);
+			return { static_cast<float>(static_cast<double>(Value[0]) / Length),
+				static_cast<float>(static_cast<double>(Value[1]) / Length),
+				static_cast<float>(static_cast<double>(Value[2]) / Length),
+				static_cast<float>(static_cast<double>(Value[3]) / Length) };
 		}
 
 		[[nodiscard]] std::array<float, 4> SampleRotation(
@@ -399,12 +401,12 @@ namespace PulseForge
 			return std::unexpected(MakePlaybackError(GltfAnimationPlaybackErrorCode::InvalidClock,
 				"Animation crossfade state and delta must be finite and within their duration."));
 
+		const double ElapsedWide = static_cast<double>(Crossfade.ElapsedSeconds) + DeltaSeconds;
+		const double DurationWide = Crossfade.DurationSeconds;
 		const float Weight = Crossfade.DurationSeconds == 0.0f ? 1.0f :
-			std::clamp(static_cast<float>((static_cast<double>(Crossfade.ElapsedSeconds) + DeltaSeconds) /
-				Crossfade.DurationSeconds), 0.0f, 1.0f);
+			static_cast<float>(std::clamp(ElapsedWide / DurationWide, 0.0, 1.0));
 		const float Elapsed = Crossfade.DurationSeconds == 0.0f ? 0.0f :
-			std::min(Crossfade.DurationSeconds,
-				static_cast<float>(static_cast<double>(Crossfade.ElapsedSeconds) + DeltaSeconds));
+			static_cast<float>(std::min(DurationWide, ElapsedWide));
 		if (CancellationToken.stop_requested())
 			return std::unexpected(MakePlaybackError(GltfAnimationPlaybackErrorCode::Cancelled,
 				"Animation crossfade advance was cancelled."));

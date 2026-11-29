@@ -392,6 +392,8 @@ namespace
 		ImGui::GetStateStorage()->SetInt(ImGui::GetID("Mesh Renderer"), 1);
 		ImGui::GetStateStorage()->SetInt(ImGui::GetID("Script"), 1);
 		ImGui::GetStateStorage()->SetInt(ImGui::GetID("Blueprint"), 1);
+		ImGui::GetStateStorage()->SetInt(ImGui::GetID("Camera"), 1);
+		ImGui::GetStateStorage()->SetInt(ImGui::GetID("Spot Light"), 1);
 
 		ImGuiContext& Context = *ImGui::GetCurrentContext();
 		const int InitialColorDepth = Context.ColorStack.Size;
@@ -502,6 +504,38 @@ void RunEditorInspectorRegressionTests(TestRunner& Tests)
 	PulseForge::BlueprintComponent Blueprint{ PulseForge::AssetID{ 3, 4 }, true };
 	PF_CHECK(Tests, Blueprint.SetFloatProperty("legacy", 5.0f));
 	PF_CHECK(Tests, Entity.SetBlueprint(Blueprint));
+	PulseForge::CameraComponent ClosePlaneCamera;
+	ClosePlaneCamera.NearClipPlane = 0.5f;
+	ClosePlaneCamera.FarClipPlane = 0.5001f;
+	const auto NearRange = PulseForgeEditor::EditorInspectorPanelTestAccess::CameraNearClipRange(
+		ClosePlaneCamera.FarClipPlane);
+	PF_CHECK(Tests, NearRange.Minimum <= ClosePlaneCamera.NearClipPlane &&
+		ClosePlaneCamera.NearClipPlane <= NearRange.Maximum && NearRange.Minimum <= NearRange.Maximum);
+	ClosePlaneCamera.NearClipPlane = 0.50005f;
+	PF_CHECK(Tests, ClosePlaneCamera.Validate().has_value());
+	const auto FarRange = PulseForgeEditor::EditorInspectorPanelTestAccess::CameraFarClipRange(
+		ClosePlaneCamera.NearClipPlane, ClosePlaneCamera.FarClipPlane);
+	PF_CHECK(Tests, FarRange.Minimum <= ClosePlaneCamera.FarClipPlane &&
+		ClosePlaneCamera.FarClipPlane <= FarRange.Maximum && FarRange.Minimum <= FarRange.Maximum);
+	ClosePlaneCamera.FarClipPlane = 0.5002f;
+	PF_CHECK(Tests, ClosePlaneCamera.Validate().has_value());
+	PF_CHECK(Tests, Entity.SetCamera(ClosePlaneCamera).has_value());
+	PulseForge::SpotLightComponent CloseConeLight;
+	CloseConeLight.InnerConeAngleDegrees = 40.0f;
+	CloseConeLight.OuterConeAngleDegrees = 40.25f;
+	const auto InnerRange = PulseForgeEditor::EditorInspectorPanelTestAccess::SpotInnerConeRange(
+		CloseConeLight.OuterConeAngleDegrees);
+	PF_CHECK(Tests, InnerRange.Minimum <= CloseConeLight.InnerConeAngleDegrees &&
+		CloseConeLight.InnerConeAngleDegrees <= InnerRange.Maximum && InnerRange.Minimum <= InnerRange.Maximum);
+	CloseConeLight.InnerConeAngleDegrees = 40.1f;
+	PF_CHECK(Tests, CloseConeLight.Validate().has_value());
+	const auto OuterRange = PulseForgeEditor::EditorInspectorPanelTestAccess::SpotOuterConeRange(
+		CloseConeLight.InnerConeAngleDegrees);
+	PF_CHECK(Tests, OuterRange.Minimum <= CloseConeLight.OuterConeAngleDegrees &&
+		CloseConeLight.OuterConeAngleDegrees <= OuterRange.Maximum && OuterRange.Minimum <= OuterRange.Maximum);
+	CloseConeLight.OuterConeAngleDegrees = 40.2f;
+	PF_CHECK(Tests, CloseConeLight.Validate().has_value());
+	PF_CHECK(Tests, Entity.SetSpotLight(CloseConeLight).has_value());
 	Actions.BlueprintScalarPropertyIDs = { "health" };
 	DrawInspectorFrame(Tests, Panel, Workspace, Style, AssetSelector, Scene, Actions, NoAssets, 0);
 	PF_CHECK(Tests, Actions.BlueprintSchemaReadCount == 1);

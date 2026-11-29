@@ -35,6 +35,29 @@ namespace PulseForge
 	namespace
 	{
 		using Json = nlohmann::ordered_json;
+
+		bool ReadUnsigned32(const Json& Value, uint32_t& Result)
+		{
+			if (Value.is_number_unsigned())
+			{
+				const uint64_t Number = Value.get<uint64_t>();
+				if (Number > std::numeric_limits<uint32_t>::max()) return false;
+				Result = static_cast<uint32_t>(Number);
+				return true;
+			}
+			if (!Value.is_number_integer()) return false;
+			const int64_t Number = Value.get<int64_t>();
+			if (Number < 0 || static_cast<uint64_t>(Number) > std::numeric_limits<uint32_t>::max()) return false;
+			Result = static_cast<uint32_t>(Number);
+			return true;
+		}
+
+		bool HasExactUnsigned32(const Json& Object, std::string_view Field, uint32_t Expected)
+		{
+			uint32_t Actual = 0;
+			return Object.is_object() && Object.contains(std::string(Field)) &&
+				ReadUnsigned32(Object.at(std::string(Field)), Actual) && Actual == Expected;
+		}
 		constexpr size_t MaximumDescriptorBytes = 1024u * 1024u;
 		constexpr std::string_view InventoryName = ".pf-export-inventory.json";
 		constexpr std::string_view TemplateOwnershipName = ".pf-export-template-ownership.json";
@@ -881,7 +904,8 @@ namespace PulseForge
 				if (DuplicateKey || !Value.is_object())
 					return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired,
 						"Export recovery record is not a unique-key JSON object", JournalPath));
-				if (Value.value("format", std::string{}) != RecoveryFormat || Value.value("version", 0u) != RecoveryVersion)
+				if (Value.value("format", std::string{}) != RecoveryFormat ||
+					!HasExactUnsigned32(Value, "version", RecoveryVersion))
 					return std::unexpected(MakeError(AssetExportErrorCode::RecoveryRequired,
 						"Export recovery record has an unsupported format", JournalPath));
 				ExportRecoveryRecord Record;
@@ -1338,9 +1362,12 @@ namespace PulseForge
 					return true;
 				};
 				const Json Inventory = Json::parse(Text.begin(), Text.end(), Callback);
-				const uint32_t Version = Inventory.is_object() ? Inventory.value("version", 0u) : 0u;
+				uint32_t Version = 0;
+				const bool HasValidVersion = Inventory.is_object() && Inventory.contains("version") &&
+					ReadUnsigned32(Inventory.at("version"), Version);
 				const size_t ExpectedFieldCount = Version == 2 ? 6 : Version == 3 ? 7 : 0;
-				if (DuplicateKey || !Inventory.is_object() || ExpectedFieldCount == 0 || Inventory.size() != ExpectedFieldCount ||
+				if (DuplicateKey || !Inventory.is_object() || !HasValidVersion || ExpectedFieldCount == 0 ||
+					Inventory.size() != ExpectedFieldCount ||
 					Inventory.value("format", std::string{}) != "PulseForgeExportInventory" ||
 					Inventory.value("profileId", std::string{}) != ExpectedProfileID ||
 					Inventory.value("projectId", std::string{}) != ExpectedProjectID ||
@@ -1389,7 +1416,7 @@ namespace PulseForge
 					const Json OwnershipDocument = Json::parse(OwnershipText.begin(), OwnershipText.end(), OwnershipCallback);
 					if (OwnershipDuplicateKey || !OwnershipDocument.is_object() || OwnershipDocument.size() != 7 ||
 						OwnershipDocument.value("format", std::string{}) != "PulseForgeTemplateOwnership" ||
-						OwnershipDocument.value("version", 0u) != 1u ||
+						!HasExactUnsigned32(OwnershipDocument, "version", 1u) ||
 						OwnershipDocument.value("profileId", std::string{}) != ExpectedProfileID ||
 						OwnershipDocument.value("projectId", std::string{}) != ExpectedProjectID ||
 						!OwnershipDocument.contains("entrypoint") || !OwnershipDocument["entrypoint"].is_string() ||
@@ -1572,7 +1599,7 @@ namespace PulseForge
 			const std::string Text(Bytes->empty() ? "" : reinterpret_cast<const char*>(Bytes->data()), Bytes->size());
 			const Json Document = Json::parse(Text);
 			if (Document.value("format", std::string{}) != ExportTemplateFormat ||
-				Document.value("version", 0u) != ExportTemplateFormatVersion)
+				!HasExactUnsigned32(Document, "version", ExportTemplateFormatVersion))
 				return std::unexpected(MakeError(AssetExportErrorCode::TemplateIncompatible,
 					"Template format or version is unsupported", Path));
 			ExportTemplateDescriptor Result;
@@ -1590,7 +1617,10 @@ namespace PulseForge
 			Result.Configuration = *Configuration;
 			Result.RendererBackend = Document.at("renderer").get<std::string>();
 			Result.RuntimeABI = Document.at("runtimeABI").get<std::string>();
-			Result.CookManifestSchema = Document.at("cookManifestSchema").get<uint32_t>();
+			if (!Document.contains("cookManifestSchema") || !ReadUnsigned32(
+					Document.at("cookManifestSchema"), Result.CookManifestSchema))
+				return std::unexpected(MakeError(AssetExportErrorCode::TemplateIncompatible,
+					"Template cook manifest schema must be an unsigned 32-bit integer", Path));
 			Result.Entrypoint = Document.at("entrypoint").get<std::string>();
 			Result.RuntimeFiles = Document.at("runtimeFiles").get<std::vector<std::string>>();
 			auto Valid = SerializeExportTemplateDescriptor(Result);

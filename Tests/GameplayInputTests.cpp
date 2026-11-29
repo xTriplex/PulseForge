@@ -650,6 +650,68 @@ namespace
 		PF_CHECK(Tests, AfterOverflow && !AfterOverflow->Held && AfterOverflow->Canceled);
 	}
 
+	void TestWideWheelAccumulationAndPointerDelta(TestRunner& Tests)
+	{
+		GameplayActionMap Map;
+		GameplayActionDefinition Wheel;
+		Wheel.Id = "Wheel";
+		Wheel.Type = ActionValueType::Axis1D;
+		Wheel.Context = InputContext::Gameplay;
+		ActionBinding WheelBinding;
+		WheelBinding.Id = "wheel.y";
+		WheelBinding.Kind = ActionBindingKind::Axis;
+		WheelBinding.DeadZone = 0.0f;
+		WheelBinding.Primary = { .Device = InputDevice::MouseWheel,
+			.Code = static_cast<uint16_t>(MouseControl::WheelY) };
+		Wheel.Bindings.push_back(WheelBinding);
+		Map.Actions.push_back(Wheel);
+		GameplayActionDefinition Motion = Wheel;
+		Motion.Id = "Motion";
+		Motion.Bindings[0].Id = "motion.x";
+		Motion.Bindings[0].Primary = { .Device = InputDevice::MouseMotion,
+			.Code = static_cast<uint16_t>(MouseControl::MotionX) };
+		Map.Actions.push_back(Motion);
+
+		GameplayInputService Service;
+		PF_CHECK(Tests, Service.SetActionMap(std::move(Map)).has_value());
+		const auto Routing = GameplayRouting();
+		const auto WheelEvent = [](float Delta)
+		{
+			return InputEvent{ .Kind = InputEventKind::Scrolled,
+				.Control = { .Device = InputDevice::MouseWheel,
+					.Code = static_cast<uint16_t>(MouseControl::WheelY) },
+				.Window = TestWindow, .X = 0.0f, .Y = Delta };
+		};
+		const float Maximum = std::numeric_limits<float>::max();
+		PF_CHECK(Tests, Service.QueueEvent(WheelEvent(Maximum)) && Service.QueueEvent(WheelEvent(Maximum)));
+		Service.PublishFrame(Routing);
+		PF_CHECK(Tests, Service.FindAction("Wheel") && Service.FindAction("Wheel")->X == 1.0f);
+
+		PF_CHECK(Tests, Service.QueueEvent(WheelEvent(Maximum)) && Service.QueueEvent(WheelEvent(-Maximum)));
+		Service.PublishFrame(Routing);
+		PF_CHECK(Tests, Service.FindAction("Wheel") && Service.FindAction("Wheel")->X == 0.0f);
+
+		PF_CHECK(Tests, Service.QueueEvent(WheelEvent(-Maximum)) && Service.QueueEvent(WheelEvent(-Maximum)));
+		Service.PublishFrame(Routing);
+		PF_CHECK(Tests, Service.FindAction("Wheel") && Service.FindAction("Wheel")->X == -1.0f);
+
+		PF_CHECK(Tests, Service.QueueEvent(WheelEvent(0.75f)) && Service.QueueEvent(WheelEvent(-0.25f)));
+		Service.PublishFrame(Routing);
+		PF_CHECK(Tests, Service.FindAction("Wheel") && std::abs(Service.FindAction("Wheel")->X - 0.5f) < 1.0e-6f);
+
+		PF_CHECK(Tests, Service.QueueEvent({ .Kind = InputEventKind::PointerMoved,
+			.Control = { .Device = InputDevice::MouseMotion,
+				.Code = static_cast<uint16_t>(MouseControl::MotionX) }, .Window = TestWindow,
+			.X = -Maximum, .Y = 0.0f }));
+		Service.PublishFrame(Routing);
+		PF_CHECK(Tests, Service.QueueEvent({ .Kind = InputEventKind::PointerMoved,
+			.Control = { .Device = InputDevice::MouseMotion,
+				.Code = static_cast<uint16_t>(MouseControl::MotionX) }, .Window = TestWindow,
+			.X = Maximum, .Y = 0.0f }));
+		Service.PublishFrame(Routing);
+		PF_CHECK(Tests, Service.FindAction("Motion") && Service.FindAction("Motion")->X == 1.0f);
+	}
+
 	void TestRejectedMapReplacementRetainsUsableActions(TestRunner& Tests)
 	{
 		GameplayInputService Service;
@@ -684,5 +746,6 @@ void RunGameplayInputTests(TestRunner& Tests)
 	TestCancellationQuarantineAndFixedStepEdges(Tests);
 	TestGamepadDisconnectReconnectQuarantine(Tests);
 	TestOverflowFailsSafe(Tests);
+	TestWideWheelAccumulationAndPointerDelta(Tests);
 	TestRejectedMapReplacementRetainsUsableActions(Tests);
 }

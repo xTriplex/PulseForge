@@ -34,8 +34,34 @@ void RunRuntimeUITests(TestRunner& Tests)
 	for (const std::string_view Version : { "2", "4294967296", "4294967297", "-1", "-4294967295", "-9223372036854775808",
 		"9223372036854775807", "18446744073709551615", "18446744073709551616", "1.0", "\"1\"", "true", "null", "[]", "{}" })
 		PF_CHECK(Tests, !ParseDocumentVersion(Version));
+	const auto ParseOrder = [](std::optional<std::string_view> Order)
+	{
+		std::string Document = "{\"version\":1,\"designSize\":[960,540],\"elements\":[{\"id\":\"00000000-0000-0000-0000-000000000001\","
+			"\"parent\":null,\"kind\":\"button\",\"action\":\"test\"";
+		if (Order) Document += ",\"order\":" + std::string(*Order);
+		Document += ",\"offsetMaximum\":[100,100]}]}";
+		return ParseRuntimeUIDocument(Document);
+	};
+	for (const auto [SerializedOrder, Expected] : std::array<std::pair<std::string_view, int32_t>, 3>{
+			std::pair{ "-2147483648", std::numeric_limits<int32_t>::min() },
+			std::pair{ "2147483647", std::numeric_limits<int32_t>::max() },
+			std::pair{ "-7", -7 } })
+	{
+		const auto Parsed = ParseOrder(SerializedOrder);
+		PF_CHECK(Tests, Parsed && Parsed->Elements.size() == 1 && Parsed->Elements.front().Order == Expected);
+	}
+	const auto OmittedOrder = ParseOrder(std::nullopt);
+	PF_CHECK(Tests, OmittedOrder && OmittedOrder->Elements.size() == 1 && OmittedOrder->Elements.front().Order == 0);
+	for (const std::string_view InvalidOrder : { "2147483648", "-2147483649", "1.5", "1e100",
+		"18446744073709551616" })
+		PF_CHECK(Tests, !ParseOrder(InvalidOrder));
 	PF_CHECK(Tests, !ParseRuntimeUIDocument("{\"designSize\":[960,540],\"elements\":[]}"));
 	PF_CHECK(Tests, !ParseRuntimeUIDocument("{\"version\":-1,\"designSize\":[960,540],\"elements\":[]}"));
+	const auto MaximumDesignSize = ParseRuntimeUIDocument(
+		"{\"version\":1,\"designSize\":[16384,16384],\"elements\":[]}");
+	PF_CHECK(Tests, MaximumDesignSize && MaximumDesignSize->DesignSize == glm::vec2(16384.0f));
+	PF_CHECK(Tests, !ParseRuntimeUIDocument(
+		"{\"version\":1,\"designSize\":[16385,16384],\"elements\":[]}"));
 
 	RuntimeUIDocument Document;
 	Document.Elements.push_back(MakeButton(1, 0, { 100.0f, 80.0f }, { 300.0f, 140.0f }, "start"));

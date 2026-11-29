@@ -171,17 +171,17 @@ namespace
 		}
 
 	private:
-		std::expected<void, BlueprintGraphDiagnostic> EmitFloat(float Value, UUID SourceNode,
+		std::expected<void, BlueprintGraphDiagnostic> EmitFloat(double Value, UUID SourceNode,
 			BlueprintProgramSource& Program)
 		{
-			if (!std::isfinite(Value))
+			if (!std::isfinite(Value) || std::abs(Value) > std::numeric_limits<float>::max())
 				return std::unexpected(*MakeDiagnostic(BlueprintGraphDiagnosticCode::InvalidExpression,
-					"Blueprint numeric input must be finite", SourceNode));
+					"Blueprint numeric input must be finite and representable as float", SourceNode));
 			if (Program.Constants.size() >= std::numeric_limits<uint16_t>::max())
 				return std::unexpected(*MakeDiagnostic(BlueprintGraphDiagnosticCode::LimitExceeded,
 					"Blueprint constant table exceeds its encoding limit", SourceNode));
 			const uint16_t Index = static_cast<uint16_t>(Program.Constants.size());
-			Program.Constants.push_back(Value);
+			Program.Constants.push_back(static_cast<float>(Value));
 			Program.Instructions.push_back({ BlueprintOpcode::PushConstant, Index, 0, SourceNode });
 			return {};
 		}
@@ -196,7 +196,7 @@ namespace
 			if (Connection == m_Incoming.end())
 			{
 				if (const auto* Value = std::get_if<double>(&Input.DefaultValue))
-					return EmitFloat(static_cast<float>(*Value), m_PinOwners.at(Input.ID)->ID, Program);
+					return EmitFloat(*Value, m_PinOwners.at(Input.ID)->ID, Program);
 				return std::unexpected(*MakeDiagnostic(BlueprintGraphDiagnosticCode::InvalidExpression,
 					"Blueprint value input has no compatible source or numeric default", {}, Input.ID));
 			}
@@ -227,7 +227,7 @@ namespace
 				if (!Number)
 					return std::unexpected(*MakeDiagnostic(BlueprintGraphDiagnosticCode::InvalidExpression,
 						"Float constant has no numeric value", SourceNode->ID, Value ? Value->ID : UUID{}));
-				return EmitFloat(static_cast<float>(*Number), SourceNode->ID, Program);
+				return EmitFloat(*Number, SourceNode->ID, Program);
 			}
 			if (SourceNode->TypeKey != "blueprint.math.add")
 				return std::unexpected(*MakeDiagnostic(BlueprintGraphDiagnosticCode::UnsupportedNode,

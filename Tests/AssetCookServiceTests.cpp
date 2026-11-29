@@ -27,6 +27,8 @@
 #include "Scene/SceneSerializer.h"
 #include "TestSupport.h"
 
+#include <nlohmann/json.hpp>
+
 #include <filesystem>
 #include <array>
 #include <fstream>
@@ -1892,6 +1894,19 @@ void RunMaterialGraphSourceTests(TestRunner& Tests)
 	if (VersionValue != std::string::npos) VersionTwoSourceBytes.replace(VersionValue, 12, "\"version\": 2");
 	const auto MigratedVersionTwoSource = DeserializeMaterialGraphSource(VersionTwoSourceBytes);
 	PF_CHECK(Tests, MigratedVersionTwoSource && MigratedVersionTwoSource->Version == MaterialGraphSource::CurrentVersion);
+	using Json = nlohmann::json;
+	for (const std::string_view InvalidVersion : { "3.5", "4294967299" })
+	{
+		Json Invalid = Json::parse(*Serialized);
+		Invalid["version"] = Json::parse(InvalidVersion);
+		PF_CHECK(Tests, !DeserializeMaterialGraphSource(Invalid.dump()));
+	}
+	for (const std::string_view InvalidSlot : { "256", "-256", "0.5", "3" })
+	{
+		Json Invalid = Json::parse(*Serialized);
+		Invalid["connections"][0]["slot"] = Json::parse(InvalidSlot);
+		PF_CHECK(Tests, !DeserializeMaterialGraphSource(Invalid.dump()));
+	}
 
 	MaterialGraphSource ColorSource;
 	ColorSource.GraphID = UUID(3, 1);

@@ -655,7 +655,7 @@ namespace PulseForge
 
 	struct GameplayInputService::Impl
 	{
-		std::unordered_map<PhysicalKey, float, PhysicalKeyHash> Controls;
+		std::unordered_map<PhysicalKey, double, PhysicalKeyHash> Controls;
 		std::unordered_set<PhysicalKey, PhysicalKeyHash> Quarantined;
 		std::unordered_set<uint64_t> NewlyConnectedDevices;
 		std::unordered_map<InputWindowID, std::pair<float, float>> PointerPositions;
@@ -728,11 +728,11 @@ namespace PulseForge
 			const PhysicalKey& PrimaryKey,
 			InputContext Context,
 			const InputRoutingState& Routing,
-			const std::unordered_map<PhysicalKey, float, PhysicalKeyHash>& Controls,
+			const std::unordered_map<PhysicalKey, double, PhysicalKeyHash>& Controls,
 			const std::unordered_set<PhysicalKey, PhysicalKeyHash>& Quarantined) noexcept;
 
-		[[nodiscard]] float ReadAxis(
-			const std::unordered_map<PhysicalKey, float, PhysicalKeyHash>& Controls,
+		[[nodiscard]] double ReadAxis(
+			const std::unordered_map<PhysicalKey, double, PhysicalKeyHash>& Controls,
 			const std::unordered_set<PhysicalKey, PhysicalKeyHash>& Quarantined,
 			const ActionBinding& Binding,
 			InputContext Context,
@@ -740,7 +740,7 @@ namespace PulseForge
 			uint64_t Instance,
 			float DeadZone) noexcept
 		{
-			float Sum = 0.0f;
+			double Sum = 0.0;
 			for (const auto& [Key, Value] : Controls)
 			{
 				if (Key.Control != Binding.Primary || IsQuarantined(Quarantined, Key) ||
@@ -752,8 +752,8 @@ namespace PulseForge
 				else if (!ContextCanReceive(Context, Routing, Key)) continue;
 				if (!ModifiersHeld(Binding, Key, Context, Routing, Controls, Quarantined)) continue;
 
-				float Adjusted = IsDigitalControl(Binding.Primary) ? (Value > ActionActivationEpsilon ? 1.0f : 0.0f) : Value;
-				const float Magnitude = std::abs(Adjusted);
+				double Adjusted = IsDigitalControl(Binding.Primary) ? (Value > ActionActivationEpsilon ? 1.0 : 0.0) : Value;
+				const double Magnitude = std::abs(Adjusted);
 				if (DeadZone > 0.0f && Magnitude <= DeadZone) Adjusted = 0.0f;
 				else if (DeadZone > 0.0f)
 					Adjusted = std::copysign((Magnitude - DeadZone) / (1.0f - DeadZone), Adjusted);
@@ -767,7 +767,7 @@ namespace PulseForge
 			const PhysicalKey& PrimaryKey,
 			InputContext Context,
 			const InputRoutingState& Routing,
-			const std::unordered_map<PhysicalKey, float, PhysicalKeyHash>& Controls,
+			const std::unordered_map<PhysicalKey, double, PhysicalKeyHash>& Controls,
 			const std::unordered_set<PhysicalKey, PhysicalKeyHash>& Quarantined) noexcept
 		{
 			for (size_t Index = 0; Index < Binding.ModifierCount; ++Index)
@@ -795,7 +795,7 @@ namespace PulseForge
 			const GameplayActionDefinition& Action,
 			const ActionBinding& Binding,
 			const InputRoutingState& Routing,
-			const std::unordered_map<PhysicalKey, float, PhysicalKeyHash>& Controls,
+			const std::unordered_map<PhysicalKey, double, PhysicalKeyHash>& Controls,
 			const std::unordered_set<PhysicalKey, PhysicalKeyHash>& Quarantined) noexcept
 		{
 			for (const auto& [Key, Value] : Controls)
@@ -811,7 +811,7 @@ namespace PulseForge
 			const ActionBinding& Binding,
 			InputContext Context,
 			const InputRoutingState& Routing,
-			const std::unordered_map<PhysicalKey, float, PhysicalKeyHash>& Controls,
+			const std::unordered_map<PhysicalKey, double, PhysicalKeyHash>& Controls,
 			const std::unordered_set<PhysicalKey, PhysicalKeyHash>& Quarantined) noexcept
 		{
 			float SumX = 0.0f;
@@ -826,8 +826,8 @@ namespace PulseForge
 					!ContextCanReceive(Context, Routing, Secondary)) continue;
 				if (!ModifiersHeld(Binding, Key, Context, Routing, Controls, Quarantined)) continue;
 
-				float X = ClampFinite(Value, -1.0f, 1.0f);
-				float Y = ClampFinite(SecondaryIt->second, -1.0f, 1.0f);
+				float X = static_cast<float>(std::clamp(Value, -1.0, 1.0));
+				float Y = static_cast<float>(std::clamp(SecondaryIt->second, -1.0, 1.0));
 				const float Magnitude = std::sqrt(X * X + Y * Y);
 				if (Magnitude <= Binding.DeadZone) continue;
 				const float ScaledMagnitude = (std::min)(Magnitude, 1.0f);
@@ -844,7 +844,7 @@ namespace PulseForge
 		[[nodiscard]] bool IsNeutralForRearm(
 			const GameplayActionMap& Map,
 			const PhysicalKey& Key,
-			const std::unordered_map<PhysicalKey, float, PhysicalKeyHash>& Controls) noexcept
+			const std::unordered_map<PhysicalKey, double, PhysicalKeyHash>& Controls) noexcept
 		{
 			const auto Value = Controls.find(Key);
 			if (Value == Controls.end()) return false;
@@ -875,7 +875,7 @@ namespace PulseForge
 
 		void RearmNeutralAnalogControls(
 			const GameplayActionMap& Map,
-			const std::unordered_map<PhysicalKey, float, PhysicalKeyHash>& Controls,
+			const std::unordered_map<PhysicalKey, double, PhysicalKeyHash>& Controls,
 			std::unordered_set<PhysicalKey, PhysicalKeyHash>& Quarantined)
 		{
 			for (auto It = Quarantined.begin(); It != Quarantined.end();)
@@ -887,7 +887,7 @@ namespace PulseForge
 		}
 
 		void DiscardTransientControls(
-			std::unordered_map<PhysicalKey, float, PhysicalKeyHash>& Controls,
+			std::unordered_map<PhysicalKey, double, PhysicalKeyHash>& Controls,
 			std::unordered_set<PhysicalKey, PhysicalKeyHash>& Quarantined)
 		{
 			for (auto It = Controls.begin(); It != Controls.end();)
@@ -901,10 +901,12 @@ namespace PulseForge
 		[[nodiscard]] ActionState EvaluateAction(
 			const GameplayActionDefinition& Action,
 			const InputRoutingState& Routing,
-			const std::unordered_map<PhysicalKey, float, PhysicalKeyHash>& Controls,
+			const std::unordered_map<PhysicalKey, double, PhysicalKeyHash>& Controls,
 			const std::unordered_set<PhysicalKey, PhysicalKeyHash>& Quarantined) noexcept
 		{
 			ActionState Result;
+			double AccumulatedX = 0.0;
+			double AccumulatedY = 0.0;
 			if (!IsActionContextActive(Routing, Action.Context)) return Result;
 
 			if (Action.Type == ActionValueType::Digital)
@@ -924,12 +926,12 @@ namespace PulseForge
 				if (Binding.Kind == ActionBindingKind::Stick)
 				{
 					const auto [X, Y] = ReadStick(Binding, Action.Context, Routing, Controls, Quarantined);
-					Result.X += X;
-					Result.Y += Y;
+					AccumulatedX += X;
+					AccumulatedY += Y;
 					continue;
 				}
 
-				float Value = 0.0f;
+				double Value = 0.0;
 				if (IsDigitalControl(Binding.Primary))
 				{
 					for (const auto& [Key, Down] : Controls)
@@ -937,26 +939,26 @@ namespace PulseForge
 						if (Key.Control != Binding.Primary || Down <= ActionActivationEpsilon ||
 							IsQuarantined(Quarantined, Key) || !ContextCanReceive(Action.Context, Routing, Key) ||
 							!ModifiersHeld(Binding, Key, Action.Context, Routing, Controls, Quarantined)) continue;
-						Value += 1.0f;
+						Value += 1.0;
 					}
 				}
 				else
 					Value = ReadAxis(Controls, Quarantined, Binding, Action.Context, Routing, 0, Binding.DeadZone);
 
-				Result.X += Value * Binding.ScaleX;
-				Result.Y += Value * Binding.ScaleY;
+				AccumulatedX += Value * Binding.ScaleX;
+				AccumulatedY += Value * Binding.ScaleY;
 			}
 
 			if (Action.Type == ActionValueType::Axis1D)
 			{
-				Result.X = ClampFinite(Result.X, -1.0f, 1.0f);
+				Result.X = static_cast<float>(std::clamp(AccumulatedX, -1.0, 1.0));
 				Result.Y = 0.0f;
 				Result.Held = std::abs(Result.X) > ActionActivationEpsilon;
 			}
 			else
 			{
-				Result.X = ClampFinite(Result.X, -1.0f, 1.0f);
-				Result.Y = ClampFinite(Result.Y, -1.0f, 1.0f);
+				Result.X = static_cast<float>(std::clamp(AccumulatedX, -1.0, 1.0));
+				Result.Y = static_cast<float>(std::clamp(AccumulatedY, -1.0, 1.0));
 				const float Magnitude = std::sqrt(Result.X * Result.X + Result.Y * Result.Y);
 				if (Magnitude > 1.0f)
 				{
@@ -971,7 +973,7 @@ namespace PulseForge
 		[[nodiscard]] std::vector<ActionSnapshotEntry> EvaluateAll(
 			const GameplayActionMap& Map,
 			const InputRoutingState& Routing,
-			const std::unordered_map<PhysicalKey, float, PhysicalKeyHash>& Controls,
+			const std::unordered_map<PhysicalKey, double, PhysicalKeyHash>& Controls,
 			const std::unordered_set<PhysicalKey, PhysicalKeyHash>& Quarantined)
 		{
 			std::vector<ActionSnapshotEntry> Results;
@@ -1029,7 +1031,7 @@ namespace PulseForge
 
 		void QuarantineRoutingChanges(
 			std::unordered_set<PhysicalKey, PhysicalKeyHash>& Quarantined,
-			const std::unordered_map<PhysicalKey, float, PhysicalKeyHash>& Controls,
+			const std::unordered_map<PhysicalKey, double, PhysicalKeyHash>& Controls,
 			const InputRoutingState& Previous,
 			const InputRoutingState& Current)
 		{
@@ -1053,7 +1055,7 @@ namespace PulseForge
 		}
 
 		void EraseMatching(
-			std::unordered_map<PhysicalKey, float, PhysicalKeyHash>& Controls,
+			std::unordered_map<PhysicalKey, double, PhysicalKeyHash>& Controls,
 			std::unordered_set<PhysicalKey, PhysicalKeyHash>& Quarantined,
 			const auto& Predicate,
 			bool Quarantine)
@@ -1092,7 +1094,7 @@ namespace PulseForge
 
 		void ApplyEvent(
 			const InputEvent& Event,
-			std::unordered_map<PhysicalKey, float, PhysicalKeyHash>& Controls,
+			std::unordered_map<PhysicalKey, double, PhysicalKeyHash>& Controls,
 			std::unordered_set<PhysicalKey, PhysicalKeyHash>& Quarantined,
 			std::unordered_map<InputWindowID, std::pair<float, float>>& PointerPositions,
 			std::unordered_set<uint64_t>& NewlyConnectedDevices)
@@ -1150,8 +1152,10 @@ namespace PulseForge
 				auto It = PointerPositions.find(Event.Window);
 				if (It != PointerPositions.end())
 				{
-					const float DeltaX = ClampFinite(Event.X - It->second.first, -1.0e6f, 1.0e6f);
-					const float DeltaY = ClampFinite(Event.Y - It->second.second, -1.0e6f, 1.0e6f);
+					const double DeltaXWide = static_cast<double>(Event.X) - It->second.first;
+					const double DeltaYWide = static_cast<double>(Event.Y) - It->second.second;
+					const float DeltaX = static_cast<float>(std::clamp(DeltaXWide, -1.0e6, 1.0e6));
+					const float DeltaY = static_cast<float>(std::clamp(DeltaYWide, -1.0e6, 1.0e6));
 					AddDelta(MouseMotionControl(MouseControl::MotionX), DeltaX);
 					AddDelta(MouseMotionControl(MouseControl::MotionY), DeltaY);
 				}

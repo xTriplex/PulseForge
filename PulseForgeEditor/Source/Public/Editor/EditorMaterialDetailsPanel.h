@@ -45,8 +45,13 @@ namespace PulseForgeEditor
 		void DrawMaterialActions(const PulseForge::AssetRecord& Asset, const PulseForge::Project& Project,
 			EditorMaterialDraftController& Drafts, EditorStyle& Style, EditorMaterialDetailsActionSink& Actions);
 		bool m_CapturePropertyBoundsForTesting = false;
+		std::optional<std::array<float, 4>> m_BaseColorFactorControlBoundsForTesting;
+		std::optional<std::array<float, 4>> m_AlphaCutoffControlBoundsForTesting;
 		std::optional<std::array<float, 4>> m_MetallicControlBoundsForTesting;
 		std::optional<std::array<float, 4>> m_RoughnessControlBoundsForTesting;
+		std::optional<std::array<float, 4>> m_NormalScaleControlBoundsForTesting;
+		std::optional<std::array<float, 4>> m_OcclusionStrengthControlBoundsForTesting;
+		std::optional<std::array<float, 4>> m_EmissiveFactorControlBoundsForTesting;
 	};
 
 	struct EditorMaterialDetailsPanelTestAccess final
@@ -54,8 +59,23 @@ namespace PulseForgeEditor
 		static void CapturePropertyBounds(EditorMaterialDetailsPanel& Panel, bool Capture)
 		{
 			Panel.m_CapturePropertyBoundsForTesting = Capture;
+			Panel.m_BaseColorFactorControlBoundsForTesting.reset();
+			Panel.m_AlphaCutoffControlBoundsForTesting.reset();
 			Panel.m_MetallicControlBoundsForTesting.reset();
 			Panel.m_RoughnessControlBoundsForTesting.reset();
+			Panel.m_NormalScaleControlBoundsForTesting.reset();
+			Panel.m_OcclusionStrengthControlBoundsForTesting.reset();
+			Panel.m_EmissiveFactorControlBoundsForTesting.reset();
+		}
+		[[nodiscard]] static std::optional<std::array<float, 4>> BaseColorFactorControlBounds(
+			const EditorMaterialDetailsPanel& Panel)
+		{
+			return Panel.m_BaseColorFactorControlBoundsForTesting;
+		}
+		[[nodiscard]] static std::optional<std::array<float, 4>> AlphaCutoffControlBounds(
+			const EditorMaterialDetailsPanel& Panel)
+		{
+			return Panel.m_AlphaCutoffControlBoundsForTesting;
 		}
 		[[nodiscard]] static std::optional<std::array<float, 4>> MetallicControlBounds(
 			const EditorMaterialDetailsPanel& Panel)
@@ -66,6 +86,21 @@ namespace PulseForgeEditor
 			const EditorMaterialDetailsPanel& Panel)
 		{
 			return Panel.m_RoughnessControlBoundsForTesting;
+		}
+		[[nodiscard]] static std::optional<std::array<float, 4>> NormalScaleControlBounds(
+			const EditorMaterialDetailsPanel& Panel)
+		{
+			return Panel.m_NormalScaleControlBoundsForTesting;
+		}
+		[[nodiscard]] static std::optional<std::array<float, 4>> OcclusionStrengthControlBounds(
+			const EditorMaterialDetailsPanel& Panel)
+		{
+			return Panel.m_OcclusionStrengthControlBoundsForTesting;
+		}
+		[[nodiscard]] static std::optional<std::array<float, 4>> EmissiveFactorControlBounds(
+			const EditorMaterialDetailsPanel& Panel)
+		{
+			return Panel.m_EmissiveFactorControlBoundsForTesting;
 		}
 	};
 } // namespace PulseForgeEditor

@@ -17,6 +17,22 @@ namespace PulseForge
 	{
 		using Json = nlohmann::json;
 
+		bool ReadInt32(const Json& Value, int32_t& Result)
+		{
+			if (Value.is_number_unsigned())
+			{
+				const uint64_t Number = Value.get<uint64_t>();
+				if (Number > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) return false;
+				Result = static_cast<int32_t>(Number);
+				return true;
+			}
+			if (!Value.is_number_integer()) return false;
+			const int64_t Number = Value.get<int64_t>();
+			if (Number < std::numeric_limits<int32_t>::min() || Number > std::numeric_limits<int32_t>::max()) return false;
+			Result = static_cast<int32_t>(Number);
+			return true;
+		}
+
 		RuntimeUIError MakeError(std::string Message)
 		{
 			return { std::move(Message) };
@@ -264,7 +280,11 @@ namespace PulseForge
 				auto Kind = ParseKind(Value["kind"].get<std::string>());
 				if (!Kind) return std::unexpected(MakeError("UI element kind is unsupported"));
 				Element.Kind = *Kind;
-				Element.Order = Value.value("order", 0);
+				if (Value.contains("order"))
+				{
+					if (!ReadInt32(Value.at("order"), Element.Order))
+						return std::unexpected(MakeError("UI element order must be an exact signed 32-bit integer"));
+				}
 				auto AnchorMin = ParseVec2(Value.value("anchorMinimum", Json::array({ 0.0f, 0.0f })), "anchorMinimum");
 				auto AnchorMax = ParseVec2(Value.value("anchorMaximum", Json::array({ 0.0f, 0.0f })), "anchorMaximum");
 				auto OffsetMin = ParseVec2(Value.value("offsetMinimum", Json::array({ 0.0f, 0.0f })), "offsetMinimum");

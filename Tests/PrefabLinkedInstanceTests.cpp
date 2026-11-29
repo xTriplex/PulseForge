@@ -253,6 +253,26 @@ namespace
 		PF_CHECK(Tests, ReopenedTransform && glm::all(glm::equal(ReopenedTransform->Translation, RootTransform.Translation)));
 		const auto ReopenedChildParent = ReopenedChild->GetParent();
 		PF_CHECK(Tests, ReopenedChildParent && ReopenedChildParent->has_value() && **ReopenedChildParent == *ReopenedRoot);
+		for (const std::string_view InvalidNumber : { "1.5", "4294967296", "-4294967296", "255" })
+		{
+			nlohmann::json Malformed = Document;
+			auto* Record = FindSerializedEntity(Malformed, RootEntityID);
+			PF_CHECK(Tests, Record != nullptr);
+			if (!Record) continue;
+			(*Record)["prefabInstance"]["overrides"][0]["operation"] = nlohmann::json::parse(InvalidNumber);
+			Scene RejectedScene;
+			PF_CHECK(Tests, !SceneSerializer::Deserialize(Malformed.dump(), RejectedScene));
+		}
+		for (const std::string_view InvalidNumber : { "0.5", "4294967296", "-4294967296", "255" })
+		{
+			nlohmann::json Malformed = Document;
+			auto* Record = FindSerializedEntity(Malformed, RootEntityID);
+			PF_CHECK(Tests, Record != nullptr);
+			if (!Record) continue;
+			(*Record)["prefabInstance"]["conflicts"][0]["kind"] = nlohmann::json::parse(InvalidNumber);
+			Scene RejectedScene;
+			PF_CHECK(Tests, !SceneSerializer::Deserialize(Malformed.dump(), RejectedScene));
+		}
 
 		// Duplicate source keys are rejected before replacing the destination scene.
 		nlohmann::json DuplicateSourceKey = Document;

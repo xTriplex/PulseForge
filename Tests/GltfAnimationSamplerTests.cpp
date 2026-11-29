@@ -4,6 +4,7 @@
 #include "TestSupport.h"
 
 #include <array>
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stop_token>
@@ -63,6 +64,13 @@ namespace
 		const auto QuarterTurn = SampleGltfAnimationChannel(Channel, 1.0f);
 		PF_CHECK(Tests, QuarterTurn && std::abs((*QuarterTurn)[2] - std::sqrt(0.5f)) < 1.0e-5f &&
 			std::abs((*QuarterTurn)[3] - std::sqrt(0.5f)) < 1.0e-5f);
+
+		Channel.Times = { 0.0f };
+		Channel.Values = { { 0.0f, 0.0f, 0.0f, std::numeric_limits<float>::denorm_min() } };
+		const auto TinyRotation = SampleGltfAnimationChannel(Channel, 0.0f);
+		PF_CHECK(Tests, TinyRotation && std::all_of(TinyRotation->begin(), TinyRotation->end(),
+			[](float Component) { return std::isfinite(Component); }) &&
+			std::abs((*TinyRotation)[3] - 1.0f) < 1.0e-6f);
 	}
 
 	void TestMalformedChannelsAndCancellation(TestRunner& Tests)
@@ -224,6 +232,12 @@ namespace
 		PF_CHECK(Tests, BeginGltfAnimationCrossfade(Crossfade, 0.0f));
 		const auto ImmediateWeight = AdvanceGltfAnimationCrossfade(Crossfade, 0.0f);
 		PF_CHECK(Tests, ImmediateWeight && *ImmediateWeight == 1.0f && !Crossfade.Active);
+
+		const float MaximumDuration = std::numeric_limits<float>::max();
+		PF_CHECK(Tests, BeginGltfAnimationCrossfade(Crossfade, MaximumDuration));
+		const auto MaximumDeltaWeight = AdvanceGltfAnimationCrossfade(Crossfade, MaximumDuration);
+		PF_CHECK(Tests, MaximumDeltaWeight && *MaximumDeltaWeight == 1.0f &&
+			Crossfade.ElapsedSeconds == MaximumDuration && !Crossfade.Active);
 
 		GltfAnimationNodePose From;
 		From.NodeKey = "root";

@@ -6,6 +6,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -17,6 +18,20 @@ namespace PulseForge
 		constexpr size_t MaximumGraphBytes = 1024 * 1024;
 		constexpr size_t MaximumGraphNodes = 1024;
 		constexpr size_t MaximumGraphConnections = 4096;
+
+		bool ReadUnsignedInteger(const Json& Value, uint64_t Maximum, uint64_t& Result)
+		{
+			if (Value.is_number_unsigned())
+				Result = Value.get<uint64_t>();
+			else if (Value.is_number_integer())
+			{
+				const int64_t Signed = Value.get<int64_t>();
+				if (Signed < 0) return false;
+				Result = static_cast<uint64_t>(Signed);
+			}
+			else return false;
+			return Result <= Maximum;
+		}
 
 		std::string_view KindName(MaterialGraphNodeKind Kind)
 		{
@@ -336,7 +351,11 @@ namespace PulseForge
 		try
 		{
 			MaterialGraphSource Source;
-			const uint32_t SourceVersion = Document.at("version").get<uint32_t>();
+			uint64_t ParsedVersion = 0;
+			if (!Document.contains("version") || !ReadUnsignedInteger(
+					Document.at("version"), std::numeric_limits<uint32_t>::max(), ParsedVersion))
+				return std::unexpected("Material graph source version must be an unsigned integer in range");
+			const uint32_t SourceVersion = static_cast<uint32_t>(ParsedVersion);
 			if (SourceVersion < 1 || SourceVersion > MaterialGraphSource::CurrentVersion)
 				return std::unexpected("Material graph source version is unsupported");
 			Source.Version = MaterialGraphSource::CurrentVersion;
@@ -359,7 +378,11 @@ namespace PulseForge
 				const auto Output = UUID::Parse(Item.at("output").get<std::string>());
 				const auto Input = UUID::Parse(Item.at("input").get<std::string>());
 				if (!ID || !Output || !Input) return std::unexpected("Material graph connection identity is invalid");
-				Source.Connections.push_back({ *ID, *Output, *Input, Item.at("slot").get<uint8_t>() });
+				uint64_t ParsedSlot = 0;
+				if (!Item.contains("slot") || !ReadUnsignedInteger(Item.at("slot"),
+					std::numeric_limits<uint8_t>::max(), ParsedSlot))
+					return std::unexpected("Material graph connection slot must be an unsigned 8-bit integer");
+				Source.Connections.push_back({ *ID, *Output, *Input, static_cast<uint8_t>(ParsedSlot) });
 			}
 			const auto Validation = ValidateMaterialGraphSource(Source);
 			if (!Validation.IsValid()) return std::unexpected(Validation.Diagnostics.front().Message);

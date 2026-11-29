@@ -339,15 +339,16 @@ namespace PulseForge
 						{ "entity", "operation", "component", "property", "parent", "name", "value" },
 						"Prefab override", SceneSerializationErrorCode::InvalidEntityData); !Fields)
 					return std::unexpected(Fields.error());
-				if (!Item.contains("entity") || !Item.contains("operation") || !Item["operation"].is_number_integer() ||
+				if (!Item.contains("entity") || !Item.contains("operation") ||
 					!Item.contains("component") || !Item["component"].is_string() ||
 					!Item.contains("property") || !Item["property"].is_string() ||
 					!Item.contains("parent") || !Item.contains("name") || !Item["name"].is_string())
 					return std::unexpected(MakeError(SceneSerializationErrorCode::InvalidEntityData,
 						"Prefab override is missing a required typed field"));
 				const auto Address = ParseAddress(Item["entity"]);
-				const int Operation = Item["operation"].get<int>();
-				if (!Address || Operation < 0 || Operation > static_cast<int>(PrefabOverrideOperation::Rename))
+				uint32_t Operation = 0;
+				if (!Address || !ReadUInt32(Item["operation"], Operation) ||
+					Operation > static_cast<uint32_t>(PrefabOverrideOperation::Rename))
 					return std::unexpected(MakeError(SceneSerializationErrorCode::InvalidEntityData, "Prefab override identity or operation is invalid"));
 				PrefabOverrideRecord Record;
 				Record.Entity = *Address;
@@ -384,15 +385,16 @@ namespace PulseForge
 				if (auto Fields = ValidateKnownFields(Item, { "entity", "kind", "component", "property", "message" },
 						"Prefab conflict", SceneSerializationErrorCode::InvalidEntityData); !Fields)
 					return std::unexpected(Fields.error());
-				if (Item.size() != 5 || !Item.contains("entity") || !Item.contains("kind") || !Item["kind"].is_number_integer() ||
+				if (Item.size() != 5 || !Item.contains("entity") || !Item.contains("kind") ||
 					!Item.contains("component") || !Item["component"].is_string() ||
 					!Item.contains("property") || !Item["property"].is_string() ||
 					!Item.contains("message") || !Item["message"].is_string())
 					return std::unexpected(MakeError(SceneSerializationErrorCode::InvalidEntityData,
 						"Prefab conflict is missing a required typed field"));
 				const auto Address = ParseAddress(Item["entity"]);
-				const int Kind = Item["kind"].get<int>();
-				if (!Address || Kind < 0 || Kind > static_cast<int>(PrefabConflictKind::UnsupportedNestedInstance))
+				uint32_t Kind = 0;
+				if (!Address || !ReadUInt32(Item["kind"], Kind) ||
+					Kind > static_cast<uint32_t>(PrefabConflictKind::UnsupportedNestedInstance))
 					return std::unexpected(MakeError(SceneSerializationErrorCode::InvalidEntityData, "Prefab conflict identity or kind is invalid"));
 				PrefabConflictRecord Record{ *Address, static_cast<PrefabConflictKind>(Kind) };
 				Record.ComponentID = Item["component"].get<std::string>();

@@ -281,6 +281,29 @@ end
 		PF_CHECK(Tests, AuthoredPropertyRuntime.GetDiagnostics().empty());
 		AuthoredPropertyRuntime.Stop();
 
+		const auto UnrepresentableFloatScriptAsset = CreateScriptAsset("unrepresentable_float.lua", R"(
+function OnUpdate()
+  local moved, moveMessage = entity:set_translation(3.4028234663852886e38 * 2.0, 0, 0)
+  assert(moved == nil and string.find(moveMessage, "finite numbers", 1, true) ~= nil)
+  assert(entity:set_translation(12.5, -3.0, 0.25))
+end
+)");
+		PF_CHECK(Tests, UnrepresentableFloatScriptAsset.has_value());
+		if (!UnrepresentableFloatScriptAsset) return;
+		Scene UnrepresentableFloatScene;
+		const auto UnrepresentableFloatEntity = UnrepresentableFloatScene.CreateEntity("Lua float narrowing");
+		PF_CHECK(Tests, UnrepresentableFloatEntity &&
+			UnrepresentableFloatEntity->SetScript(ScriptComponent{ UnrepresentableFloatScriptAsset->ID }).has_value());
+		if (!UnrepresentableFloatEntity) return;
+		ScriptRuntime UnrepresentableFloatRuntime(*ProjectResult);
+		PF_CHECK(Tests, UnrepresentableFloatRuntime.Start(UnrepresentableFloatScene).has_value());
+		PF_CHECK(Tests, UnrepresentableFloatRuntime.Advance(UnrepresentableFloatScene, Timestep(1.0 / 60.0)).has_value());
+		const auto UnrepresentableFloatTransform = UnrepresentableFloatEntity->GetTransform();
+		PF_CHECK(Tests, UnrepresentableFloatTransform &&
+			UnrepresentableFloatTransform->Translation == glm::vec3(12.5f, -3.0f, 0.25f));
+		PF_CHECK(Tests, UnrepresentableFloatRuntime.GetDiagnostics().empty());
+		UnrepresentableFloatRuntime.Stop();
+
 		const auto NonStringErrorAsset = CreateScriptAsset("non_string_error.lua", "function OnUpdate() error({}) end\n");
 		PF_CHECK(Tests, NonStringErrorAsset.has_value());
 		if (!NonStringErrorAsset) return;
@@ -1627,6 +1650,8 @@ end
 
 		constexpr std::string_view ForceScript = R"(
 function OnUpdate()
+  local invalid, invalidMessage = entity:apply_force(3.4028234663852886e38 * 2.0, 0, 0)
+  assert(invalid == nil and string.find(invalidMessage, "finite numbers", 1, true) ~= nil)
   local applied, message = entity:apply_force(0, 100, 0)
   assert(applied, message)
 end

@@ -8,6 +8,7 @@
 #include "Scripting/ScriptRuntime.h"
 
 #include <expected>
+#include <array>
 #include <functional>
 #include <initializer_list>
 #include <optional>
@@ -22,6 +23,22 @@ namespace PulseForge
 
 namespace PulseForgeEditor
 {
+	struct EditorInspectorNumericRange
+	{
+		float Minimum = 0.0f;
+		float Maximum = 0.0f;
+	};
+
+	// The range helpers are shared with the production widgets and let regression tests verify
+	// that a valid, closely spaced component pair still has an ordered edit interval.
+	struct EditorInspectorPanelTestAccess final
+	{
+		[[nodiscard]] static EditorInspectorNumericRange CameraNearClipRange(float FarClip) noexcept;
+		[[nodiscard]] static EditorInspectorNumericRange CameraFarClipRange(float NearClip, float CurrentFarClip) noexcept;
+		[[nodiscard]] static EditorInspectorNumericRange SpotInnerConeRange(float OuterCone) noexcept;
+		[[nodiscard]] static EditorInspectorNumericRange SpotOuterConeRange(float InnerCone) noexcept;
+	};
+
 	class EditorAssetSelector;
 	class EditorSceneWorkspaceState;
 	class EditorStyle;

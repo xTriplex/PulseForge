@@ -24,15 +24,33 @@ namespace PulseForgeEditor
 			return std::string(reinterpret_cast<const char*>(Encoded.data()), Encoded.size());
 		}
 
-		bool DrawUnitMaterialFactor(const char* Label, float& Factor, const char* Format)
+		bool DrawBoundedMaterialFactor(const char* Label, float& Factor, float Step, float Minimum,
+			float Maximum, const char* Format)
 		{
 			float Candidate = Factor;
-			if (!ImGui::DragFloat(Label, &Candidate, 0.01f, 0.0f, 1.0f, Format) ||
+			if (!ImGui::DragFloat(Label, &Candidate, Step, Minimum, Maximum, Format) ||
 				!std::isfinite(Candidate))
 				return false;
-			Candidate = std::clamp(Candidate, 0.0f, 1.0f);
+			Candidate = std::clamp(Candidate, Minimum, Maximum);
 			if (Candidate == Factor) return false;
 			Factor = Candidate;
+			return true;
+		}
+
+		template<size_t Count, typename DrawControl>
+		bool DrawBoundedMaterialVector(float* Values, float Minimum, float Maximum, DrawControl&& DrawControlWidget)
+		{
+			std::array<float, Count> Original{};
+			std::copy_n(Values, Count, Original.begin());
+			auto Candidate = Original;
+			if (!DrawControlWidget(Candidate.data())) return false;
+			for (float& Component : Candidate)
+			{
+				if (!std::isfinite(Component)) return false;
+				Component = std::clamp(Component, Minimum, Maximum);
+			}
+			if (Candidate == Original) return false;
+			std::copy(Candidate.begin(), Candidate.end(), Values);
 			return true;
 		}
 
@@ -144,8 +162,13 @@ namespace PulseForgeEditor
 		PulseForge::MaterialAssetDesc& Material = *Draft;
 		if (m_CapturePropertyBoundsForTesting)
 		{
+			m_BaseColorFactorControlBoundsForTesting.reset();
+			m_AlphaCutoffControlBoundsForTesting.reset();
 			m_MetallicControlBoundsForTesting.reset();
 			m_RoughnessControlBoundsForTesting.reset();
+			m_NormalScaleControlBoundsForTesting.reset();
+			m_OcclusionStrengthControlBoundsForTesting.reset();
+			m_EmissiveFactorControlBoundsForTesting.reset();
 		}
 		const auto CapturePropertyBounds = [this](std::optional<std::array<float, 4>>& Bounds)
 		{
@@ -198,7 +221,10 @@ namespace PulseForgeEditor
 				[&]
 				{
 					ImGui::SetNextItemWidth(-FLT_MIN);
-					Changed |= ImGui::DragFloat4("##MaterialBaseColorFactor", &Material.BaseColorFactor.x, 0.01f, 0.0f, 1.0f, "%.3f");
+					Changed |= DrawBoundedMaterialVector<4>(&Material.BaseColorFactor.x, 0.0f, 1.0f,
+						[](float* Candidate) { return ImGui::DragFloat4("##MaterialBaseColorFactor", Candidate,
+							0.01f, 0.0f, 1.0f, "%.3f"); });
+					CapturePropertyBounds(m_BaseColorFactorControlBoundsForTesting);
 				});
 			DrawMaterialPropertyRow("Alpha Mode",
 				[&]
@@ -216,7 +242,9 @@ namespace PulseForgeEditor
 					[&]
 					{
 						ImGui::SetNextItemWidth(-FLT_MIN);
-						Changed |= ImGui::DragFloat("##MaterialAlphaCutoff", &Material.AlphaCutoff, 0.01f, 0.0f, 1.0f, "%.3f");
+						Changed |= DrawBoundedMaterialFactor("##MaterialAlphaCutoff", Material.AlphaCutoff,
+							0.01f, 0.0f, 1.0f, "%.3f");
+						CapturePropertyBounds(m_AlphaCutoffControlBoundsForTesting);
 					});
 			DrawMaterialPropertyRow("Double Sided", [&] { Changed |= ImGui::Checkbox("##MaterialDoubleSided", &Material.DoubleSided); });
 			DrawMaterialPropertyRow("Base Color Texture",
@@ -239,11 +267,13 @@ namespace PulseForgeEditor
 					const float ItemSpacing = ImGui::GetStyle().ItemSpacing.x;
 					const MaterialValuePairLayout PairLayout = GetMaterialValuePairLayout(AvailableWidth, ItemSpacing);
 					ImGui::SetNextItemWidth(PairLayout.FirstWidth);
-					Changed |= DrawUnitMaterialFactor("##MaterialMetallic", Material.MetallicFactor, "M %.3f");
+					Changed |= DrawBoundedMaterialFactor("##MaterialMetallic", Material.MetallicFactor,
+						0.01f, 0.0f, 1.0f, "M %.3f");
 					CapturePropertyBounds(m_MetallicControlBoundsForTesting);
 					if (!PairLayout.Stacked) ImGui::SameLine(0.0f, ItemSpacing);
 					ImGui::SetNextItemWidth(PairLayout.SecondWidth);
-					Changed |= DrawUnitMaterialFactor("##MaterialRoughness", Material.RoughnessFactor, "R %.3f");
+					Changed |= DrawBoundedMaterialFactor("##MaterialRoughness", Material.RoughnessFactor,
+						0.01f, 0.0f, 1.0f, "R %.3f");
 					CapturePropertyBounds(m_RoughnessControlBoundsForTesting);
 				});
 			DrawMaterialPropertyRow("Metallic-Roughness Map",
@@ -276,7 +306,9 @@ namespace PulseForgeEditor
 				[&]
 				{
 					ImGui::SetNextItemWidth(-FLT_MIN);
-					Changed |= ImGui::DragFloat("##MaterialNormalScale", &Material.NormalScale, 0.02f, 0.0f, 4.0f, "%.3f");
+					Changed |= DrawBoundedMaterialFactor("##MaterialNormalScale", Material.NormalScale,
+						0.02f, 0.0f, 4.0f, "%.3f");
+					CapturePropertyBounds(m_NormalScaleControlBoundsForTesting);
 				});
 			DrawMaterialPropertyRow("Occlusion Map",
 				[&]
@@ -295,7 +327,9 @@ namespace PulseForgeEditor
 				[&]
 				{
 					ImGui::SetNextItemWidth(-FLT_MIN);
-					Changed |= ImGui::DragFloat("##MaterialOcclusionStrength", &Material.OcclusionStrength, 0.01f, 0.0f, 1.0f, "%.3f");
+					Changed |= DrawBoundedMaterialFactor("##MaterialOcclusionStrength", Material.OcclusionStrength,
+						0.01f, 0.0f, 1.0f, "%.3f");
+					CapturePropertyBounds(m_OcclusionStrengthControlBoundsForTesting);
 				});
 			DrawMaterialPropertyRow("Emissive Texture",
 				[&]
@@ -313,7 +347,10 @@ namespace PulseForgeEditor
 				[&]
 				{
 					ImGui::SetNextItemWidth(-FLT_MIN);
-					Changed |= ImGui::DragFloat3("##MaterialEmissiveFactor", &Material.EmissiveFactor.x, 0.05f, 0.0f, 1000.0f, "%.3f");
+					Changed |= DrawBoundedMaterialVector<3>(&Material.EmissiveFactor.x, 0.0f, 10000.0f,
+						[](float* Candidate) { return ImGui::DragFloat3("##MaterialEmissiveFactor", Candidate,
+							0.05f, 0.0f, 10000.0f, "%.3f"); });
+					CapturePropertyBounds(m_EmissiveFactorControlBoundsForTesting);
 				});
 		}
 		if (PropertyTableOpen) Style.EndPropertyTable();

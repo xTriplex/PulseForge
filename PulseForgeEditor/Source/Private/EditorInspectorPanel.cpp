@@ -12,10 +12,12 @@
 #include <misc/cpp/imgui_stdlib.h>
 
 #include <algorithm>
+#include <cmath>
 #include <expected>
 #include <functional>
 #include <initializer_list>
 #include <iterator>
+#include <limits>
 
 namespace PulseForgeEditor
 {
@@ -61,7 +63,50 @@ namespace PulseForgeEditor
 			}
 			return "Script diagnostic";
 		}
+
+		EditorInspectorNumericRange CameraNearClipRange(float FarClip) noexcept
+		{
+			const float Maximum = std::nextafter(FarClip, 0.0f);
+			return { (std::min)(0.001f, Maximum), Maximum };
+		}
+
+		EditorInspectorNumericRange CameraFarClipRange(float NearClip, float CurrentFarClip) noexcept
+		{
+			const float Minimum = std::nextafter(NearClip, (std::numeric_limits<float>::infinity)());
+			return { Minimum, (std::max)(1'000'000.0f, (std::max)(CurrentFarClip, Minimum)) };
+		}
+
+		EditorInspectorNumericRange SpotInnerConeRange(float OuterCone) noexcept
+		{
+			return { 0.5f, (std::max)(0.5f, std::nextafter(OuterCone, 0.0f)) };
+		}
+
+		EditorInspectorNumericRange SpotOuterConeRange(float InnerCone) noexcept
+		{
+			return { std::nextafter(InnerCone, (std::numeric_limits<float>::infinity)()), 89.5f };
+		}
 	} // namespace
+
+	EditorInspectorNumericRange EditorInspectorPanelTestAccess::CameraNearClipRange(float FarClip) noexcept
+	{
+		return ::PulseForgeEditor::CameraNearClipRange(FarClip);
+	}
+
+	EditorInspectorNumericRange EditorInspectorPanelTestAccess::CameraFarClipRange(
+		float NearClip, float CurrentFarClip) noexcept
+	{
+		return ::PulseForgeEditor::CameraFarClipRange(NearClip, CurrentFarClip);
+	}
+
+	EditorInspectorNumericRange EditorInspectorPanelTestAccess::SpotInnerConeRange(float OuterCone) noexcept
+	{
+		return ::PulseForgeEditor::SpotInnerConeRange(OuterCone);
+	}
+
+	EditorInspectorNumericRange EditorInspectorPanelTestAccess::SpotOuterConeRange(float InnerCone) noexcept
+	{
+		return ::PulseForgeEditor::SpotOuterConeRange(InnerCone);
+	}
 
 	struct EditorInspectorPanel::Context
 	{
@@ -928,16 +973,16 @@ namespace PulseForgeEditor
 					[&Component](PulseForge::PropertyValue& Value)
 					{
 						auto* Angle = std::get_if<float>(&Value);
-						return Angle &&
-							   ImGui::DragFloat("##SpotLightInner", Angle, 0.25f, 0.5f, Component.OuterConeAngleDegrees - 0.1f, "%.1f deg");
+						const auto Range = SpotInnerConeRange(Component.OuterConeAngleDegrees);
+						return Angle && ImGui::DragFloat("##SpotLightInner", Angle, 0.25f, Range.Minimum, Range.Maximum, "%.1f deg");
 					});
 			if (Inspector.Style.BeginPropertyRow("Outer cone half-angle"))
 				DrawProperty(Inspector, Entity, PulseForge::PropertyComponentIds::SpotLight, PulseForge::PropertyIds::OuterConeAngleDegrees,
 					[&Component](PulseForge::PropertyValue& Value)
 					{
 						auto* Angle = std::get_if<float>(&Value);
-						return Angle && ImGui::DragFloat(
-											"##SpotLightOuter", Angle, 0.25f, Component.InnerConeAngleDegrees + 0.1f, 89.5f, "%.1f deg");
+						const auto Range = SpotOuterConeRange(Component.InnerConeAngleDegrees);
+						return Angle && ImGui::DragFloat("##SpotLightOuter", Angle, 0.25f, Range.Minimum, Range.Maximum, "%.1f deg");
 					});
 			if (Inspector.Style.BeginPropertyRow("Cast Shadows"))
 				DrawProperty(Inspector, Entity, PulseForge::PropertyComponentIds::SpotLight, PulseForge::PropertyIds::CastShadows,
@@ -992,8 +1037,8 @@ namespace PulseForgeEditor
 		Inspector.Style.BeginComponentBody("CameraComponentBody");
 
 		float FieldOfViewDegrees = glm::degrees(Component.VerticalFieldOfViewRadians);
-		const float MaxNearClip = (std::max)(0.002f, Component.FarClipPlane - 0.001f);
-		const float MinFarClip = Component.NearClipPlane + 0.001f;
+		const auto NearClipRange = CameraNearClipRange(Component.FarClipPlane);
+		const auto FarClipRange = CameraFarClipRange(Component.NearClipPlane, Component.FarClipPlane);
 		bool FieldOfViewChanged = false;
 		bool NearChanged = false;
 		bool FarChanged = false;
@@ -1003,9 +1048,11 @@ namespace PulseForgeEditor
 			if (Inspector.Style.BeginPropertyRow("Vertical FOV"))
 				FieldOfViewChanged = ImGui::DragFloat("##CameraFov", &FieldOfViewDegrees, 0.1f, 1.0f, 179.0f, "%.1f deg");
 			if (Inspector.Style.BeginPropertyRow("Near Clip"))
-				NearChanged = ImGui::DragFloat("##CameraNear", &Component.NearClipPlane, 0.01f, 0.001f, MaxNearClip, "%.3f");
+				NearChanged = ImGui::DragFloat("##CameraNear", &Component.NearClipPlane, 0.01f,
+					NearClipRange.Minimum, NearClipRange.Maximum, "%.3f");
 			if (Inspector.Style.BeginPropertyRow("Far Clip"))
-				FarChanged = ImGui::DragFloat("##CameraFar", &Component.FarClipPlane, 1.0f, MinFarClip, 1000000.0f, "%.1f");
+				FarChanged = ImGui::DragFloat("##CameraFar", &Component.FarClipPlane, 1.0f,
+					FarClipRange.Minimum, FarClipRange.Maximum, "%.1f");
 			if (Inspector.Style.BeginPropertyRow("Primary")) PrimaryChanged = ImGui::Checkbox("##PrimaryCamera", &Component.IsPrimary);
 			Inspector.Style.EndPropertyTable();
 		}

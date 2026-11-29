@@ -514,6 +514,7 @@ namespace
 
 	void TestMalformedAndMissingTemplateDescriptor(TestRunner& Tests)
 	{
+		using Json = nlohmann::json;
 		TemporaryExportFixture Fixture;
 		PF_CHECK(Tests, Fixture.IsReady());
 		if (!Fixture.IsReady()) return;
@@ -530,6 +531,21 @@ namespace
 		PF_CHECK(Tests, WriteTextFile(MissingFieldsPath, "{\"format\":\"PulseForgePlayerTemplate\",\"version\":1}"));
 		const auto MissingFields = LoadExportTemplateDescriptor(MissingFieldsPath);
 		PF_CHECK(Tests, !MissingFields && MissingFields.error().Code == AssetExportErrorCode::TemplateIncompatible);
+
+		const auto ValidDescriptor = SerializeExportTemplateDescriptor(MakeHostDescriptor());
+		PF_CHECK(Tests, ValidDescriptor.has_value());
+		if (!ValidDescriptor) return;
+		for (const auto [Field, Number] : std::array<std::pair<std::string_view, std::string_view>, 4>{
+				std::pair{ "version", "1.5" }, std::pair{ "version", "4294967297" },
+				std::pair{ "cookManifestSchema", "1.5" }, std::pair{ "cookManifestSchema", "4294967297" } })
+		{
+			Json Document = Json::parse(*ValidDescriptor);
+			Document[std::string(Field)] = Json::parse(Number);
+			const auto Path = Fixture.Root() / ("malformed-" + std::string(Field) + ".json");
+			PF_CHECK(Tests, WriteTextFile(Path, Document.dump(2)));
+			const auto Parsed = LoadExportTemplateDescriptor(Path);
+			PF_CHECK(Tests, !Parsed && Parsed.error().Code == AssetExportErrorCode::TemplateIncompatible);
+		}
 	}
 
 	void TestTemplateMismatchDoesNotTouchOutput(TestRunner& Tests)
@@ -765,6 +781,39 @@ namespace
 		PF_CHECK(Tests, std::filesystem::exists(Output / "old.txt"));
 	}
 
+	void TestRecoveryVersionRequiresExactInteger(TestRunner& Tests)
+	{
+		TemporaryExportFixture Fixture;
+		PF_CHECK(Tests, Fixture.IsReady());
+		if (!Fixture.IsReady()) return;
+		const auto Output = Fixture.Root() / "Package";
+		const auto Candidate = Fixture.Root() / ".pf-export-candidate-71000000-0000-4000-8000-000000000071";
+		const auto Backup = Fixture.Root() / ".pf-export-backup-71000000-0000-4000-8000-000000000071";
+		const auto Journal = Fixture.Root() / ".Package.pf-export-recovery.json";
+		std::error_code Error;
+		std::filesystem::create_directories(Output, Error);
+		PF_CHECK(Tests, !Error);
+		PF_CHECK(Tests, WriteTextFile(Output / "old.txt", "last-good"));
+		const auto PreviousTree = std::map<std::string, std::string>{ { "F:old.txt", DigestText("last-good") } };
+		for (const std::string_view InvalidVersion : { "1.5", "4294967297", "-1" })
+		{
+			PF_CHECK(Tests, WriteRecoveryFixture(Output, Candidate, Backup, Fixture.Root(), true,
+				"Staging", PreviousTree, {}));
+			std::string Text;
+			PF_CHECK(Tests, ReadTextFile(Journal, Text));
+			const size_t Version = Text.find("\"version\":1");
+			PF_CHECK(Tests, Version != std::string::npos);
+			if (Version == std::string::npos) continue;
+			Text.replace(Version, std::string("\"version\":1").size(), "\"version\":" + std::string(InvalidVersion));
+			PF_CHECK(Tests, WriteTextFile(Journal, Text));
+			const auto Rejected = AssetExportService::RecoverInterruptedPublication(Output);
+			PF_CHECK(Tests, !Rejected && Rejected.error().Code == AssetExportErrorCode::RecoveryRequired);
+			std::string Preserved;
+			PF_CHECK(Tests, ReadTextFile(Journal, Preserved) && Preserved == Text);
+			PF_CHECK(Tests, ReadTextFile(Output / "old.txt", Preserved) && Preserved == "last-good");
+		}
+	}
+
 	void TestInterruptedPublicationPreservesChangedRecoveryData(TestRunner& Tests)
 	{
 		TemporaryExportFixture Fixture;
@@ -897,6 +946,55 @@ namespace
 		PF_CHECK(Tests, Ownership.value("entrypoint", std::string{}) == Descriptor.Entrypoint);
 		PF_CHECK(Tests, Ownership.value("membershipDigest", std::string{}).size() == 32);
 		const Json OriginalInventory = Inventory;
+		for (const std::string_view InvalidVersion : { "3.5", "4294967299", "-1" })
+		{
+			Json InvalidInventory = OriginalInventory;
+			InvalidInventory["version"] = Json::parse(InvalidVersion);
+			const std::string InvalidText = InvalidInventory.dump(2) + "\n";
+			PF_CHECK(Tests, WriteTextFile(InventoryPath, InvalidText));
+			std::map<std::string, std::string> BeforeRejectedAttempt;
+			PF_CHECK(Tests, CapturePackageTree(Output, BeforeRejectedAttempt));
+			AssetExportService InvalidVersionService;
+			const auto InvalidVersionID = InvalidVersionService.Start(Request);
+			PF_CHECK(Tests, InvalidVersionID.has_value());
+			if (InvalidVersionID)
+			{
+				const auto RejectedVersion = WaitForTerminal(InvalidVersionService, *InvalidVersionID);
+				PF_CHECK(Tests, RejectedVersion.Phase == AssetExportPhase::Failed && RejectedVersion.Error &&
+					RejectedVersion.Error->Code == AssetExportErrorCode::PublicationFailed);
+			}
+			std::map<std::string, std::string> AfterRejectedAttempt;
+			PF_CHECK(Tests, CapturePackageTree(Output, AfterRejectedAttempt) && AfterRejectedAttempt == BeforeRejectedAttempt);
+			InvalidVersionService.Shutdown();
+			PF_CHECK(Tests, WriteTextFile(InventoryPath, InventoryText));
+		}
+		for (const std::string_view InvalidVersion : { "1.5", "4294967297", "-1" })
+		{
+			Json InvalidOwnership = Ownership;
+			InvalidOwnership["version"] = Json::parse(InvalidVersion);
+			const std::string InvalidOwnershipText = InvalidOwnership.dump(2) + "\n";
+			Json BoundInventory = OriginalInventory;
+			BoundInventory["files"][".pf-export-template-ownership.json"]["digest"] = DigestText(InvalidOwnershipText);
+			const std::string BoundInventoryText = BoundInventory.dump(2) + "\n";
+			PF_CHECK(Tests, WriteTextFile(OwnershipPath, InvalidOwnershipText));
+			PF_CHECK(Tests, WriteTextFile(InventoryPath, BoundInventoryText));
+			std::map<std::string, std::string> BeforeRejectedAttempt;
+			PF_CHECK(Tests, CapturePackageTree(Output, BeforeRejectedAttempt));
+			AssetExportService InvalidOwnershipService;
+			const auto InvalidOwnershipID = InvalidOwnershipService.Start(Request);
+			PF_CHECK(Tests, InvalidOwnershipID.has_value());
+			if (InvalidOwnershipID)
+			{
+				const auto RejectedOwnership = WaitForTerminal(InvalidOwnershipService, *InvalidOwnershipID);
+				PF_CHECK(Tests, RejectedOwnership.Phase == AssetExportPhase::Failed && RejectedOwnership.Error &&
+					RejectedOwnership.Error->Code == AssetExportErrorCode::PublicationFailed);
+			}
+			std::map<std::string, std::string> AfterRejectedAttempt;
+			PF_CHECK(Tests, CapturePackageTree(Output, AfterRejectedAttempt) && AfterRejectedAttempt == BeforeRejectedAttempt);
+			InvalidOwnershipService.Shutdown();
+			PF_CHECK(Tests, WriteTextFile(OwnershipPath, OwnershipText));
+			PF_CHECK(Tests, WriteTextFile(InventoryPath, InventoryText));
+		}
 		Inventory["files"]["unrelated sentinel.txt"] = Json{
 			{ "role", "template" }, { "digest", DigestText("owned by the user") }
 		};
@@ -1628,6 +1726,7 @@ void RunAssetExportServiceTests(TestRunner& Tests)
 	Run("PosixEntrypointRequiresExecutablePermission", TestPosixEntrypointRequiresExecutablePermission);
 	Run("InterruptedPublicationRestoresLastGoodPackage", TestInterruptedPublicationRestoresLastGoodPackage);
 	Run("InterruptedStagingRecoveryIsExplicitAndSafe", TestInterruptedStagingRecoveryIsExplicitAndSafe);
+	Run("RecoveryVersionRequiresExactInteger", TestRecoveryVersionRequiresExactInteger);
 	Run("InterruptedPublicationPreservesChangedRecoveryData", TestInterruptedPublicationPreservesChangedRecoveryData);
 	Run("PackageInventoryCannotClaimUnrelatedFiles", TestPackageInventoryCannotClaimUnrelatedFiles);
 	Run("CookFailureCleansOwnedStagingRoot", TestCookFailureCleansOwnedStagingRoot);
