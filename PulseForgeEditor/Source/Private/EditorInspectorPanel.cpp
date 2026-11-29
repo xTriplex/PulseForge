@@ -64,10 +64,33 @@ namespace PulseForgeEditor
 			return "Script diagnostic";
 		}
 
-		EditorInspectorNumericRange CameraNearClipRange(float FarClip) noexcept
+		EditorInspectorNumericRange CameraNearClipRange(float NearClip, float FarClip) noexcept
 		{
 			const float Maximum = std::nextafter(FarClip, 0.0f);
-			return { (std::min)(0.001f, Maximum), Maximum };
+			float Minimum = 0.001f;
+			if (Maximum < Minimum && std::isfinite(NearClip) && NearClip > 0.0f && NearClip <= Maximum)
+			{
+				const float CandidateMinimum = static_cast<float>(static_cast<double>(NearClip) * 0.5);
+				Minimum = CandidateMinimum > 0.0f && CandidateMinimum < NearClip ? CandidateMinimum : NearClip;
+			}
+			return { Minimum, Maximum };
+		}
+
+		float CameraNearClipDragSpeed(float NearClip, float FarClip) noexcept
+		{
+			const EditorInspectorNumericRange Range = CameraNearClipRange(NearClip, FarClip);
+			if (Range.Maximum >= 0.001f)
+				return 0.01f;
+
+			const float Span = Range.Maximum - Range.Minimum;
+			if (!std::isfinite(Span) || Span <= 0.0f)
+				return 0.01f;
+			return (std::max)(std::numeric_limits<float>::denorm_min(), Span / 100.0f);
+		}
+
+		const char* CameraNearClipFormat(float FarClip) noexcept
+		{
+			return FarClip < 0.001f ? "%.6f" : "%.3f";
 		}
 
 		EditorInspectorNumericRange CameraFarClipRange(float NearClip, float CurrentFarClip) noexcept
@@ -87,9 +110,19 @@ namespace PulseForgeEditor
 		}
 	} // namespace
 
-	EditorInspectorNumericRange EditorInspectorPanelTestAccess::CameraNearClipRange(float FarClip) noexcept
+	EditorInspectorNumericRange EditorInspectorPanelTestAccess::CameraNearClipRange(float NearClip, float FarClip) noexcept
 	{
-		return ::PulseForgeEditor::CameraNearClipRange(FarClip);
+		return ::PulseForgeEditor::CameraNearClipRange(NearClip, FarClip);
+	}
+
+	float EditorInspectorPanelTestAccess::CameraNearClipDragSpeed(float NearClip, float FarClip) noexcept
+	{
+		return ::PulseForgeEditor::CameraNearClipDragSpeed(NearClip, FarClip);
+	}
+
+	const char* EditorInspectorPanelTestAccess::CameraNearClipFormat(float FarClip) noexcept
+	{
+		return ::PulseForgeEditor::CameraNearClipFormat(FarClip);
 	}
 
 	EditorInspectorNumericRange EditorInspectorPanelTestAccess::CameraFarClipRange(
@@ -1037,8 +1070,10 @@ namespace PulseForgeEditor
 		Inspector.Style.BeginComponentBody("CameraComponentBody");
 
 		float FieldOfViewDegrees = glm::degrees(Component.VerticalFieldOfViewRadians);
-		const auto NearClipRange = CameraNearClipRange(Component.FarClipPlane);
+		const auto NearClipRange = CameraNearClipRange(Component.NearClipPlane, Component.FarClipPlane);
 		const auto FarClipRange = CameraFarClipRange(Component.NearClipPlane, Component.FarClipPlane);
+		const float NearClipSpeed = CameraNearClipDragSpeed(Component.NearClipPlane, Component.FarClipPlane);
+		const char* NearClipFormat = CameraNearClipFormat(Component.FarClipPlane);
 		bool FieldOfViewChanged = false;
 		bool NearChanged = false;
 		bool FarChanged = false;
@@ -1048,8 +1083,8 @@ namespace PulseForgeEditor
 			if (Inspector.Style.BeginPropertyRow("Vertical FOV"))
 				FieldOfViewChanged = ImGui::DragFloat("##CameraFov", &FieldOfViewDegrees, 0.1f, 1.0f, 179.0f, "%.1f deg");
 			if (Inspector.Style.BeginPropertyRow("Near Clip"))
-				NearChanged = ImGui::DragFloat("##CameraNear", &Component.NearClipPlane, 0.01f,
-					NearClipRange.Minimum, NearClipRange.Maximum, "%.3f");
+				NearChanged = ImGui::DragFloat("##CameraNear", &Component.NearClipPlane, NearClipSpeed,
+					NearClipRange.Minimum, NearClipRange.Maximum, NearClipFormat);
 			if (Inspector.Style.BeginPropertyRow("Far Clip"))
 				FarChanged = ImGui::DragFloat("##CameraFar", &Component.FarClipPlane, 1.0f,
 					FarClipRange.Minimum, FarClipRange.Maximum, "%.1f");

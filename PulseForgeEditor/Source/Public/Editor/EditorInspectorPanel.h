@@ -33,7 +33,9 @@ namespace PulseForgeEditor
 	// that a valid, closely spaced component pair still has an ordered edit interval.
 	struct EditorInspectorPanelTestAccess final
 	{
-		[[nodiscard]] static EditorInspectorNumericRange CameraNearClipRange(float FarClip) noexcept;
+		[[nodiscard]] static EditorInspectorNumericRange CameraNearClipRange(float NearClip, float FarClip) noexcept;
+		[[nodiscard]] static float CameraNearClipDragSpeed(float NearClip, float FarClip) noexcept;
+		[[nodiscard]] static const char* CameraNearClipFormat(float FarClip) noexcept;
 		[[nodiscard]] static EditorInspectorNumericRange CameraFarClipRange(float NearClip, float CurrentFarClip) noexcept;
 		[[nodiscard]] static EditorInspectorNumericRange SpotInnerConeRange(float OuterCone) noexcept;
 		[[nodiscard]] static EditorInspectorNumericRange SpotOuterConeRange(float InnerCone) noexcept;

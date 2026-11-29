@@ -16,6 +16,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <initializer_list>
 #include <expected>
@@ -380,13 +382,42 @@ namespace
 		IM_ASSERT(Updated.has_value());
 	}
 
-	void DrawInspectorFrame(TestRunner& Tests, PulseForgeEditor::EditorInspectorPanel& Panel,
+	ImGuiID DrawInspectorFrame(TestRunner& Tests, PulseForgeEditor::EditorInspectorPanel& Panel,
 		PulseForgeEditor::EditorSceneWorkspaceState& Workspace, PulseForgeEditor::EditorStyle& Style,
 		PulseForgeEditor::EditorAssetSelector& AssetSelector, PulseForge::Scene& Scene, InspectorActions& Actions,
-		const std::vector<PulseForge::AssetRecord>& NoAssets, int ExpectedFloatRows, int ExpectedMeshRows = 2)
+		const std::vector<PulseForge::AssetRecord>& NoAssets, int ExpectedFloatRows, int ExpectedMeshRows = 2,
+		ImGuiID ActivateTextInput = 0, std::string_view TextInput = {}, bool CheckTables = true,
+		bool PressEnter = false, std::optional<ImVec2> MousePosition = std::nullopt, bool LeftDown = false)
 	{
-		ImGui::GetIO().DisplaySize = ImVec2(960.0f, 720.0f);
+		ImGuiIO& IO = ImGui::GetIO();
+		IO.DisplaySize = ImVec2(960.0f, 720.0f);
+		IO.AddKeyEvent(ImGuiKey_Enter, PressEnter);
+		if (MousePosition)
+		{
+			IO.AddMousePosEvent(MousePosition->x, MousePosition->y);
+			IO.AddMouseButtonEvent(ImGuiMouseButton_Left, LeftDown);
+		}
+		if (!TextInput.empty())
+		{
+			const std::string Input(TextInput);
+			IO.AddInputCharactersUTF8(Input.c_str());
+		}
+		if (ActivateTextInput != 0)
+		{
+			ImGui::ActivateItemByID(ActivateTextInput);
+			ImGui::GetCurrentContext()->NavNextActivateFlags = ImGuiActivateFlags_PreferInput;
+		}
+		const bool PreviousInputTrickle = IO.ConfigInputTrickleEventQueue;
+		if (!TextInput.empty() || MousePosition) IO.ConfigInputTrickleEventQueue = false;
 		ImGui::NewFrame();
+		IO.ConfigInputTrickleEventQueue = PreviousInputTrickle;
+		if (MousePosition)
+		{
+			IO.MousePos = *MousePosition;
+			IO.MouseDown[ImGuiMouseButton_Left] = LeftDown;
+		}
+		if (ActivateTextInput != 0)
+			PF_CHECK(Tests, ImGui::GetCurrentContext()->NavActivateId == ActivateTextInput);
 		ImGui::SetNextWindowSize(ImVec2(260.0f, 560.0f), ImGuiCond_Always);
 		ImGui::Begin("Inspector regression", nullptr, ImGuiWindowFlags_NoSavedSettings);
 		ImGui::GetStateStorage()->SetInt(ImGui::GetID("Mesh Renderer"), 1);
@@ -399,59 +430,65 @@ namespace
 		const int InitialColorDepth = Context.ColorStack.Size;
 		const int InitialStyleVarDepth = Context.StyleVarStack.Size;
 		Panel.DrawContents(&Scene, Workspace, Style, AssetSelector, NoAssets, false, false, Actions);
+		const ImGuiID HoveredID = Context.HoveredId;
 		PF_CHECK(Tests, Context.CurrentTable == nullptr);
 		PF_CHECK(Tests, Context.ColorStack.Size == InitialColorDepth);
 		PF_CHECK(Tests, Context.StyleVarStack.Size == InitialStyleVarDepth);
+		if (ActivateTextInput != 0)
+			PF_CHECK(Tests, Context.TempInputId == ActivateTextInput);
 
-		ImGuiWindow* MeshBody = FindActiveChildWindow(Context, "/MeshRendererComponentBody_");
-		ImGuiTable* MeshTable = MeshBody ? Context.Tables.GetByKey(MeshBody->GetID("MeshRendererProperties")) : nullptr;
-		PF_CHECK(Tests, MeshTable && MeshTable->LastFrameActive == Context.FrameCount && MeshTable->ColumnsCount == 2 &&
+		if (CheckTables)
+		{
+			ImGuiWindow* MeshBody = FindActiveChildWindow(Context, "/MeshRendererComponentBody_");
+			ImGuiTable* MeshTable = MeshBody ? Context.Tables.GetByKey(MeshBody->GetID("MeshRendererProperties")) : nullptr;
+			PF_CHECK(Tests, MeshTable && MeshTable->LastFrameActive == Context.FrameCount && MeshTable->ColumnsCount == 2 &&
 							MeshTable->CurrentRow == ExpectedMeshRows - 1);
 
-		ImGuiWindow* ScriptBody = FindActiveChildWindow(Context, "/ScriptComponentBody_");
-		ImGuiTable* FloatTable = ScriptBody ? Context.Tables.GetByKey(ScriptBody->GetID("ScriptFloatProperties")) : nullptr;
-		if (ExpectedFloatRows == 0) PF_CHECK(Tests, !FloatTable || FloatTable->LastFrameActive != Context.FrameCount);
-		else
-			PF_CHECK(Tests, FloatTable && FloatTable->LastFrameActive == Context.FrameCount && FloatTable->ColumnsCount == 2 &&
-								FloatTable->CurrentRow == ExpectedFloatRows - 1);
+			ImGuiWindow* ScriptBody = FindActiveChildWindow(Context, "/ScriptComponentBody_");
+			ImGuiTable* FloatTable = ScriptBody ? Context.Tables.GetByKey(ScriptBody->GetID("ScriptFloatProperties")) : nullptr;
+			if (ExpectedFloatRows == 0) PF_CHECK(Tests, !FloatTable || FloatTable->LastFrameActive != Context.FrameCount);
+			else
+				PF_CHECK(Tests, FloatTable && FloatTable->LastFrameActive == Context.FrameCount && FloatTable->ColumnsCount == 2 &&
+							FloatTable->CurrentRow == ExpectedFloatRows - 1);
 
-		if (const auto Selected = Workspace.Selection().GetPrimary(); Selected)
-			if (const auto Target = Scene.FindEntity(*Selected); Target)
-				if (const auto Blueprint = Target->GetBlueprint(); Blueprint && Blueprint->has_value())
-				{
-					ImGuiWindow* BlueprintBody = FindActiveChildWindow(Context, "/BlueprintComponentBody_");
-					ImGuiTable* BlueprintTable = BlueprintBody
-						? Context.Tables.GetByKey(BlueprintBody->GetID("BlueprintProperties")) : nullptr;
-					PF_CHECK(Tests, BlueprintTable && BlueprintTable->LastFrameActive == Context.FrameCount &&
-						BlueprintTable->ColumnsCount == 2 && BlueprintTable->CurrentRow == 1);
-					ImGuiTable* BlueprintFloatTable = BlueprintBody
-						? Context.Tables.GetByKey(BlueprintBody->GetID("BlueprintFloatProperties")) : nullptr;
-					size_t ExpectedBlueprintRows = Actions.BlueprintScalarPropertyIDs.size();
-					size_t ExpectedLegacyBlueprintRows = 0;
-					for (const auto& [Identifier, Value] : (**Blueprint).FloatProperties)
+			if (const auto Selected = Workspace.Selection().GetPrimary(); Selected)
+				if (const auto Target = Scene.FindEntity(*Selected); Target)
+					if (const auto Blueprint = Target->GetBlueprint(); Blueprint && Blueprint->has_value())
 					{
-						(void)Value;
-						if (std::find(Actions.BlueprintScalarPropertyIDs.begin(), Actions.BlueprintScalarPropertyIDs.end(), Identifier) ==
-							Actions.BlueprintScalarPropertyIDs.end())
-							++ExpectedLegacyBlueprintRows;
+						ImGuiWindow* BlueprintBody = FindActiveChildWindow(Context, "/BlueprintComponentBody_");
+						ImGuiTable* BlueprintTable = BlueprintBody
+							? Context.Tables.GetByKey(BlueprintBody->GetID("BlueprintProperties")) : nullptr;
+						PF_CHECK(Tests, BlueprintTable && BlueprintTable->LastFrameActive == Context.FrameCount &&
+							BlueprintTable->ColumnsCount == 2 && BlueprintTable->CurrentRow == 1);
+						ImGuiTable* BlueprintFloatTable = BlueprintBody
+							? Context.Tables.GetByKey(BlueprintBody->GetID("BlueprintFloatProperties")) : nullptr;
+						size_t ExpectedBlueprintRows = Actions.BlueprintScalarPropertyIDs.size();
+						size_t ExpectedLegacyBlueprintRows = 0;
+						for (const auto& [Identifier, Value] : (**Blueprint).FloatProperties)
+						{
+							(void)Value;
+							if (std::find(Actions.BlueprintScalarPropertyIDs.begin(), Actions.BlueprintScalarPropertyIDs.end(), Identifier) ==
+								Actions.BlueprintScalarPropertyIDs.end())
+								++ExpectedLegacyBlueprintRows;
+						}
+						if (ExpectedBlueprintRows == 0)
+							PF_CHECK(Tests, !BlueprintFloatTable || BlueprintFloatTable->LastFrameActive != Context.FrameCount);
+						else
+						{
+							PF_CHECK(Tests, BlueprintFloatTable && BlueprintFloatTable->LastFrameActive == Context.FrameCount &&
+								BlueprintFloatTable->CurrentRow == static_cast<int>(ExpectedBlueprintRows) - 1);
+						}
+						ImGuiTable* LegacyBlueprintFloatTable = BlueprintBody
+							? Context.Tables.GetByKey(BlueprintBody->GetID("LegacyBlueprintFloatProperties")) : nullptr;
+						if (ExpectedLegacyBlueprintRows == 0)
+							PF_CHECK(Tests, !LegacyBlueprintFloatTable || LegacyBlueprintFloatTable->LastFrameActive != Context.FrameCount);
+						else
+						{
+							PF_CHECK(Tests, LegacyBlueprintFloatTable && LegacyBlueprintFloatTable->LastFrameActive == Context.FrameCount &&
+								LegacyBlueprintFloatTable->CurrentRow == static_cast<int>(ExpectedLegacyBlueprintRows) - 1);
+						}
 					}
-					if (ExpectedBlueprintRows == 0)
-						PF_CHECK(Tests, !BlueprintFloatTable || BlueprintFloatTable->LastFrameActive != Context.FrameCount);
-					else
-					{
-						PF_CHECK(Tests, BlueprintFloatTable && BlueprintFloatTable->LastFrameActive == Context.FrameCount &&
-							BlueprintFloatTable->CurrentRow == static_cast<int>(ExpectedBlueprintRows) - 1);
-					}
-					ImGuiTable* LegacyBlueprintFloatTable = BlueprintBody
-						? Context.Tables.GetByKey(BlueprintBody->GetID("LegacyBlueprintFloatProperties")) : nullptr;
-					if (ExpectedLegacyBlueprintRows == 0)
-						PF_CHECK(Tests, !LegacyBlueprintFloatTable || LegacyBlueprintFloatTable->LastFrameActive != Context.FrameCount);
-					else
-					{
-						PF_CHECK(Tests, LegacyBlueprintFloatTable && LegacyBlueprintFloatTable->LastFrameActive == Context.FrameCount &&
-							LegacyBlueprintFloatTable->CurrentRow == static_cast<int>(ExpectedLegacyBlueprintRows) - 1);
-					}
-				}
+		}
 
 		ImGui::End();
 		ImGui::Render();
@@ -460,6 +497,7 @@ namespace
 		PF_CHECK(Tests, Context.ColorStack.Size == 0);
 		PF_CHECK(Tests, Context.StyleVarStack.Size == 0);
 		PF_CHECK(Tests, Actions.Errors.empty());
+		return HoveredID;
 	}
 } // namespace
 
@@ -508,7 +546,7 @@ void RunEditorInspectorRegressionTests(TestRunner& Tests)
 	ClosePlaneCamera.NearClipPlane = 0.5f;
 	ClosePlaneCamera.FarClipPlane = 0.5001f;
 	const auto NearRange = PulseForgeEditor::EditorInspectorPanelTestAccess::CameraNearClipRange(
-		ClosePlaneCamera.FarClipPlane);
+		ClosePlaneCamera.NearClipPlane, ClosePlaneCamera.FarClipPlane);
 	PF_CHECK(Tests, NearRange.Minimum <= ClosePlaneCamera.NearClipPlane &&
 		ClosePlaneCamera.NearClipPlane <= NearRange.Maximum && NearRange.Minimum <= NearRange.Maximum);
 	ClosePlaneCamera.NearClipPlane = 0.50005f;
@@ -536,10 +574,100 @@ void RunEditorInspectorRegressionTests(TestRunner& Tests)
 	CloseConeLight.OuterConeAngleDegrees = 40.2f;
 	PF_CHECK(Tests, CloseConeLight.Validate().has_value());
 	PF_CHECK(Tests, Entity.SetSpotLight(CloseConeLight).has_value());
+
 	Actions.BlueprintScalarPropertyIDs = { "health" };
 	DrawInspectorFrame(Tests, Panel, Workspace, Style, AssetSelector, Scene, Actions, NoAssets, 0);
 	PF_CHECK(Tests, Actions.BlueprintSchemaReadCount == 1);
 	PF_CHECK(Tests, !Entity.GetBlueprint()->value().FindFloatProperty("health"));
 	PF_CHECK(Tests, Entity.GetBlueprint()->value().FindFloatProperty("legacy") == 5.0f);
+
+	PulseForge::CameraComponent SmallPlaneCamera;
+	SmallPlaneCamera.NearClipPlane = 0.0001f;
+	SmallPlaneCamera.FarClipPlane = 0.0004f;
+	PF_CHECK(Tests, SmallPlaneCamera.Validate().has_value());
+	PF_CHECK(Tests, Entity.SetCamera(SmallPlaneCamera).has_value());
+	DrawInspectorFrame(Tests, Panel, Workspace, Style, AssetSelector, Scene, Actions, NoAssets, 0, 2, 0, {}, false);
+	ImGuiWindow* CameraBody = FindActiveChildWindow(*ImGui::GetCurrentContext(), "/CameraComponentBody_");
+	PF_CHECK(Tests, CameraBody != nullptr);
+	const ImGuiID NearClipControl = CameraBody
+		? ImHashStr("##CameraNear", 0, CameraBody->GetID("CameraProperties")) : 0;
+	PF_CHECK(Tests, NearClipControl != 0);
+	const auto SmallNearRange = PulseForgeEditor::EditorInspectorPanelTestAccess::CameraNearClipRange(
+		SmallPlaneCamera.NearClipPlane, SmallPlaneCamera.FarClipPlane);
+	PF_CHECK(Tests, SmallNearRange.Minimum > 0.0f && SmallNearRange.Minimum < SmallPlaneCamera.NearClipPlane &&
+		SmallNearRange.Maximum >= SmallPlaneCamera.NearClipPlane &&
+		SmallNearRange.Maximum > SmallNearRange.Minimum);
+	PF_CHECK(Tests, PulseForgeEditor::EditorInspectorPanelTestAccess::CameraNearClipDragSpeed(
+		SmallPlaneCamera.NearClipPlane, SmallPlaneCamera.FarClipPlane) > 0.0f);
+	const char* SmallNearFormat = PulseForgeEditor::EditorInspectorPanelTestAccess::CameraNearClipFormat(
+		SmallPlaneCamera.FarClipPlane);
+	PF_CHECK(Tests, std::strcmp(SmallNearFormat, "%.6f") == 0);
+	char SmallNearDisplay[32]{};
+	std::snprintf(SmallNearDisplay, sizeof(SmallNearDisplay), SmallNearFormat, 0.000135f);
+	PF_CHECK(Tests, std::strcmp(SmallNearDisplay, "0.000135") == 0);
+	DrawInspectorFrame(Tests, Panel, Workspace, Style, AssetSelector, Scene, Actions, NoAssets, 0, 2,
+		NearClipControl, {}, false);
+	DrawInspectorFrame(Tests, Panel, Workspace, Style, AssetSelector, Scene, Actions, NoAssets, 0, 2,
+		0, "0.00008", false);
+	DrawInspectorFrame(Tests, Panel, Workspace, Style, AssetSelector, Scene, Actions, NoAssets, 0, 2,
+		0, {}, false, true);
+	const auto EditedSmallPlaneCamera = Entity.GetCamera();
+	PF_CHECK(Tests, EditedSmallPlaneCamera && EditedSmallPlaneCamera->has_value());
+	if (EditedSmallPlaneCamera && EditedSmallPlaneCamera->has_value())
+	{
+		const auto& EditedCamera = **EditedSmallPlaneCamera;
+		PF_CHECK(Tests, std::abs(EditedCamera.NearClipPlane - 0.00008f) < 0.0000001f);
+		PF_CHECK(Tests, EditedCamera.FarClipPlane == 0.0004f);
+		PF_CHECK(Tests, EditedCamera.Validate().has_value());
+	}
+
+	PF_CHECK(Tests, Entity.SetCamera(SmallPlaneCamera).has_value());
+	DrawInspectorFrame(Tests, Panel, Workspace, Style, AssetSelector, Scene, Actions, NoAssets, 0, 2, 0, {}, false);
+	CameraBody = FindActiveChildWindow(*ImGui::GetCurrentContext(), "/CameraComponentBody_");
+	PF_CHECK(Tests, CameraBody != nullptr);
+	const ImVec2 NearSearchOrigin = CameraBody ? CameraBody->Pos : ImVec2(0.0f, 0.0f);
+	ImVec2 NearPointerPosition{};
+	bool FoundNearPointerTarget = false;
+	for (float X = NearSearchOrigin.x + 80.0f; CameraBody && X < NearSearchOrigin.x + CameraBody->Size.x; X += 20.0f)
+	{
+		for (float Y = NearSearchOrigin.y + 24.0f; CameraBody && Y < NearSearchOrigin.y + 84.0f; Y += 2.0f)
+		{
+			const ImVec2 CandidatePointer(X, Y);
+			const ImGuiID HoveredID = DrawInspectorFrame(Tests, Panel, Workspace, Style, AssetSelector, Scene, Actions, NoAssets, 0, 2,
+				0, {}, false, false, CandidatePointer, false);
+			if (HoveredID == NearClipControl)
+			{
+				NearPointerPosition = CandidatePointer;
+				FoundNearPointerTarget = true;
+				break;
+			}
+		}
+		if (FoundNearPointerTarget) break;
+	}
+	PF_CHECK(Tests, FoundNearPointerTarget);
+	if (FoundNearPointerTarget)
+	{
+		DrawInspectorFrame(Tests, Panel, Workspace, Style, AssetSelector, Scene, Actions, NoAssets, 0, 2,
+			0, {}, false, false, NearPointerPosition, true);
+		PF_CHECK(Tests, ImGui::GetCurrentContext()->ActiveId == NearClipControl);
+		const ImVec2 DragEndPosition(NearPointerPosition.x + 10.0f, NearPointerPosition.y);
+		DrawInspectorFrame(Tests, Panel, Workspace, Style, AssetSelector, Scene, Actions, NoAssets, 0, 2,
+			0, {}, false, false, DragEndPosition, true);
+		DrawInspectorFrame(Tests, Panel, Workspace, Style, AssetSelector, Scene, Actions, NoAssets, 0, 2,
+			0, {}, false, false, DragEndPosition, false);
+	}
+	const auto DraggedSmallPlaneCamera = Entity.GetCamera();
+	PF_CHECK(Tests, DraggedSmallPlaneCamera && DraggedSmallPlaneCamera->has_value());
+	if (DraggedSmallPlaneCamera && DraggedSmallPlaneCamera->has_value())
+	{
+		const auto& DraggedCamera = **DraggedSmallPlaneCamera;
+		PF_CHECK(Tests, DraggedCamera.NearClipPlane > SmallNearRange.Minimum &&
+			DraggedCamera.NearClipPlane < SmallNearRange.Maximum);
+		PF_CHECK(Tests, DraggedCamera.NearClipPlane != SmallPlaneCamera.NearClipPlane);
+		PF_CHECK(Tests, DraggedCamera.FarClipPlane == SmallPlaneCamera.FarClipPlane);
+		PF_CHECK(Tests, DraggedCamera.NearClipPlane > 0.0f &&
+			DraggedCamera.NearClipPlane < DraggedCamera.FarClipPlane);
+		PF_CHECK(Tests, DraggedCamera.Validate().has_value());
+	}
 	TestEditorAudioPreviewController(Tests);
 }
