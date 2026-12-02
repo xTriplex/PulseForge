@@ -1,0 +1,14 @@
+{
+  "format": "PulseForgeBuildProfile",
+  "version": 1,
+  "profileId": "a7100000-0000-4000-8000-000000000002",
+  "displayName": "Signal Relay Windows Release",
+  "targetPlatform": "Windows",
+  "architecture": "x64",
+  "configuration": "Release",
+  "renderer": "Vulkan",
+  "startupScene": "a7100000-0000-4000-8000-000000000010",
+  "dynamicRoots": ["a7100000-0000-4000-8000-000000000021"],
+  "defaultOutputPath": "Build/Exports/SignalRelay",
+  "window": { "width": 1280, "height": 720 }
+}

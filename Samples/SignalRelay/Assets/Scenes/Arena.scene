@@ -1,0 +1,54 @@
+{
+  "format": "PulseForgeScene",
+  "version": 14,
+  "entities": [
+    {
+      "uuid": "a7110000-0000-4000-8000-000000000010",
+      "tag": { "name": "Overhead Camera" },
+      "transform": { "translation": [0.0, 12.0, 8.0], "rotation": [0.90630779, -0.42261826, 0.0, 0.0], "scale": [1.0, 1.0, 1.0] },
+      "camera": { "verticalFovRadians": 0.78539816, "nearClipPlane": 0.1, "farClipPlane": 100.0, "primary": true, "projection": "orthographic", "orthographicHeight": 15.0 },
+      "audioListener": { "primary": true },
+      "parent": null
+    },
+    {
+      "uuid": "a7110000-0000-4000-8000-000000000011",
+      "tag": { "name": "Station Key Light" },
+      "transform": { "translation": [0.0, 8.0, 1.0], "rotation": [0.92387953, -0.38268343, 0.0, 0.0], "scale": [1.0, 1.0, 1.0] },
+      "directionalLight": { "color": [0.62, 0.82, 1.0], "intensity": 2.0, "castShadows": true, "shadowDistance": 30.0, "shadowBias": 1.0, "shadowNormalBias": 0.025, "shadowSoftness": 1.0 },
+      "parent": null
+    },
+    {
+      "uuid": "a7110000-0000-4000-8000-000000000012",
+      "tag": { "name": "Relay Station Deck" },
+      "transform": { "translation": [0.0, -0.25, 0.0], "rotation": [1.0, 0.0, 0.0, 0.0], "scale": [8.0, 0.5, 7.0] },
+      "meshRenderer": { "meshAsset": "a7100000-0000-4000-8000-000000000020", "materialAsset": "a7100000-0000-4000-8000-000000000030" },
+      "rigidbody": { "motionType": "static", "mass": 1.0, "friction": 0.8, "restitution": 0.0, "allowSleeping": true },
+      "collider": { "shape": "box", "halfExtents": [0.5, 0.5, 0.5], "sphereRadius": 0.5, "capsuleRadius": 0.35, "capsuleHeight": 1.8, "isSensor": false, "collisionCategory": 1, "collisionMask": 4294967295 },
+      "parent": null
+    },
+    {
+      "uuid": "a7110000-0000-4000-8000-000000000013",
+      "tag": { "name": "Relay Technician" },
+      "transform": { "translation": [-3.0, 0.55, 0.0], "rotation": [1.0, 0.0, 0.0, 0.0], "scale": [0.65, 0.65, 0.65] },
+      "meshRenderer": { "meshAsset": "a7100000-0000-4000-8000-000000000020", "materialAsset": "a7100000-0000-4000-8000-000000000031" },
+      "script": { "asset": "a7100000-0000-4000-8000-000000000012", "enabled": true },
+      "parent": null
+    },
+    {
+      "uuid": "a7110000-0000-4000-8000-000000000017",
+      "tag": { "name": "Signal Relay Core" },
+      "transform": { "translation": [3.0, 0.75, -3.0], "rotation": [1.0, 0.0, 0.0, 0.0], "scale": [1.1, 1.1, 1.1] },
+      "meshRenderer": { "meshAsset": "a7100000-0000-4000-8000-000000000020", "materialAsset": "a7100000-0000-4000-8000-000000000033" },
+      "rigidbody": { "motionType": "static", "mass": 1.0, "friction": 0.8, "restitution": 0.0, "allowSleeping": true },
+      "collider": { "shape": "box", "halfExtents": [0.5, 0.5, 0.5], "sphereRadius": 0.5, "capsuleRadius": 0.35, "capsuleHeight": 1.8, "isSensor": true, "collisionCategory": 4, "collisionMask": 1 },
+      "parent": null
+    },
+    {
+      "uuid": "a7110000-0000-4000-8000-000000000018",
+      "tag": { "name": "Signal Relay HUD" },
+      "transform": { "translation": [0.0, 0.0, 0.0], "rotation": [1.0, 0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0] },
+      "runtimeUICanvas": { "documentAsset": "a7100000-0000-4000-8000-000000000011", "enabled": true, "inputPolicy": "passive" },
+      "parent": null
+    }
+  ]
+}

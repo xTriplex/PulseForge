@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "actions": [
+    {
+      "id": "relay.move",
+      "type": "Axis2D",
+      "context": "Gameplay",
+      "bindings": [
+        { "id": "relay.move.w", "kind": "Button", "primary": "Key.W", "scaleX": 0.0, "scaleY": -1.0, "deadZone": 0.0, "modifiers": [] },
+        { "id": "relay.move.d", "kind": "Button", "primary": "Key.D", "scaleX": 1.0, "scaleY": 0.0, "deadZone": 0.0, "modifiers": [] },
+        { "id": "relay.move.s", "kind": "Button", "primary": "Key.S", "scaleX": 0.0, "scaleY": 1.0, "deadZone": 0.0, "modifiers": [] },
+        { "id": "relay.move.a", "kind": "Button", "primary": "Key.A", "scaleX": -1.0, "scaleY": 0.0, "deadZone": 0.0, "modifiers": [] }
+      ]
+    },
+    {
+      "id": "relay.interact",
+      "type": "Digital",
+      "context": "Gameplay",
+      "bindings": [
+        { "id": "relay.interact.space", "kind": "Button", "primary": "Key.Space", "scaleX": 1.0, "scaleY": 0.0, "deadZone": 0.0, "modifiers": [] }
+      ]
+    },
+    {
+      "id": "relay.retry",
+      "type": "Digital",
+      "context": "Gameplay",
+      "bindings": [
+        { "id": "relay.retry.r", "kind": "Button", "primary": "Key.R", "scaleX": 1.0, "scaleY": 0.0, "deadZone": 0.0, "modifiers": [] }
+      ]
+    }
+  ]
+}

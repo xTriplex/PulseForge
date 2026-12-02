@@ -1,0 +1,29 @@
+{
+  "format": "PulseForgePrefab",
+  "version": 3,
+  "root": "a7110000-0000-4000-8000-000000000021",
+  "scene": {
+    "format": "PulseForgeScene",
+    "version": 9,
+    "entities": [
+      {
+        "uuid": "a7110000-0000-4000-8000-000000000021",
+        "tag": { "name": "Relay Module" },
+        "transform": { "translation": [0.0, 0.55, 0.0], "rotation": [1.0, 0.0, 0.0, 0.0], "scale": [0.8, 0.8, 0.8] },
+        "meshRenderer": { "meshAsset": "a7100000-0000-4000-8000-000000000020", "materialAsset": "a7100000-0000-4000-8000-000000000032" },
+        "rigidbody": { "motionType": "static", "mass": 1.0, "friction": 0.8, "restitution": 0.0, "allowSleeping": true },
+        "collider": {
+          "shape": "box",
+          "halfExtents": [0.5, 0.5, 0.5],
+          "sphereRadius": 0.5,
+          "capsuleRadius": 0.35,
+          "capsuleHeight": 1.8,
+          "isSensor": true,
+          "collisionCategory": 4,
+          "collisionMask": 1
+        },
+        "parent": null
+      }
+    ]
+  }
+}

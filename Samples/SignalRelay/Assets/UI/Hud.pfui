@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "designSize": [1280.0, 720.0],
+  "elements": [
+    { "id": "a7120000-0000-4000-8000-000000000040", "parent": null, "kind": "text", "order": 0, "offsetMinimum": [48.0, 30.0], "offsetMaximum": [600.0, 88.0], "font": "a7100000-0000-4000-8000-000000000040", "fontSize": 36.0, "text": "SIGNAL RELAY", "textColor": [0.48, 0.91, 0.96, 1.0] },
+    { "id": "a7120000-0000-4000-8000-000000000041", "parent": null, "kind": "text", "order": 1, "offsetMinimum": [1000.0, 34.0], "offsetMaximum": [1232.0, 82.0], "font": "a7100000-0000-4000-8000-000000000040", "fontSize": 24.0, "text": "TIME 03:00", "textColor": [0.98, 0.88, 0.56, 1.0] },
+    { "id": "a7120000-0000-4000-8000-000000000042", "parent": null, "kind": "text", "order": 2, "offsetMinimum": [48.0, 92.0], "offsetMaximum": [720.0, 138.0], "font": "a7100000-0000-4000-8000-000000000040", "fontSize": 22.0, "text": "POWER MODULES  0 / 2    SCORE 000", "textColor": [0.92, 0.96, 1.0, 1.0] },
+    { "id": "a7120000-0000-4000-8000-000000000043", "parent": null, "kind": "text", "order": 3, "offsetMinimum": [48.0, 640.0], "offsetMaximum": [1220.0, 692.0], "font": "a7100000-0000-4000-8000-000000000040", "fontSize": 20.0, "text": "Restore both modules, then reach the red relay.", "textColor": [0.86, 0.94, 0.98, 1.0] },
+    { "id": "a7120000-0000-4000-8000-000000000044", "parent": null, "kind": "text", "order": 4, "offsetMinimum": [48.0, 145.0], "offsetMaximum": [1000.0, 185.0], "font": "a7100000-0000-4000-8000-000000000040", "fontSize": 16.0, "text": "WASD MOVE    SPACE INTERACT    R RETRY", "textColor": [0.66, 0.78, 0.86, 1.0] }
+  ]
+}

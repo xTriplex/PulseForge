@@ -294,15 +294,18 @@ if(BUILD_TESTING)
 		Tests/ScriptRuntimeTests.cpp
 		Tests/BlueprintProgramTests.cpp
 		Tests/BlueprintSceneRuntimeTests.cpp
+		Tests/SignalRelayCookedPlayerTests.cpp
 	)
 	target_include_directories(PulseForgeScriptingRuntimeTests PRIVATE Tests PulseForge/Vendor/json/include)
 	target_compile_definitions(PulseForgeScriptingRuntimeTests PRIVATE
 		PULSEFORGE_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
-	target_link_libraries(PulseForgeScriptingRuntimeTests PRIVATE PulseForgeRuntime PulseForgeAssetServices PulseForgeInput)
+	target_link_libraries(PulseForgeScriptingRuntimeTests PRIVATE PulseForgeRuntime PulseForgeAssetServices
+		PulseForgeAssetCookService PulseForgeAssetDependencyCatalog PulseForgeInput)
 	if(PULSEFORGE_ENABLE_QUALITY_CHECKS)
 		add_dependencies(PulseForgeScriptingRuntimeTests PulseForgePublicHeaderChecks)
 	endif()
 	add_test(NAME PulseForge.ScriptingRuntime COMMAND PulseForgeScriptingRuntimeTests)
+	add_test(NAME PulseForge.SignalRelay.SourceAndCookedPlayer COMMAND PulseForgeScriptingRuntimeTests --signal-relay-only)
 
 	add_executable(PulseForgeBlueprintRuntimeTests
 		Tests/BlueprintProgramTestMain.cpp

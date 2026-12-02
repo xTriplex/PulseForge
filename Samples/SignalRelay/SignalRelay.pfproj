@@ -1,0 +1,13 @@
+{
+  "format": "PulseForgeProject",
+  "version": 2,
+  "projectId": "a7100000-0000-4000-8000-000000000001",
+  "name": "Signal Relay",
+  "startScene": "a7100000-0000-4000-8000-000000000010",
+  "audioMixDefaults": {
+    "master": 1.0,
+    "music": 0.8,
+    "effects": 0.8,
+    "ui": 0.9
+  }
+}

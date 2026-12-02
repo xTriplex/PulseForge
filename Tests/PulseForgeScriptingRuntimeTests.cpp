@@ -7,11 +7,20 @@ void RunGameplayInputLifecycleTests(TestRunner& Tests);
 void RunGameplayInputStoreTests(TestRunner& Tests);
 void RunBlueprintProgramTests(TestRunner& Tests);
 void RunBlueprintSceneRuntimeTests(TestRunner& Tests);
+void RunSignalRelaySourceProjectTests(TestRunner& Tests);
+void RunSignalRelayCookedPlayerTests(TestRunner& Tests);
 
-int main()
+int main(int Argc, char** Argv)
 {
 	PulseForge::Log::Init();
 	TestRunner Tests;
+	if (Argc == 2 && std::string_view(Argv[1]) == "--signal-relay-only")
+	{
+		RunSignalRelaySourceProjectTests(Tests);
+		RunSignalRelayCookedPlayerTests(Tests);
+		return Tests.Finish();
+	}
+
 	RunScriptRuntimeTests(Tests);
 	RunPlayerSessionTests(Tests);
 	RunGameplayInputTests(Tests);
@@ -19,5 +28,6 @@ int main()
 	RunGameplayInputStoreTests(Tests);
 	RunBlueprintProgramTests(Tests);
 	RunBlueprintSceneRuntimeTests(Tests);
+	RunSignalRelayCookedPlayerTests(Tests);
 	return Tests.Finish();
 }
