@@ -16,6 +16,14 @@ namespace PulseForgeEditor
 		EditorCommandLineOptions Options;
 		for (std::size_t Index = 0; Index < Arguments.size(); ++Index)
 		{
+			if (Arguments[Index] == "--mcp-stdio")
+			{
+				if (Options.EnableMcpStdio)
+					return std::unexpected(EditorCommandLineError{ EditorCommandLineErrorCode::DuplicateOption,
+						"The --mcp-stdio option may be specified only once." });
+				Options.EnableMcpStdio = true;
+				continue;
+			}
 			if (Arguments[Index] == "--document-host-test-fixture")
 			{
 				if (Options.EnableDocumentHostTestFixture)
@@ -205,7 +213,7 @@ namespace PulseForgeEditor
 			if (Arguments[Index] != "--project")
 				return std::unexpected(EditorCommandLineError{ EditorCommandLineErrorCode::UnexpectedArgument,
 					"Unexpected argument '" + std::string(Arguments[Index]) +
-						"'. Supported options include --project <path>, --asset-preview-stress, "
+						"'. Supported options include --project <path>, --mcp-stdio, --asset-preview-stress, "
 						"and the Debug-only --project-open-render-test <path>, "
 						"the Debug-only --document-host-test-fixture, and the Debug-only "
 						"--document-host-reset-layout-test, --document-host-test-tab-tear-off, "
@@ -247,6 +255,9 @@ namespace PulseForgeEditor
 		if (Options.EnableDocumentHostTestFixture && !Options.ProjectFile)
 			return std::unexpected(EditorCommandLineError{
 				EditorCommandLineErrorCode::MissingProjectPath, "The --document-host-test-fixture option requires --project <path>." });
+		if (Options.EnableMcpStdio && !Options.ProjectFile)
+			return std::unexpected(EditorCommandLineError{ EditorCommandLineErrorCode::MissingProjectPath,
+				"The --mcp-stdio option requires an explicitly selected --project <path>." });
 		if (Options.EnableEditorRuntimePlayStopTest && !Options.ProjectFile)
 			return std::unexpected(EditorCommandLineError{ EditorCommandLineErrorCode::MissingProjectPath,
 				"The --editor-runtime-play-stop-test option requires --project <path>." });

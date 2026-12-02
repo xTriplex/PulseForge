@@ -19,8 +19,9 @@ namespace PulseForge::Platform
 {
 	namespace Detail
 	{
-		std::shared_ptr<spdlog::sinks::sink> CreateLogSink()
+		std::shared_ptr<spdlog::sinks::sink> CreateLogSink(bool LogToStandardError)
 		{
+			if (LogToStandardError) return std::make_shared<spdlog::sinks::stderr_color_sink_mt>();
 			const HANDLE StandardOutput = GetStdHandle(STD_OUTPUT_HANDLE);
 			if (GetConsoleWindow() || (StandardOutput && StandardOutput != INVALID_HANDLE_VALUE))
 				return std::make_shared<spdlog::sinks::stdout_color_sink_mt>();

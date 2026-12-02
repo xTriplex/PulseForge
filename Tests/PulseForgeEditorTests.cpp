@@ -61,6 +61,8 @@ void RunEditorScriptAuthoringInspectorTests(TestRunner& Tests);
 void RunEditorRuntimeUIDocumentEditorTests(TestRunner& Tests);
 void RunEditorGraphDocumentEditorTests(TestRunner& Tests);
 void RunEditorMaterialProjectTests(TestRunner& Tests);
+void RunEditorMcpSceneToolsTests(TestRunner& Tests);
+int RunEditorMcpStdioTestChild();
 #if defined(_DEBUG) || defined(PF_DEBUG)
 void RunEditorDebugAcceptanceCoordinatorTests(TestRunner& Tests);
 #endif
@@ -70,6 +72,8 @@ int main(int ArgumentCount, char** Arguments)
 	#if defined(_WIN32)
 	SetUnhandledExceptionFilter(CaptureEditorTestCrash);
 	#endif
+	if (ArgumentCount == 2 && std::string_view(Arguments[1]) == "--mcp-test-stdio-child")
+		return RunEditorMcpStdioTestChild();
 	PulseForge::Log::Init();
 	TestRunner Tests;
 	PF_CHECK(Tests, spdlog::get("PULSEFORGE") != nullptr);
@@ -87,6 +91,11 @@ int main(int ArgumentCount, char** Arguments)
 	if (ArgumentCount == 2 && std::string_view(Arguments[1]) == "--material-project")
 	{
 		RunEditorMaterialProjectTests(Tests);
+		return Tests.Finish();
+	}
+	if (ArgumentCount == 2 && std::string_view(Arguments[1]) == "--mcp-scene-tools")
+	{
+		RunEditorMcpSceneToolsTests(Tests);
 		return Tests.Finish();
 	}
 	RunEditorHistoryTests(Tests);

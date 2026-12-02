@@ -22,6 +22,7 @@ namespace PulseForgeEditor
 		[[nodiscard]] bool IsDirty() const noexcept { return m_History.IsDirty(); }
 		[[nodiscard]] bool CanUndo() const noexcept { return m_History.CanUndo(); }
 		[[nodiscard]] bool CanRedo() const noexcept { return m_History.CanRedo(); }
+		[[nodiscard]] uint64_t GetRevision() const noexcept { return m_Revision; }
 		[[nodiscard]] uint32_t& InspectorHistoryItem() noexcept { return m_History.InspectorHistoryItem(); }
 		[[nodiscard]] const uint32_t& InspectorHistoryItem() const noexcept { return m_History.InspectorHistoryItem(); }
 		[[nodiscard]] std::optional<EditorCommandHistory::CommandView> GetUndoCommand() const noexcept
@@ -88,6 +89,13 @@ namespace PulseForgeEditor
 		}
 
 	private:
+		void AdvanceRevision() noexcept
+		{
+			++m_Revision;
+			if (m_Revision == 0) ++m_Revision;
+		}
+
 		EditorSceneHistoryState m_History;
+		uint64_t m_Revision = 1;
 	};
 } // namespace PulseForgeEditor

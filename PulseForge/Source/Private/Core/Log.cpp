@@ -42,14 +42,6 @@ namespace PulseForge
 			uint64_t m_NextSequence = 0;
 		};
 
-		std::shared_ptr<spdlog::logger> CreateLogger(const char* Name, const std::shared_ptr<LogHistorySink>& HistorySink)
-		{
-			std::vector<spdlog::sink_ptr> Sinks{ Platform::Detail::CreateLogSink(), HistorySink };
-			auto Logger = std::make_shared<spdlog::logger>(Name, Sinks.begin(), Sinks.end());
-			spdlog::register_logger(Logger);
-			return Logger;
-		}
-
 		[[nodiscard]] LogLevel ConvertLogLevel(spdlog::level::level_enum Level) noexcept
 		{
 			switch (Level)
@@ -77,25 +69,30 @@ namespace PulseForge
 		std::shared_ptr<spdlog::logger> CoreLogger;
 		std::shared_ptr<spdlog::logger> ClientLogger;
 		std::shared_ptr<LogHistorySink> HistorySink;
+		bool LogToStandardError = false;
 
-		Impl()
+		explicit Impl(bool UseStandardError)
 		{
 			spdlog::set_pattern("%^[%T] %n: %v%$");
 
 			HistorySink = std::make_shared<LogHistorySink>();
-			CoreLogger = CreateLogger("PULSEFORGE", HistorySink);
+			LogToStandardError = UseStandardError;
+			std::vector<spdlog::sink_ptr> Sinks{ Platform::Detail::CreateLogSink(LogToStandardError), HistorySink };
+			CoreLogger = std::make_shared<spdlog::logger>("PULSEFORGE", Sinks.begin(), Sinks.end());
+			spdlog::register_logger(CoreLogger);
 			CoreLogger->set_level(spdlog::level::trace);
 
-			ClientLogger = CreateLogger("APP", HistorySink);
+			ClientLogger = std::make_shared<spdlog::logger>("APP", Sinks.begin(), Sinks.end());
+			spdlog::register_logger(ClientLogger);
 			ClientLogger->set_level(spdlog::level::trace);
 		}
 	};
 
 	std::unique_ptr<Log::Impl> Log::s_Impl;
 
-	void Log::Init()
+	void Log::Init(bool LogToStandardError)
 	{
-		s_Impl = std::make_unique<Impl>();
+		s_Impl = std::make_unique<Impl>(LogToStandardError);
 	}
 
 	bool Log::IsInitialized() noexcept

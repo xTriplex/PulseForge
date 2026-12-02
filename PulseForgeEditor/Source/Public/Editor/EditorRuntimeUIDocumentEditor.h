@@ -38,6 +38,8 @@ namespace PulseForgeEditor
 		[[nodiscard]] std::string_view GetLastError(const EditorDocumentSession& Session) const noexcept;
 		[[nodiscard]] std::expected<void, std::string> ApplyDraftEdit(
 			EditorDocumentSession& Session, PulseForge::RuntimeUIDocument Draft);
+		[[nodiscard]] bool CanUndo(const EditorDocumentSession& Session) const noexcept;
+		[[nodiscard]] bool CanRedo(const EditorDocumentSession& Session) const noexcept;
 		[[nodiscard]] bool DispatchFocusedCommand(EditorDocumentSession& Session, EditorDocumentCommand Command);
 		[[nodiscard]] std::expected<void, std::string> PrepareClose(const EditorDocumentCloseContext& Context) const;
 		struct State;

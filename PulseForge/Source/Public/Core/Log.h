@@ -31,7 +31,7 @@ namespace PulseForge
 	class PULSEFORGE_API Log
 	{
 	public:
-		static void Init();
+		static void Init(bool LogToStandardError = false);
 		[[nodiscard]] static bool IsInitialized() noexcept;
 		[[nodiscard]] static std::vector<LogEntry> GetRecentEntries();
 		[[nodiscard]] static std::vector<LogEntry> GetRecentEntriesAfter(uint64_t Sequence);

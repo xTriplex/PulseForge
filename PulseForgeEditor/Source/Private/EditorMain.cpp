@@ -85,10 +85,12 @@ namespace
 			const auto Options = PulseForgeEditor::ParseEditorCommandLine(CommandLineArguments, WorkingDirectory);
 			if (!Options)
 			{
+				PulseForge::Log::Init();
 				PF_CORE_CRITICAL("Editor command-line error: {0}", Options.error().Message);
 				ReportStartupError(Options.error().Message);
 				return EXIT_FAILURE;
 			}
+			PulseForge::Log::Init(Options->EnableMcpStdio);
 #if !defined(_DEBUG) && !defined(PF_DEBUG)
 			if (Options->EnableDocumentHostTestFixture || Options->ProjectOpenRenderTestFile)
 			{
@@ -119,8 +121,6 @@ namespace
 #ifdef _WIN32
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
-	PulseForge::Log::Init();
-	PF_CORE_INFO("Engine Logger Initialized!");
 	try
 	{
 		int ArgumentCount = 0;
@@ -147,8 +147,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 #else
 int main(int ArgumentCount, char** Arguments)
 {
-	PulseForge::Log::Init();
-	PF_CORE_INFO("Engine Logger Initialized!");
 	try
 	{
 		std::vector<std::string_view> CommandLineArguments;

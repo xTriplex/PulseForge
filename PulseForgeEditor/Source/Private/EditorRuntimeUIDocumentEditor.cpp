@@ -345,6 +345,18 @@ namespace PulseForgeEditor
 		return {};
 	}
 
+	bool EditorRuntimeUIDocumentEditor::CanUndo(const EditorDocumentSession& Session) const noexcept
+	{
+		const State* Current = GetState(Session);
+		return Current && Current->History.CanUndo();
+	}
+
+	bool EditorRuntimeUIDocumentEditor::CanRedo(const EditorDocumentSession& Session) const noexcept
+	{
+		const State* Current = GetState(Session);
+		return Current && Current->History.CanRedo();
+	}
+
 	bool EditorRuntimeUIDocumentEditor::DispatchFocusedCommand(EditorDocumentSession& Session, EditorDocumentCommand Command)
 	{
 		State* Current = GetState(Session);

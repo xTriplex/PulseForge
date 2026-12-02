@@ -75,6 +75,10 @@
 #include "Editor/EditorContentBrowserState.h"
 #include "Editor/EditorAssetWorkflowState.h"
 #include "Editor/EditorSceneEditController.h"
+#include "Editor/EditorMcpSceneTools.h"
+#include "Editor/EditorMcpStdioServer.h"
+#include "Editor/EditorMcpRuntimeUITools.h"
+#include "Editor/EditorMcpWorkflowTools.h"
 #include "Editor/EditorSceneEntityCommands.h"
 #include "Editor/EditorSceneViewportInteraction.h"
 #include "Editor/EditorSceneVisibilityCommands.h"
@@ -856,10 +860,20 @@ namespace
 			Dolly
 		};
 
+		struct McpActionPulse final
+		{
+			PulseForge::InputControl Control;
+			PulseForge::InputWindowID Window = 0;
+			uint64_t SessionGeneration = 0;
+			size_t FramesRemaining = 0;
+			bool ReleaseQueued = false;
+		};
+
 	public:
 		explicit EditorLayer(PulseForgeEditor::EditorCommandLineOptions Options)
 			: Layer("Editor"),
 			  m_AssetPreviewStress(std::move(Options.AssetPreviewStressManifest), std::move(Options.AssetPreviewStressBudget)),
+			  m_McpStdioEnabled(Options.EnableMcpStdio),
 			  m_StartupProjectPath(std::move(Options.ProjectFile)),
 			  m_ProjectOpenRenderTestFile(std::move(Options.ProjectOpenRenderTestFile)),
 			  m_DiagnosticsCaptureSmokeOutput(std::move(Options.DiagnosticsCaptureSmokeOutput)),
@@ -1343,6 +1357,7 @@ namespace
 
 		~EditorLayer() override
 		{
+			m_McpStdioServer.Stop();
 #if (defined(_DEBUG) || defined(PF_DEBUG)) && defined(__APPLE__)
 			PulseForgeDestroyMacOSDocumentCloseEventObserver(m_MacOSDocumentCloseEventObserver);
 			m_MacOSDocumentCloseEventObserver = nullptr;
@@ -1473,10 +1488,25 @@ namespace
 				auto Opened = OpenProjectAt(*m_StartupProjectPath);
 				if (!Opened) throw std::runtime_error("Startup project load failed: " + Opened.error());
 			}
+			if (m_McpStdioEnabled)
+			{
+				if (!m_Project) throw std::runtime_error("Editor MCP requires the explicitly selected project to remain open.");
+				m_McpBoundProjectID = m_Project->GetDescription().ID;
+				m_McpBoundProjectPath = m_Project->GetFilePath();
+				auto Tools = PulseForgeEditor::EditorMcpSceneTools::GetDefinitions();
+				auto WorkflowTools = PulseForgeEditor::EditorMcpWorkflowTools::GetDefinitions();
+				Tools.insert(Tools.end(), std::make_move_iterator(WorkflowTools.begin()), std::make_move_iterator(WorkflowTools.end()));
+				auto Started = m_McpStdioServer.Start(std::move(Tools),
+					[this](std::string_view ToolName, std::string_view Arguments)
+					{ return HandleMcpTool(ToolName, Arguments); });
+				if (!Started) throw std::runtime_error("Could not start Editor MCP stdio: " + Started.error());
+				PF_INFO("PulseForge Editor MCP stdio is ready for the explicitly selected project");
+			}
 		}
 
 		void OnDetach() override
 		{
+			m_McpStdioServer.Stop();
 			m_BuildProfileController.Shutdown("Editor shutdown");
 			m_DeferredEditorOperations.Clear();
 #if defined(_WIN32) && (defined(_DEBUG) || defined(PF_DEBUG))
@@ -1500,6 +1530,7 @@ namespace
 
 		void OnUpdate(PulseForge::Timestep DeltaTime) override
 		{
+			PollMcpStdio();
 			AdvancePerformanceCaptureLifecycle();
 			(void)m_DeferredEditorOperations.ExecuteNext();
 			PollPlayerProcess();
@@ -1955,6 +1986,174 @@ namespace
 		}
 
 	private:
+		[[nodiscard]] std::expected<std::string, std::string> HandleMcpTool(
+			std::string_view ToolName, std::string_view Arguments)
+		{
+			if (!m_Project || !m_McpBoundProjectID || !m_McpBoundProjectPath ||
+				m_Project->GetDescription().ID != *m_McpBoundProjectID ||
+				m_Project->GetFilePath() != *m_McpBoundProjectPath)
+				return std::unexpected("MCP is bound to the startup project; it cannot mutate another Editor project.");
+
+			if (PulseForgeEditor::EditorMcpWorkflowTools::Owns(ToolName))
+			{
+				PulseForgeEditor::EditorMcpWorkflowToolContext Context;
+				Context.RuntimeActive = m_SceneRuntime != nullptr;
+				Context.StartPlay = [this]() -> std::expected<void, std::string>
+				{
+					if (!StartRuntime()) return std::unexpected("The Editor could not start Play; see the current Editor diagnostic.");
+					return {};
+				};
+				Context.StopPlay = [this]
+				{
+					CancelMcpActionPulse();
+					StopRuntime();
+				};
+				Context.InspectPlay = [this] { return InspectMcpPlayState(); };
+				Context.SendAction = [this](std::string_view ActionID, std::string_view BindingID, size_t Frames)
+					{ return QueueMcpNamedAction(ActionID, BindingID, Frames); };
+				Context.HandleUI = [this](std::string_view Name, std::string_view Args)
+					{ return HandleMcpRuntimeUITool(Name, Args); };
+				Context.BuildProfiles = &m_BuildProfileController;
+				Context.BuildProfileContext = BuildProfileProjectContext();
+				Context.ResolveProfilePath = [this](std::string_view RelativePath) -> std::expected<std::filesystem::path, std::string>
+				{
+					if (!m_Project) return std::unexpected("Open a project before saving a build profile.");
+					const std::filesystem::path Relative = std::filesystem::u8path(RelativePath.begin(), RelativePath.end());
+					if (Relative.empty() || Relative.is_absolute() || Relative.has_root_name() || Relative.has_root_directory())
+						return std::unexpected("The profile path must be relative to the selected project.");
+					for (const auto& Part : Relative)
+						if (Part == "..") return std::unexpected("The profile path cannot escape the selected project.");
+					std::error_code Error;
+					const auto Root = std::filesystem::weakly_canonical(m_Project->GetRootPath(), Error);
+					if (Error) return std::unexpected("Could not resolve the selected project root.");
+					const auto Destination = std::filesystem::weakly_canonical(Root / Relative, Error);
+					if (Error) return std::unexpected("Could not resolve the profile destination under the selected project.");
+					const auto Within = Destination.lexically_relative(Root);
+					if (Within.empty() || Within.is_absolute() || *Within.begin() == "..")
+						return std::unexpected("The profile destination resolves outside the selected project.");
+					return Destination;
+				};
+				return PulseForgeEditor::EditorMcpWorkflowTools::Handle(Context, ToolName, Arguments);
+			}
+
+			PulseForgeEditor::EditorMcpSceneToolContext Context;
+			Context.Project = &*m_Project;
+			Context.Scene = m_Scene.get();
+			Context.SceneAsset = m_SceneAsset;
+			Context.History = &m_SceneEditController;
+			Context.Workspace = &m_SceneWorkspace;
+			Context.RuntimeActive = m_SceneRuntime != nullptr;
+			Context.RestoreState = [this](std::string_view State) { return RestoreSceneState(State); };
+			Context.SaveScene = [this] { return SaveSceneThroughService(); };
+			return PulseForgeEditor::EditorMcpSceneTools::Handle(Context, ToolName, Arguments);
+		}
+
+		[[nodiscard]] std::expected<std::string, std::string> InspectMcpPlayState() const
+		{
+			if (!m_SceneRuntime || !m_RuntimeScene) return std::unexpected("Play is not active.");
+			auto& GameplayInput = PulseForge::Application::Get().GetGameplayInput();
+			EditorJson Actions = EditorJson::array();
+			for (const auto& Entry : GameplayInput.GetSnapshot().Actions)
+			{
+				Actions.push_back({ { "id", Entry.Id }, { "type", static_cast<uint8_t>(Entry.Value.Type) },
+					{ "held", Entry.Value.Held }, { "pressed", Entry.Value.Pressed }, { "released", Entry.Value.Released },
+					{ "canceled", Entry.Value.Canceled }, { "x", Entry.Value.X }, { "y", Entry.Value.Y } });
+			}
+			EditorJson ScriptDiagnostics = EditorJson::array();
+			const auto Script = m_SceneRuntime->GetScriptDiagnostics();
+			for (size_t Index = 0; Index < (std::min)(Script.size(), size_t{ 32 }); ++Index)
+				ScriptDiagnostics.push_back({ { "entityId", Script[Index].Entity.ToString() },
+					{ "assetId", Script[Index].ScriptAsset.ToString() }, { "code", static_cast<uint8_t>(Script[Index].Code) },
+					{ "message", Script[Index].Message.substr(0, 512) }, { "line", Script[Index].Line } });
+			EditorJson BlueprintDiagnostics = EditorJson::array();
+			const auto Blueprint = m_SceneRuntime->GetBlueprintDiagnostics();
+			for (size_t Index = 0; Index < (std::min)(Blueprint.size(), size_t{ 32 }); ++Index)
+				BlueprintDiagnostics.push_back({ { "entityId", Blueprint[Index].Entity.ToString() },
+					{ "assetId", Blueprint[Index].Asset.ToString() }, { "event", static_cast<uint8_t>(Blueprint[Index].Event) },
+					{ "code", static_cast<uint8_t>(Blueprint[Index].Code) },
+					{ "message", Blueprint[Index].Message.substr(0, 512) } });
+			const auto RuntimeUICommands = m_SceneRuntime->GetRuntimeUIDrawCommands();
+			return EditorJson({ { "running", m_SceneRuntime->IsRunning() }, { "paused", m_SceneRuntime->IsPaused() },
+				{ "entityCount", m_RuntimeScene->GetEntityCount() }, { "inputFrame", GameplayInput.GetSnapshot().Frame },
+				{ "actions", std::move(Actions) }, { "runtimeUiCommandCount", RuntimeUICommands.size() },
+				{ "scriptDiagnosticCount", Script.size() }, { "scriptDiagnostics", std::move(ScriptDiagnostics) },
+				{ "blueprintDiagnosticCount", Blueprint.size() }, { "blueprintDiagnostics", std::move(BlueprintDiagnostics) } }).dump();
+		}
+
+		[[nodiscard]] std::expected<std::string, std::string> HandleMcpRuntimeUITool(
+			std::string_view ToolName, std::string_view ArgumentsText)
+		{
+			if (!m_Project || !m_RuntimeUIDocumentEditor)
+				return std::unexpected("Open the explicitly selected project before using Runtime UI tools.");
+			PulseForgeEditor::EditorMcpRuntimeUIToolContext Context;
+			Context.Project = &*m_Project;
+			Context.Documents = &m_Documents;
+			Context.DocumentEditor = m_RuntimeUIDocumentEditor.get();
+			Context.RuntimeActive = m_SceneRuntime != nullptr;
+			Context.DocumentOpened = [this](const PulseForge::AssetID& AssetID)
+			{
+				m_ContentBrowser.SelectAsset(AssetID);
+				if (!m_Project) return;
+				const auto Asset = m_Project->GetAssetRegistry().Find(AssetID);
+				if (Asset) SetStatus("Opened Runtime UI document " + PathToUtf8(Asset->ProjectRelativePath) + ".");
+			};
+			return PulseForgeEditor::EditorMcpRuntimeUITools::Handle(Context, ToolName, ArgumentsText);
+		}
+		[[nodiscard]] std::expected<std::string, std::string> QueueMcpNamedAction(
+			std::string_view ActionID, std::string_view BindingID, size_t Frames)
+		{
+			if (!m_SceneRuntime || !m_RuntimeScene) return std::unexpected("Play is not active.");
+			if (m_McpActionPulse) return std::unexpected("Another MCP gameplay action is still being delivered.");
+			auto& GameplayInput = PulseForge::Application::Get().GetGameplayInput();
+			const auto& ActionMap = GameplayInput.GetActionMap();
+			const auto Action = std::find_if(ActionMap.Actions.begin(), ActionMap.Actions.end(),
+				[ActionID](const PulseForge::GameplayActionDefinition& Candidate) { return Candidate.Id == ActionID; });
+			if (Action == ActionMap.Actions.end() || Action->Context != PulseForge::InputContext::Gameplay ||
+				Action->Type != PulseForge::ActionValueType::Digital)
+				return std::unexpected("The requested action is not a mapped Digital action in the Gameplay context.");
+			const auto Binding = std::find_if(Action->Bindings.begin(), Action->Bindings.end(),
+				[BindingID](const PulseForge::ActionBinding& Candidate) { return Candidate.Id == BindingID; });
+			if (Binding == Action->Bindings.end() || Binding->Kind != PulseForge::ActionBindingKind::Button ||
+				Binding->Primary.Device != PulseForge::InputDevice::Keyboard || Binding->ModifierCount != 0)
+				return std::unexpected("The requested binding must be a modifier-free keyboard Button in the action map.");
+			ImGuiViewport* Owner = ResolveSceneViewportOwner();
+			GLFWwindow* Window = Owner ? static_cast<GLFWwindow*>(Owner->PlatformHandle) : nullptr;
+			const uint64_t InputWindow = Owner && Window ? m_ViewportScrollInput.GetInputWindowID(Owner->ID, Window) : 0;
+			if (InputWindow == 0) return std::unexpected("The active Scene Viewport has no input window for gameplay routing.");
+			const PulseForge::InputEvent Press{ .Kind = PulseForge::InputEventKind::Pressed,
+				.Control = Binding->Primary, .Window = InputWindow };
+			if (!GameplayInput.QueueEvent(Press)) return std::unexpected("The gameplay input queue rejected the named action.");
+			m_McpActionPulse = McpActionPulse{ .Control = Binding->Primary, .Window = InputWindow,
+				.SessionGeneration = m_RuntimeUISessionGeneration, .FramesRemaining = Frames };
+			return EditorJson({ { "queued", true }, { "actionId", Action->Id }, { "bindingId", Binding->Id },
+				{ "frames", Frames }, { "inputWindow", InputWindow } }).dump();
+		}
+
+		void CancelMcpActionPulse() noexcept
+		{
+			if (!m_McpActionPulse) return;
+			PulseForge::Application::Get().GetGameplayInput().Reset();
+			m_McpActionPulse.reset();
+		}
+
+		void PollMcpStdio()
+		{
+			if (!m_McpStdioEnabled || !m_McpStdioServer.IsRunning()) return;
+			auto Poll = m_McpStdioServer.Poll();
+			if (!Poll)
+			{
+				SetError("Editor MCP transport failed: " + Poll.error());
+				PF_ERROR("Editor MCP transport failed: {}", Poll.error());
+				m_McpStdioServer.Stop();
+				return;
+			}
+			if (!*Poll)
+			{
+				m_McpStdioServer.Stop();
+				SetStatus("Editor MCP client disconnected; the selected project remains open.");
+			}
+		}
+
 		void RequestEditorApplicationClose()
 		{
 			if (m_ApplicationShutdownRequested || m_ApplicationClosePending) return;
@@ -5638,27 +5837,27 @@ namespace
 
 		bool SaveScene()
 		{
-			if (!FinishSceneEdit()) return false;
-			if (!m_Project || !m_Scene || !m_SceneAsset)
-			{
-				SetError("There is no managed scene asset to save.");
-				return false;
-			}
-
-			const auto Result =
-				PulseForge::SceneAssetService::Save(*m_SceneAsset, m_Project->GetRootPath(), m_Project->GetAssetRegistry(), *m_Scene);
+			auto Result = SaveSceneThroughService();
 			if (!Result)
 			{
-				SetError("Scene save failed: " + Result.error().Message);
+				SetError("Scene save failed: " + Result.error());
 				return false;
 			}
-			else
-			{
-				m_ContentBrowserPanel.MarkDependencyAnalysisOutdated();
-				MarkSceneSaved();
-				SetStatus("Scene saved.");
-			}
+			SetStatus("Scene saved.");
 			return true;
+		}
+
+		[[nodiscard]] std::expected<void, std::string> SaveSceneThroughService()
+		{
+			if (!FinishSceneEdit()) return std::unexpected("The active scene edit could not be completed before saving.");
+			if (!m_Project || !m_Scene || !m_SceneAsset)
+				return std::unexpected("There is no managed scene asset to save.");
+			const auto Result = PulseForge::SceneAssetService::Save(
+				*m_SceneAsset, m_Project->GetRootPath(), m_Project->GetAssetRegistry(), *m_Scene);
+			if (!Result) return std::unexpected(Result.error().Message);
+			m_ContentBrowserPanel.MarkDependencyAnalysisOutdated();
+			MarkSceneSaved();
+			return {};
 		}
 
 		void QueueAfterSave(std::function<void()> Action)
@@ -9725,12 +9924,43 @@ namespace
 				.TextOrModalInput = TextOrModalInput,
 				.EditorWidgetInputOwned = EditorWidgetInputOwned,
 				.ViewportNavigation = ViewportNavigation });
+			if (m_McpActionPulse)
+			{
+				if (!m_SceneRuntime || m_McpActionPulse->SessionGeneration != m_RuntimeUISessionGeneration)
+				{
+					CancelMcpActionPulse();
+				}
+				else
+				{
+					// An explicit local MCP action targets the same Gameplay action map while temporarily owning input routing.
+					// This avoids synthesizing native desktop input or depending on which Editor panel currently has focus.
+					Routing = {};
+					Routing.FocusedWindow = m_McpActionPulse->Window;
+					Routing.Contexts[0] = { .Context = PulseForge::InputContext::Gameplay,
+						.Consumes = PulseForge::InputDeviceMask::None, .OwnerWindow = m_McpActionPulse->Window, .Active = true };
+					Routing.ContextCount = 1;
+				}
+			}
 			m_RuntimeUITextInputBlocked = TextOrModalInput || EditorWidgetInputOwned;
-			if (m_SceneRuntime && m_SceneRuntime->HasRuntimeUI() && !m_RuntimeUITextInputBlocked && Routing.FocusedWindow != 0)
+			if (!m_McpActionPulse && m_SceneRuntime && m_SceneRuntime->HasRuntimeUI() && !m_RuntimeUITextInputBlocked && Routing.FocusedWindow != 0)
 				(void)PulseForge::AppendRuntimeUIInputContext(
 					Routing, m_SceneRuntime->GetRuntimeUIInputPolicy(), Routing.FocusedWindow);
 			m_EditorShortcutsRouted = PulseForgeEditor::IsEditorShortcutContextActive(Routing);
 			Application.GetGameplayInput().PublishFrame(Routing);
+			if (m_McpActionPulse)
+			{
+				if (m_McpActionPulse->ReleaseQueued)
+				{
+					m_McpActionPulse.reset();
+				}
+				else if (m_McpActionPulse->FramesRemaining > 0 && --m_McpActionPulse->FramesRemaining == 0)
+				{
+					const PulseForge::InputEvent Release{ .Kind = PulseForge::InputEventKind::Released,
+						.Control = m_McpActionPulse->Control, .Window = m_McpActionPulse->Window };
+					if (Application.GetGameplayInput().QueueEvent(Release)) m_McpActionPulse->ReleaseQueued = true;
+					else CancelMcpActionPulse();
+				}
+			}
 			m_InputMappingPanel.MarkInputPublished();
 		}
 
@@ -9918,16 +10148,16 @@ namespace
 			SetStatus("Runtime scene transition completed.");
 		}
 
-		void StartRuntime()
+		bool StartRuntime()
 		{
 			PulseForge::ScopedDiagnosticTimer DiagnosticTimer(
 				PulseForge::Application::Get().GetDiagnosticsRecorder(), "Editor Play transition", "Editor");
 			if (!m_Project || !m_Scene)
 			{
 				SetError("Open a project and scene before starting the runtime.");
-				return;
+				return false;
 			}
-			if (!CancelGizmoInteraction()) return;
+			if (!CancelGizmoInteraction()) return false;
 			EndEditorCameraNavigation();
 			m_ViewportKeyboardFocused = PulseForgeEditor::ResolveViewportKeyboardFocus(
 				m_ViewportKeyboardFocused, PulseForgeEditor::ViewportKeyboardFocusEvent::PlayModeStarted);
@@ -9936,7 +10166,7 @@ namespace
 			if (!CandidateScene)
 			{
 				SetError("Could not copy the authored scene for runtime: " + CandidateScene.error().Message);
-				return;
+				return false;
 			}
 
 			auto CandidateRuntime = std::make_unique<PulseForge::SceneRuntime>(
@@ -9944,23 +10174,25 @@ namespace
 			if (auto Result = CandidateRuntime->Start(**CandidateScene, true); !Result)
 			{
 				SetError("Could not start the scene runtime: " + Result.error().Message);
-				return;
+				return false;
 			}
 			m_AudioPreview.Cancel();
 			if (auto Activated = CandidateRuntime->ActivateAudio(); !Activated)
 			{
 				SetError("Could not activate scene audio: " + Activated.error().Message);
-				return;
+				return false;
 			}
 
 			m_RuntimeScene = std::move(*CandidateScene);
 			m_SceneRuntime = std::move(CandidateRuntime);
 			AdvanceRuntimeUISessionGeneration();
 			SetStatus("Runtime started on an isolated scene copy. The viewport now displays the runtime scene.");
+			return true;
 		}
 
 		void StopRuntime() noexcept
 		{
+			CancelMcpActionPulse();
 			const bool HadRuntime = static_cast<bool>(m_SceneRuntime);
 			m_RuntimeStopRequested = false;
 			m_QueuedRuntimeSceneTransition.reset();
@@ -10549,6 +10781,11 @@ namespace
 		std::string m_CachedContentFingerprint;
 		std::string m_CachedFingerprintUnavailableReason;
 		PulseForgeEditor::EditorAssetPreviewStressHarness m_AssetPreviewStress;
+		bool m_McpStdioEnabled = false;
+		PulseForgeEditor::EditorMcpStdioServer m_McpStdioServer;
+		std::optional<PulseForge::UUID> m_McpBoundProjectID;
+		std::optional<std::filesystem::path> m_McpBoundProjectPath;
+		std::optional<McpActionPulse> m_McpActionPulse;
 		PulseForgeEditor::EditorMaterialPreviewService m_MaterialPreviews;
 		bool m_AssetPreviewProjectPending = false;
 		bool m_AssetPreviewAssetsPending = false;

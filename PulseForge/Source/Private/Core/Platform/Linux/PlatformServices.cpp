@@ -20,8 +20,9 @@ namespace PulseForge::Platform
 {
 	namespace Detail
 	{
-		std::shared_ptr<spdlog::sinks::sink> CreateLogSink()
+		std::shared_ptr<spdlog::sinks::sink> CreateLogSink(bool LogToStandardError)
 		{
+			if (LogToStandardError) return std::make_shared<spdlog::sinks::stderr_color_sink_mt>();
 			return std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
 		}
 	} // namespace Detail

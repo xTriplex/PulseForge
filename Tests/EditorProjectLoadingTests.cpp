@@ -79,8 +79,21 @@ namespace
 		PF_CHECK(Tests, DefaultOptions && !DefaultOptions->EnableDocumentHostImageAllocationFailureTest);
 		PF_CHECK(Tests, DefaultOptions && !DefaultOptions->ProjectOpenRenderTestFile);
 		PF_CHECK(Tests, DefaultOptions && !DefaultOptions->DiagnosticsCaptureSmokeOutput);
-
 		const std::string AbsoluteProjectPath = ProjectFile.string();
+		const std::array McpArguments = { std::string_view("--project"), std::string_view(AbsoluteProjectPath),
+			std::string_view("--mcp-stdio") };
+		const auto McpOptions = ParseEditorCommandLine(McpArguments, Root);
+		PF_CHECK(Tests, McpOptions && McpOptions->EnableMcpStdio && McpOptions->ProjectFile == ProjectFile);
+		const std::array McpWithoutProject = { std::string_view("--mcp-stdio") };
+		const auto McpWithoutProjectOptions = ParseEditorCommandLine(McpWithoutProject, Root);
+		PF_CHECK(Tests, !McpWithoutProjectOptions &&
+			McpWithoutProjectOptions.error().Code == EditorCommandLineErrorCode::MissingProjectPath);
+		const std::array DuplicateMcpArguments = { std::string_view("--project"), std::string_view(AbsoluteProjectPath),
+			std::string_view("--mcp-stdio"), std::string_view("--mcp-stdio") };
+		const auto DuplicateMcpOptions = ParseEditorCommandLine(DuplicateMcpArguments, Root);
+		PF_CHECK(Tests, !DuplicateMcpOptions &&
+			DuplicateMcpOptions.error().Code == EditorCommandLineErrorCode::DuplicateOption);
+
 #if defined(_DEBUG) || defined(PF_DEBUG)
 		const std::array RuntimePlayStopFixtureArguments = { std::string_view("--project"), std::string_view(AbsoluteProjectPath),
 			std::string_view("--editor-runtime-play-stop-test") };

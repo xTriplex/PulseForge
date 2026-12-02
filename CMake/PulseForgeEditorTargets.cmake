@@ -69,6 +69,10 @@ if(PULSEFORGE_BUILD_EDITOR)
 		PulseForgeEditor/Source/Private/EditorImGuiRenderer.cpp
 		PulseForgeEditor/Source/Private/EditorMainMenuPanel.cpp
 		PulseForgeEditor/Source/Private/EditorLayout.cpp
+		PulseForgeEditor/Source/Private/EditorMcpSceneTools.cpp
+		PulseForgeEditor/Source/Private/EditorMcpStdioServer.cpp
+		PulseForgeEditor/Source/Private/EditorMcpRuntimeUITools.cpp
+		PulseForgeEditor/Source/Private/EditorMcpWorkflowTools.cpp
 		PulseForgeEditor/Source/Private/EditorDockingPolicy.cpp
 		PulseForgeEditor/Source/Private/EditorStyle.cpp
 		PulseForgeEditor/Source/Private/EditorScriptAuthoringService.cpp

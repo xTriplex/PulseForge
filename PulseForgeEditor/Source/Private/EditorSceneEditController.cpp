@@ -17,6 +17,7 @@ namespace PulseForgeEditor
 	void EditorSceneEditController::Reset(const PulseForge::Scene* SceneValue)
 	{
 		m_History.Reset(SceneValue);
+		AdvanceRevision();
 	}
 
 	void EditorSceneEditController::UpdateDirty(const PulseForge::Scene* SceneValue)
@@ -73,6 +74,7 @@ namespace PulseForgeEditor
 		}
 
 		m_History.InspectorHistoryItem() = 0;
+		AdvanceRevision();
 		UpdateDirty(SceneValue);
 		return {};
 	}
@@ -81,6 +83,7 @@ namespace PulseForgeEditor
 		PulseForge::Scene* SceneValue, EditorSceneWorkspaceState& Workspace, const RestoreCallback& RestoreState)
 	{
 		std::expected<void, std::string> Result;
+		const bool HadActiveEdit = m_History.IsActive();
 		if (m_History.IsActive())
 		{
 			if (!SceneValue) Result = std::unexpected("The scene was closed before the active edit could be restored");
@@ -88,7 +91,11 @@ namespace PulseForgeEditor
 				Result = m_History.Cancel([this, SceneValue, &Workspace, &RestoreState](std::string_view State)
 					{ return RestoreState ? RestoreState(State) : Restore(State, *SceneValue, Workspace); });
 		}
-		if (Result) m_History.InspectorHistoryItem() = 0;
+		if (Result)
+		{
+			m_History.InspectorHistoryItem() = 0;
+			if (HadActiveEdit) AdvanceRevision();
+		}
 		UpdateDirty(SceneValue);
 		return Result;
 	}
@@ -101,6 +108,7 @@ namespace PulseForgeEditor
 		auto Result = m_History.Undo([this, SceneValue, &Workspace, &RestoreState](std::string_view State)
 			{ return RestoreState ? RestoreState(State) : Restore(State, *SceneValue, Workspace); });
 		if (!Result) return std::unexpected(Result.error());
+		if (*Result) AdvanceRevision();
 		UpdateDirty(SceneValue);
 		return *Result;
 	}
@@ -113,6 +121,7 @@ namespace PulseForgeEditor
 		auto Result = m_History.Redo([this, SceneValue, &Workspace, &RestoreState](std::string_view State)
 			{ return RestoreState ? RestoreState(State) : Restore(State, *SceneValue, Workspace); });
 		if (!Result) return std::unexpected(Result.error());
+		if (*Result) AdvanceRevision();
 		UpdateDirty(SceneValue);
 		return *Result;
 	}

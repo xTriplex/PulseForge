@@ -440,6 +440,7 @@ if(BUILD_TESTING)
 			Tests/EditorRuntimeUIDocumentEditorTests.cpp
 			Tests/EditorGraphDocumentEditorTests.cpp
 			Tests/EditorMaterialProjectTests.cpp
+			Tests/EditorMcpSceneToolsTests.cpp
 			Tests/EditorProjectLoadingTests.cpp
 			Tests/EditorAssetReferenceTests.cpp
 			Tests/ProjectRuntimeTests.cpp
@@ -470,6 +471,8 @@ if(BUILD_TESTING)
 		add_test(NAME PulseForge.Editor COMMAND PulseForgeEditorTests)
 		add_test(NAME PulseForge.EditorMaterialProject COMMAND PulseForgeEditorTests --material-project)
 		set_tests_properties(PulseForge.EditorMaterialProject PROPERTIES TIMEOUT 120)
+		add_test(NAME PulseForge.EditorMcpSceneTools COMMAND PulseForgeEditorTests --mcp-scene-tools)
+		set_tests_properties(PulseForge.EditorMcpSceneTools PROPERTIES TIMEOUT 120)
 		add_executable(PulseForgeEditorWorkspacePresentationTests
 			Tests/EditorWorkspacePresentationTestMain.cpp
 			Tests/EditorWorkspacePresentationTests.cpp
