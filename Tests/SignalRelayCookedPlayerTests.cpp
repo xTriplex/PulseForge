@@ -178,6 +178,37 @@ namespace
 			"SIGNAL RESTORED  -  FINAL SCORE 200  -  PRESS R");
 		PF_CHECK(Tests, SendKey(InputKey::R));
 		PF_CHECK(Tests, FindHudText("a7120000-0000-4000-8000-000000000042") == "POWER MODULES  0 / 2    SCORE 000");
+		PF_CHECK(Tests, FindHudText("a7120000-0000-4000-8000-000000000043") ==
+			"Restore both modules, then reach the red relay.");
+
+		constexpr uint32_t TimeoutFrameLimit = 10810;
+		uint32_t TimeoutFrames = 0;
+		for (; TimeoutFrames < TimeoutFrameLimit; ++TimeoutFrames)
+		{
+			if (!AdvanceFrame()) break;
+			if (FindHudText("a7120000-0000-4000-8000-000000000043").starts_with("TIME EXPIRED")) break;
+		}
+		PF_CHECK(Tests, TimeoutFrames < TimeoutFrameLimit);
+		PF_CHECK(Tests, FindHudText("a7120000-0000-4000-8000-000000000043") ==
+			"TIME EXPIRED  -  FINAL SCORE 000  -  PRESS R");
+		PF_CHECK(Tests, FindHudText("a7120000-0000-4000-8000-000000000042") == "POWER MODULES  0 / 2    SCORE 000");
+		PF_CHECK(Tests, AdvanceFrame());
+		PF_CHECK(Tests, FindHudText("a7120000-0000-4000-8000-000000000043") ==
+			"TIME EXPIRED  -  FINAL SCORE 000  -  PRESS R");
+
+		PF_CHECK(Tests, SendKey(InputKey::R));
+		PF_CHECK(Tests, FindHudText("a7120000-0000-4000-8000-000000000042") == "POWER MODULES  0 / 2    SCORE 000");
+		PF_CHECK(Tests, FindHudText("a7120000-0000-4000-8000-000000000043") ==
+			"Restore both modules, then reach the red relay.");
+		PF_CHECK(Tests, ModuleCount() == 2);
+		const auto RestartedPlayer = Session.GetActiveScene()->FindEntity(*PlayerID);
+		PF_CHECK(Tests, RestartedPlayer.has_value());
+		if (RestartedPlayer)
+		{
+			const auto RestartedPosition = RestartedPlayer->GetTransform();
+			PF_CHECK(Tests, RestartedPosition && std::abs(RestartedPosition->Translation.x + 3.0f) < 0.01f &&
+				std::abs(RestartedPosition->Translation.z) < 0.01f);
+		}
 		Session.Stop();
 	}
 }
