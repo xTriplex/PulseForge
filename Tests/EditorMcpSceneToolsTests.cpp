@@ -298,6 +298,35 @@ namespace
 	{
 		using namespace PulseForge;
 		using namespace PulseForgeEditor;
+		GameplayActionMap PulseableActions;
+		for (const ActionValueType Type : { ActionValueType::Digital, ActionValueType::Axis1D, ActionValueType::Axis2D })
+		{
+			GameplayActionDefinition Action;
+			Action.Id = "pulseable." + std::to_string(static_cast<uint8_t>(Type));
+			Action.Type = Type;
+			Action.Context = InputContext::Gameplay;
+			Action.Bindings.push_back(ActionBinding{ .Id = "keyboard", .Kind = ActionBindingKind::Button,
+				.Primary = { InputDevice::Keyboard, static_cast<uint16_t>(InputKey::D) }, .ScaleX = 1.0f });
+			PulseableActions.Actions.push_back(std::move(Action));
+		}
+		for (const ActionValueType Type : { ActionValueType::Digital, ActionValueType::Axis1D, ActionValueType::Axis2D })
+		{
+			const std::string ActionID = "pulseable." + std::to_string(static_cast<uint8_t>(Type));
+			auto Target = EditorMcpWorkflowTools::ResolveActionPulseTarget(PulseableActions, ActionID, "keyboard");
+			PF_CHECK(Tests, Target && Target->Action->Type == Type && Target->Binding->ScaleX == 1.0f);
+		}
+		PF_CHECK(Tests, !EditorMcpWorkflowTools::ResolveActionPulseTarget(PulseableActions, "missing", "keyboard"));
+		PF_CHECK(Tests, !EditorMcpWorkflowTools::ResolveActionPulseTarget(PulseableActions, "pulseable.2", "missing"));
+		auto NonGameplay = PulseableActions;
+		NonGameplay.Actions[2].Context = InputContext::RuntimeUI;
+		PF_CHECK(Tests, !EditorMcpWorkflowTools::ResolveActionPulseTarget(NonGameplay, "pulseable.2", "keyboard"));
+		auto InvalidBinding = PulseableActions;
+		InvalidBinding.Actions[2].Bindings[0].Kind = ActionBindingKind::Axis;
+		PF_CHECK(Tests, !EditorMcpWorkflowTools::ResolveActionPulseTarget(InvalidBinding, "pulseable.2", "keyboard"));
+		auto ModifiedBinding = PulseableActions;
+		ModifiedBinding.Actions[2].Bindings[0].ModifierCount = 1;
+		PF_CHECK(Tests, !EditorMcpWorkflowTools::ResolveActionPulseTarget(ModifiedBinding, "pulseable.2", "keyboard"));
+
 		auto ProjectID = UUID::Generate();
 		auto SceneID = AssetID::Generate();
 		PF_CHECK(Tests, ProjectID.has_value() && SceneID.has_value());
@@ -443,10 +472,12 @@ namespace
 			std::ofstream Script(PlayScriptPath, std::ios::binary | std::ios::trunc);
 			constexpr std::string_view Source =
 				"function OnUpdate()\n"
+				"  local x, y, z = entity:get_translation()\n"
 				"  if input.was_action_pressed('mcp.step') then\n"
-				"    local x, y, z = entity:get_translation()\n"
-				"    assert(entity:set_translation(x + 1, y, z))\n"
+				"    x = x + 1\n"
 				"  end\n"
+				"  local moveX, moveY = input.get_vector('mcp.move')\n"
+				"  assert(entity:set_translation(x + moveX, y, z + moveY))\n"
 				"end\n";
 			if (!Script) return 26;
 			Script.write(Source.data(), static_cast<std::streamsize>(Source.size()));
@@ -464,6 +495,13 @@ namespace
 		StepAction.Bindings.push_back(ActionBinding{ .Id = "space",
 			.Kind = ActionBindingKind::Button, .Primary = { InputDevice::Keyboard, static_cast<uint16_t>(InputKey::Space) } });
 		PlayActionMap.Actions.push_back(std::move(StepAction));
+		GameplayActionDefinition MoveAction;
+		MoveAction.Id = "mcp.move";
+		MoveAction.Type = ActionValueType::Axis2D;
+		MoveAction.Context = InputContext::Gameplay;
+		MoveAction.Bindings.push_back(ActionBinding{ .Id = "right", .Kind = ActionBindingKind::Button,
+			.Primary = { InputDevice::Keyboard, static_cast<uint16_t>(InputKey::D) }, .ScaleX = 1.0f });
+		PlayActionMap.Actions.push_back(std::move(MoveAction));
 		if (!GameplayInput.SetActionMap(std::move(PlayActionMap))) return 29;
 		InputRoutingState PlayInputRouting;
 		PlayInputRouting.FocusedWindow = 99;
@@ -562,15 +600,11 @@ namespace
 			-> std::expected<std::string, std::string>
 		{
 			if (!PlayRuntime || !PlayScene) return std::unexpected("Start Play before sending a game action.");
-			const auto Action = std::find_if(GameplayInput.GetActionMap().Actions.begin(), GameplayInput.GetActionMap().Actions.end(),
-				[ActionID](const GameplayActionDefinition& Candidate) { return Candidate.Id == ActionID; });
-			if (Action == GameplayInput.GetActionMap().Actions.end()) return std::unexpected("Unknown MCP Play action.");
-			const auto Binding = std::find_if(Action->Bindings.begin(), Action->Bindings.end(),
-				[BindingID](const ActionBinding& Candidate) { return Candidate.Id == BindingID; });
-			if (Binding == Action->Bindings.end() || Binding->Kind != ActionBindingKind::Button ||
-				Binding->Primary.Device != InputDevice::Keyboard)
-				return std::unexpected("The MCP Play fixture requires a keyboard Button binding.");
-			if (!GameplayInput.QueueEvent({ .Kind = InputEventKind::Pressed, .Control = Binding->Primary, .Window = 99 }))
+			auto Target = EditorMcpWorkflowTools::ResolveActionPulseTarget(GameplayInput.GetActionMap(), ActionID, BindingID);
+			if (!Target) return std::unexpected(Target.error());
+			const auto& Action = *Target->Action;
+			const auto& Binding = *Target->Binding;
+			if (!GameplayInput.QueueEvent({ .Kind = InputEventKind::Pressed, .Control = Binding.Primary, .Window = 99 }))
 				return std::unexpected("Could not queue MCP Play action press.");
 			for (size_t Frame = 0; Frame < Frames; ++Frame)
 			{
@@ -578,12 +612,12 @@ namespace
 				auto Advanced = PlayRuntime->Advance(*PlayScene, Timestep(1.0 / 60.0));
 				if (!Advanced) return std::unexpected(Advanced.error().Message);
 			}
-			if (!GameplayInput.QueueEvent({ .Kind = InputEventKind::Released, .Control = Binding->Primary, .Window = 99 }))
+			if (!GameplayInput.QueueEvent({ .Kind = InputEventKind::Released, .Control = Binding.Primary, .Window = 99 }))
 				return std::unexpected("Could not queue MCP Play action release.");
 			GameplayInput.PublishFrame(PlayInputRouting);
 			auto Released = PlayRuntime->Advance(*PlayScene, Timestep(1.0 / 60.0));
 			if (!Released) return std::unexpected(Released.error().Message);
-			return Json({ { "queued", true }, { "actionId", ActionID }, { "bindingId", BindingID }, { "frames", Frames } }).dump();
+			return Json({ { "queued", true }, { "actionId", Action.Id }, { "bindingId", Binding.Id }, { "frames", Frames } }).dump();
 		};
 		auto Tools = EditorMcpSceneTools::GetDefinitions();
 		for (auto& Definition : EditorMcpWorkflowTools::GetDefinitions()) Tools.push_back(std::move(Definition));
@@ -803,6 +837,17 @@ namespace
 		PF_CHECK(Tests, PlayAfterAction && (*PlayAfterAction)["result"]["structuredContent"]["running"] == true &&
 			(*PlayAfterAction)["result"]["structuredContent"]["translation"][0] == 1.0 &&
 			(*PlayAfterAction)["result"]["structuredContent"]["scriptDiagnostics"] == 0);
+		auto MoveAction = Exchange({ { "jsonrpc", "2.0" }, { "id", 22 }, { "method", "tools/call" },
+			{ "params", MetaParams({ { "name", "play.send_action" }, { "arguments", {
+				{ "actionId", "mcp.move" }, { "bindingId", "right" }, { "frames", 3 } } } }) } });
+		PF_CHECK(Tests, MoveAction && (*MoveAction)["result"]["isError"] == false &&
+			(*MoveAction)["result"]["structuredContent"]["queued"] == true);
+		auto PlayAfterMove = Exchange({ { "jsonrpc", "2.0" }, { "id", 23 }, { "method", "tools/call" },
+			{ "params", MetaParams({ { "name", "play.inspect" }, { "arguments", Json::object() } }) } });
+		PF_CHECK(Tests, PlayAfterMove && (*PlayAfterMove)["result"]["structuredContent"]["running"] == true &&
+			(*PlayAfterMove)["result"]["structuredContent"]["translation"][0] == 4.0 &&
+			(*PlayAfterMove)["result"]["structuredContent"]["translation"][2] == 0.0 &&
+			(*PlayAfterMove)["result"]["structuredContent"]["scriptDiagnostics"] == 0);
 		auto StopPlay = Exchange({ { "jsonrpc", "2.0" }, { "id", 19 }, { "method", "tools/call" },
 			{ "params", MetaParams({ { "name", "play.stop" }, { "arguments", Json::object() } }) } });
 		PF_CHECK(Tests, StopPlay && (*StopPlay)["result"]["isError"] == false &&

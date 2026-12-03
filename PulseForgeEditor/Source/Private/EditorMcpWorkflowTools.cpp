@@ -217,7 +217,7 @@ namespace PulseForgeEditor
 				R"({"type":"object","properties":{},"additionalProperties":false})" },
 			{ "play.inspect", "Inspect Play", "Read bounded runtime state, action values and Lua/Blueprint diagnostics.",
 				R"({"type":"object","properties":{},"additionalProperties":false})" },
-			{ "play.send_action", "Send named game action", "Pulse one mapped keyboard Button action for a bounded number of Editor frames.",
+			{ "play.send_action", "Send named game action", "Pulse one mapped keyboard Button binding for a bounded number of Editor frames.",
 				R"({"type":"object","properties":{"actionId":{"type":"string"},"bindingId":{"type":"string"},"frames":{"type":"integer","minimum":1,"maximum":600}},"required":["actionId","bindingId","frames"],"additionalProperties":false})" },
 			{ "ui.open", "Open Runtime UI document", "Open a managed Runtime UI asset through the registered document editor.",
 				R"({"type":"object","properties":{"assetId":{"type":"string"}},"required":["assetId"],"additionalProperties":false})" },
@@ -250,6 +250,32 @@ namespace PulseForgeEditor
 			{ "build.export.cancel", "Cancel Build Export", "Request cancellation at the export service's supported boundary.",
 				R"({"type":"object","properties":{},"additionalProperties":false})" }
 		};
+	}
+
+	std::expected<EditorMcpActionPulseTarget, std::string> EditorMcpWorkflowTools::ResolveActionPulseTarget(
+		const PulseForge::GameplayActionMap& ActionMap, std::string_view ActionID, std::string_view BindingID)
+	{
+		const auto Action = std::find_if(ActionMap.Actions.begin(), ActionMap.Actions.end(),
+			[ActionID](const PulseForge::GameplayActionDefinition& Candidate) { return Candidate.Id == ActionID; });
+		if (Action == ActionMap.Actions.end()) return std::unexpected("Unknown Gameplay action.");
+		if (Action->Context != PulseForge::InputContext::Gameplay)
+			return std::unexpected("The requested action is not in the Gameplay context.");
+		switch (Action->Type)
+		{
+		case PulseForge::ActionValueType::Digital:
+		case PulseForge::ActionValueType::Axis1D:
+		case PulseForge::ActionValueType::Axis2D:
+			break;
+		default:
+			return std::unexpected("The requested Gameplay action type is unsupported.");
+		}
+		const auto Binding = std::find_if(Action->Bindings.begin(), Action->Bindings.end(),
+			[BindingID](const PulseForge::ActionBinding& Candidate) { return Candidate.Id == BindingID; });
+		if (Binding == Action->Bindings.end()) return std::unexpected("Unknown binding for the requested Gameplay action.");
+		if (Binding->Kind != PulseForge::ActionBindingKind::Button ||
+			Binding->Primary.Device != PulseForge::InputDevice::Keyboard || Binding->ModifierCount != 0)
+			return std::unexpected("The requested binding must be a modifier-free keyboard Button binding.");
+		return EditorMcpActionPulseTarget{ .Action = &*Action, .Binding = &*Binding };
 	}
 
 	bool EditorMcpWorkflowTools::Owns(std::string_view ToolName) noexcept

@@ -2,6 +2,7 @@
 
 #include "Editor/EditorBuildProfileController.h"
 #include "Editor/EditorMcpStdioServer.h"
+#include "Input/GameplayInput.h"
 
 #include <expected>
 #include <filesystem>
@@ -11,6 +12,12 @@
 
 namespace PulseForgeEditor
 {
+	struct EditorMcpActionPulseTarget final
+	{
+		const PulseForge::GameplayActionDefinition* Action = nullptr;
+		const PulseForge::ActionBinding* Binding = nullptr;
+	};
+
 	struct EditorMcpWorkflowToolContext final
 	{
 		bool RuntimeActive = false;
@@ -31,6 +38,8 @@ namespace PulseForgeEditor
 	public:
 		[[nodiscard]] static std::vector<EditorMcpToolDefinition> GetDefinitions();
 		[[nodiscard]] static bool Owns(std::string_view ToolName) noexcept;
+		[[nodiscard]] static std::expected<EditorMcpActionPulseTarget, std::string> ResolveActionPulseTarget(
+			const PulseForge::GameplayActionMap& ActionMap, std::string_view ActionID, std::string_view BindingID);
 		[[nodiscard]] static std::expected<std::string, std::string> Handle(
 			const EditorMcpWorkflowToolContext& Context, std::string_view ToolName, std::string_view ArgumentsJson);
 	};

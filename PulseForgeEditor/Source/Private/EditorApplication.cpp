@@ -2105,27 +2105,21 @@ namespace
 			if (!m_SceneRuntime || !m_RuntimeScene) return std::unexpected("Play is not active.");
 			if (m_McpActionPulse) return std::unexpected("Another MCP gameplay action is still being delivered.");
 			auto& GameplayInput = PulseForge::Application::Get().GetGameplayInput();
-			const auto& ActionMap = GameplayInput.GetActionMap();
-			const auto Action = std::find_if(ActionMap.Actions.begin(), ActionMap.Actions.end(),
-				[ActionID](const PulseForge::GameplayActionDefinition& Candidate) { return Candidate.Id == ActionID; });
-			if (Action == ActionMap.Actions.end() || Action->Context != PulseForge::InputContext::Gameplay ||
-				Action->Type != PulseForge::ActionValueType::Digital)
-				return std::unexpected("The requested action is not a mapped Digital action in the Gameplay context.");
-			const auto Binding = std::find_if(Action->Bindings.begin(), Action->Bindings.end(),
-				[BindingID](const PulseForge::ActionBinding& Candidate) { return Candidate.Id == BindingID; });
-			if (Binding == Action->Bindings.end() || Binding->Kind != PulseForge::ActionBindingKind::Button ||
-				Binding->Primary.Device != PulseForge::InputDevice::Keyboard || Binding->ModifierCount != 0)
-				return std::unexpected("The requested binding must be a modifier-free keyboard Button in the action map.");
+			auto Target = PulseForgeEditor::EditorMcpWorkflowTools::ResolveActionPulseTarget(
+				GameplayInput.GetActionMap(), ActionID, BindingID);
+			if (!Target) return std::unexpected(Target.error());
+			const PulseForge::GameplayActionDefinition& Action = *Target->Action;
+			const PulseForge::ActionBinding& Binding = *Target->Binding;
 			ImGuiViewport* Owner = ResolveSceneViewportOwner();
 			GLFWwindow* Window = Owner ? static_cast<GLFWwindow*>(Owner->PlatformHandle) : nullptr;
 			const uint64_t InputWindow = Owner && Window ? m_ViewportScrollInput.GetInputWindowID(Owner->ID, Window) : 0;
 			if (InputWindow == 0) return std::unexpected("The active Scene Viewport has no input window for gameplay routing.");
 			const PulseForge::InputEvent Press{ .Kind = PulseForge::InputEventKind::Pressed,
-				.Control = Binding->Primary, .Window = InputWindow };
+				.Control = Binding.Primary, .Window = InputWindow };
 			if (!GameplayInput.QueueEvent(Press)) return std::unexpected("The gameplay input queue rejected the named action.");
-			m_McpActionPulse = McpActionPulse{ .Control = Binding->Primary, .Window = InputWindow,
+			m_McpActionPulse = McpActionPulse{ .Control = Binding.Primary, .Window = InputWindow,
 				.SessionGeneration = m_RuntimeUISessionGeneration, .FramesRemaining = Frames };
-			return EditorJson({ { "queued", true }, { "actionId", Action->Id }, { "bindingId", Binding->Id },
+			return EditorJson({ { "queued", true }, { "actionId", Action.Id }, { "bindingId", Binding.Id },
 				{ "frames", Frames }, { "inputWindow", InputWindow } }).dump();
 		}
 
