@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <nlohmann/json.hpp>
 #include <thread>
 #include <vector>
 #endif
@@ -389,10 +390,19 @@ void RunSignalRelayMultiplayerTests(TestRunner& Tests)
 	if (!Error)
 	{
 		const auto ManifestPath = MismatchRoot / CookedAssetCatalog::ManifestFileName;
-		std::ofstream Manifest(ManifestPath, std::ios::binary | std::ios::app);
-		Manifest << '\n';
-		Manifest.close();
-		PF_CHECK(Tests, !Manifest.fail());
+		nlohmann::json Manifest;
+		{
+			std::ifstream Input(ManifestPath, std::ios::binary);
+			Manifest = nlohmann::json::parse(Input, nullptr, false);
+		}
+		PF_CHECK(Tests, Manifest.is_object());
+		if (!Manifest.is_object()) return;
+		Manifest["audioMixDefaults"]["master"] = 0.5;
+		{
+			std::ofstream Output(ManifestPath, std::ios::binary | std::ios::trunc);
+			Output << Manifest.dump(2) << '\n';
+			PF_CHECK(Tests, Output.good());
+		}
 		auto MismatchedProvider = CookedContentProvider::Open(MismatchRoot, Request.Compatibility);
 		PF_CHECK(Tests, MismatchedProvider.has_value());
 		if (MismatchedProvider)
@@ -412,6 +422,71 @@ void RunSignalRelayMultiplayerTests(TestRunner& Tests)
 				}
 				PF_CHECK(Tests, !MismatchedClient->GetRejection().empty());
 				PF_CHECK(Tests, MismatchedClient->GetRejection().find("does not match") != std::string::npos);
+				PF_CHECK(Tests, Server->GetConnectedPlayers() == 2);
+			}
+		}
+	}
+
+	// A Windows client has a different local platform tag and generation-prefixed payload paths,
+	// but its verified products and gameplay settings can match this Linux server exactly.
+	const auto CrossPlatformRoot = Root / "CrossPlatformContent";
+	Error.clear();
+	std::filesystem::copy(Request.OutputRoot, CrossPlatformRoot, std::filesystem::copy_options::recursive, Error);
+	PF_CHECK(Tests, !Error);
+	if (!Error)
+	{
+		const auto ManifestPath = CrossPlatformRoot / CookedAssetCatalog::ManifestFileName;
+		nlohmann::json Manifest;
+		{
+			std::ifstream Input(ManifestPath, std::ios::binary);
+			Manifest = nlohmann::json::parse(Input, nullptr, false);
+		}
+		PF_CHECK(Tests, Manifest.is_object());
+		if (!Manifest.is_object()) return;
+		Manifest["targetPlatform"] = "Windows";
+		const auto RelocatedProducts = CrossPlatformRoot / "alternate-generation";
+		std::filesystem::create_directories(RelocatedProducts, Error);
+		PF_CHECK(Tests, !Error);
+		if (Error) return;
+		for (nlohmann::json& Entry : Manifest["entries"])
+		{
+			const auto Original = CrossPlatformRoot / Entry["payload"].get<std::string>();
+			const auto Relocated = RelocatedProducts / Original.filename();
+			std::filesystem::copy_file(Original, Relocated, Error);
+			PF_CHECK(Tests, !Error);
+			if (Error) return;
+			Entry["payload"] = (std::filesystem::path("alternate-generation") / Original.filename()).generic_string();
+		}
+		{
+			std::ofstream Output(ManifestPath, std::ios::binary | std::ios::trunc);
+			Output << Manifest.dump(2) << '\n';
+			PF_CHECK(Tests, Output.good());
+		}
+		CookedAssetCompatibility WindowsCompatibility = Request.Compatibility;
+		WindowsCompatibility.TargetPlatform = "Windows";
+		auto WindowsProvider = CookedContentProvider::Open(CrossPlatformRoot, WindowsCompatibility);
+		PF_CHECK(Tests, WindowsProvider.has_value());
+		if (WindowsProvider)
+		{
+			auto WindowsClientResult = SignalRelayNetworkClient::Connect("127.0.0.1", Server->GetPort(), *WindowsProvider);
+			PF_CHECK(Tests, WindowsClientResult.has_value());
+			if (WindowsClientResult)
+			{
+				auto WindowsClient = std::move(*WindowsClientResult);
+				for (uint32_t Attempt = 0; Attempt < 2000 && !WindowsClient->IsReady() &&
+					WindowsClient->GetRejection().empty(); ++Attempt)
+				{
+					WindowsClient->Poll();
+					PF_CHECK(Tests, Server->Advance(Timestep(1.0 / 60.0)).has_value());
+					WindowsClient->Poll();
+					if (!WindowsClient->IsReady() && WindowsClient->GetRejection().empty())
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				PF_CHECK(Tests, WindowsClient->IsReady());
+				PF_CHECK(Tests, WindowsClient->GetRejection().empty());
+				WindowsClient->Disconnect();
+				for (uint32_t Attempt = 0; Attempt < 50 && Server->GetConnectedPlayers() != 2; ++Attempt)
+					PF_CHECK(Tests, Server->Advance(Timestep(1.0 / 60.0)).has_value());
 				PF_CHECK(Tests, Server->GetConnectedPlayers() == 2);
 			}
 		}

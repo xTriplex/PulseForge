@@ -29,7 +29,7 @@ namespace PulseForgeGame
 		using Json = nlohmann::json;
 		using namespace PulseForge;
 
-		constexpr uint32_t ProtocolVersion = 1;
+		constexpr uint32_t ProtocolVersion = 2;
 		constexpr size_t MaximumMessageBytes = 64 * 1024;
 		constexpr size_t MaximumNetworkEventsPerUpdate = 128;
 		constexpr size_t MaximumInputPacketsPerPeerPerUpdate = 4;
@@ -83,29 +83,50 @@ namespace PulseForgeGame
 			return true;
 		}
 
-		std::expected<std::string, SignalRelayNetworkError> GetManifestIdentity(const CookedContentProvider& Content)
+		std::expected<std::string, SignalRelayNetworkError> GetContentIdentity(const CookedContentProvider& Content)
 		{
 			const std::filesystem::path ManifestPath = Content.GetContentRoot() / CookedAssetCatalog::ManifestFileName;
 			std::ifstream Input(ManifestPath, std::ios::binary);
 			if (!Input) return std::unexpected(Error("Could not read the cooked manifest for the multiplayer content handshake"));
 			auto Bytes = Detail::ReadBoundedInput(Input, CookedAssetCatalog::MaximumManifestBytes);
 			if (!Bytes) return std::unexpected(Error("Cooked manifest exceeded its size limit during the multiplayer handshake"));
-			const auto RawBytes = std::as_bytes(std::span(Bytes->data(), Bytes->size()));
+			Json Manifest;
+			try { Manifest = Json::parse(*Bytes); }
+			catch (const Json::exception&)
+			{
+				return std::unexpected(Error("Could not decode the cooked manifest for the multiplayer content handshake"));
+			}
+			if (!Manifest.is_object() || !Manifest.contains("entries") || !Manifest["entries"].is_array())
+				return std::unexpected(Error("Cooked manifest has no product entries for the multiplayer content handshake"));
+			// The catalog has already validated this manifest and its local payload paths.
+			// A different platform changes only the target tag and generation-prefixed payload paths;
+			// the product identities, digests, and gameplay metadata must still agree exactly.
+			Manifest.erase("targetPlatform");
+			for (Json& Entry : Manifest["entries"])
+			{
+				if (!Entry.is_object() || !Entry.contains("digest") || !Entry["digest"].is_string())
+					return std::unexpected(Error("Cooked manifest has an invalid product identity"));
+				Entry.erase("payload");
+			}
+			auto& Entries = Manifest["entries"];
+			std::sort(Entries.begin(), Entries.end(), [](const Json& Left, const Json& Right)
+				{ return Left.dump() < Right.dump(); });
+			const std::string Canonical = Manifest.dump();
+			const auto RawBytes = std::as_bytes(std::span(Canonical.data(), Canonical.size()));
 			const CookedAssetDigest Digest = CookedAssetCatalog::ComputePayloadDigest(RawBytes);
 			if (Digest.Algorithm.empty() || Digest.Value.empty())
-				return std::unexpected(Error("Could not fingerprint the cooked manifest for the multiplayer handshake"));
+				return std::unexpected(Error("Could not fingerprint cooked content for the multiplayer handshake"));
 			return Digest.Algorithm + ":" + Digest.Value;
 		}
 
 		std::expected<Json, SignalRelayNetworkError> BuildIdentity(const CookedContentProvider& Content)
 		{
-			auto Manifest = GetManifestIdentity(Content);
-			if (!Manifest) return std::unexpected(Manifest.error());
+			auto ContentIdentity = GetContentIdentity(Content);
+			if (!ContentIdentity) return std::unexpected(ContentIdentity.error());
 			const CookedAssetCompatibility& Compatibility = Content.GetCompatibility();
 			return Json{
 				{ "projectId", Content.GetProjectID().ToString() },
-				{ "manifest", *Manifest },
-				{ "platform", Compatibility.TargetPlatform },
+				{ "content", *ContentIdentity },
 				{ "renderer", Compatibility.RendererBackend },
 				{ "runtimeAbi", Compatibility.RuntimeABI },
 				{ "configuration", GetCookedBuildConfigurationName(Compatibility.Configuration) }
@@ -336,13 +357,13 @@ namespace PulseForgeGame
 
 		void HandleHello(ENetPeer* Peer, const Json& Message)
 		{
-			if (!HasExactFields(Message, { "protocol", "type", "projectId", "manifest", "platform", "renderer", "runtimeAbi", "configuration" }) ||
+			if (!HasExactFields(Message, { "protocol", "type", "projectId", "content", "renderer", "runtimeAbi", "configuration" }) ||
 				Message["type"] != "hello" || Peers.contains(Peer))
 			{
 				Reject(Peer, "Malformed or repeated handshake");
 				return;
 			}
-			for (const std::string_view Field : { "projectId", "manifest", "platform", "renderer", "runtimeAbi", "configuration" })
+			for (const std::string_view Field : { "projectId", "content", "renderer", "runtimeAbi", "configuration" })
 				if (!Message[Field].is_string() || Message[Field].get_ref<const std::string&>().size() > 128)
 				{
 					Reject(Peer, "Invalid cooked content identity");
@@ -354,7 +375,7 @@ namespace PulseForgeGame
 				Reject(Peer, Identity.error().Message);
 				return;
 			}
-			for (const std::string_view Field : { "projectId", "manifest", "platform", "renderer", "runtimeAbi", "configuration" })
+			for (const std::string_view Field : { "projectId", "content", "renderer", "runtimeAbi", "configuration" })
 				if (Message[Field] != (*Identity)[Field])
 				{
 					Reject(Peer, "Cooked project or content build does not match the authoritative server");
