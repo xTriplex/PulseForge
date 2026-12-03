@@ -15,8 +15,15 @@ namespace PulseForgeGame
 {
 	struct PlayerLaunchConfiguration
 	{
+		struct NetworkServerEndpoint final
+		{
+			std::string Host;
+			uint16_t Port = 0;
+		};
+
 		std::filesystem::path ProjectFile;
 		std::filesystem::path CookedContentRoot;
+		std::optional<NetworkServerEndpoint> NetworkServer;
 		std::optional<PulseForge::AssetID> StartupScene;
 		std::optional<uint32_t> WindowWidth;
 		std::optional<uint32_t> WindowHeight;
@@ -36,7 +43,9 @@ namespace PulseForgeGame
 		InvalidCookedContentPath,
 		InvalidStartupScene,
 		InvalidRenderer,
-		InvalidWindowSize
+		InvalidWindowSize,
+		InvalidNetworkEndpoint,
+		NetworkRequiresCookedContent
 	};
 
 	struct PlayerLaunchConfigurationError

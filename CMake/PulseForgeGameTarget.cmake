@@ -1,3 +1,5 @@
+include("${CMAKE_CURRENT_LIST_DIR}/PulseForgeRuntimeTargetClosure.cmake")
+
 add_executable(PulseForgeGame
 	PulseForgeGame/Source/Private/Client/PulseForgeGame.cpp
 	PulseForgeGame/Source/Private/Client/PlayerLaunchConfiguration.cpp
@@ -33,9 +35,40 @@ target_compile_definitions(PulseForgeCookedGame PRIVATE
 	${PULSEFORGE_PLATFORM_COMPILE_DEFINITION} PF_COOKED_RUNTIME_ONLY "PF_SAMPLE_SHADER_DIRECTORY=\"Shaders\""
 	"PF_BUILD_CONFIGURATION=\"$<CONFIG>\"")
 target_link_libraries(PulseForgeCookedGame PRIVATE PulseForgeApplication PulseForgeCookedRuntime
-	PulseForgeCookedSceneRenderer PulseForgeCookedRuntimeProvider)
+	PulseForgeCookedSceneRenderer PulseForgeCookedRuntimeProvider PulseForgeSignalRelayNetwork)
 
-include("${CMAKE_CURRENT_LIST_DIR}/PulseForgeRuntimeTargetClosure.cmake")
+# Signal Relay owns a small game-specific protocol over the cooked runtime. ENet stays behind this target and
+# does not add networking dependencies to engine or cooked gameplay libraries.
+add_subdirectory(PulseForge/Vendor/enet "${CMAKE_CURRENT_BINARY_DIR}/Vendor/enet" EXCLUDE_FROM_ALL)
+target_include_directories(enet PUBLIC PulseForge/Vendor/enet/include)
+add_library(PulseForgeSignalRelayNetwork STATIC
+	PulseForgeGame/Source/Private/Network/SignalRelayNetwork.cpp)
+target_include_directories(PulseForgeSignalRelayNetwork
+	PUBLIC PulseForgeGame/Source/Public PulseForge/Source/Public
+	PRIVATE PulseForge/Vendor/json/include)
+target_link_libraries(PulseForgeSignalRelayNetwork
+	PUBLIC PulseForgeCookedRuntimeProvider
+	PRIVATE PulseForgeCookedRuntime enet)
+set_property(TARGET PulseForgeSignalRelayNetwork PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
+
+if(PULSEFORGE_PLATFORM_LINUX)
+	add_executable(PulseForgeDedicatedServer PulseForgeGame/Source/Private/Server/DedicatedServerMain.cpp)
+	target_compile_definitions(PulseForgeDedicatedServer PRIVATE PF_COOKED_RUNTIME_ONLY "PF_BUILD_CONFIGURATION=\"$<CONFIG>\"")
+	target_link_libraries(PulseForgeDedicatedServer PRIVATE PulseForgeSignalRelayNetwork)
+	set_property(TARGET PulseForgeDedicatedServer PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
+	add_executable(PulseForgeSignalRelayNetworkProcessClient Tests/SignalRelayNetworkProcessClient.cpp)
+	target_include_directories(PulseForgeSignalRelayNetworkProcessClient PRIVATE PulseForgeGame/Source/Public)
+	target_compile_definitions(PulseForgeSignalRelayNetworkProcessClient PRIVATE
+		PF_COOKED_RUNTIME_ONLY "PF_BUILD_CONFIGURATION=\"$<CONFIG>\"")
+	target_link_libraries(PulseForgeSignalRelayNetworkProcessClient PRIVATE PulseForgeSignalRelayNetwork)
+	set_property(TARGET PulseForgeSignalRelayNetworkProcessClient PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
+	foreach(ForbiddenTarget IN ITEMS PulseForge PulseForgeApplication PulseForgeWindow PulseForgeRenderer
+			PulseForgeSceneRenderer PulseForgeCookedSceneRenderer PulseForgeImGui PulseForgeEditorUI)
+		if(TARGET ${ForbiddenTarget})
+			pulseforge_assert_no_runtime_target_dependency(PulseForgeDedicatedServer "${ForbiddenTarget}")
+		endif()
+	endforeach()
+endif()
 
 if(PULSEFORGE_PLATFORM_LINUX)
 	add_executable(PulseForgeHeadlessHost PulseForgeGame/Source/Private/Server/HeadlessHost.cpp)

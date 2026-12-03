@@ -436,6 +436,18 @@ namespace PulseForge
 		return {};
 	}
 
+	std::expected<void, PlayerSessionError> PlayerSession::RefreshRuntimeUIPresentation(RuntimeUIViewport Viewport)
+	{
+		if (!m_Runtime)
+			return std::unexpected(MakeError(PlayerSessionErrorCode::NotStarted,
+				"Refreshing Runtime UI presentation requires a running player session"));
+		auto Refreshed = m_Runtime->RefreshRuntimeUIPresentation(Viewport);
+		if (!Refreshed)
+			return std::unexpected(MakeError(PlayerSessionErrorCode::RuntimeOperationFailed,
+				"Could not refresh Player Runtime UI presentation: " + Refreshed.error().Message));
+		return {};
+	}
+
 	std::expected<void, PlayerSessionError> PlayerSession::Pause()
 	{
 		if (!IsRunning()) return std::unexpected(MakeError(PlayerSessionErrorCode::NotStarted, "Player session is not running"));

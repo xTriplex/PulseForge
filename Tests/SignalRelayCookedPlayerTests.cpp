@@ -2,6 +2,9 @@
 #include "Assets/AssetDependencyCatalog.h"
 #include "Assets/Project.h"
 #include "Input/GameplayInput.h"
+#if defined(PULSEFORGE_SIGNAL_RELAY_MULTIPLAYER_TEST)
+#include "Network/SignalRelayNetwork.h"
+#endif
 #include "Runtime/CookedContentProvider.h"
 #include "Runtime/PlayerSession.h"
 #include "TestEngineSupport.h"
@@ -9,6 +12,14 @@
 #include <cmath>
 #include <filesystem>
 #include <string>
+#if defined(PULSEFORGE_SIGNAL_RELAY_MULTIPLAYER_TEST)
+#include <array>
+#include <algorithm>
+#include <chrono>
+#include <fstream>
+#include <thread>
+#include <vector>
+#endif
 
 namespace
 {
@@ -168,3 +179,333 @@ void RunSignalRelayCookedPlayerTests(TestRunner& Tests)
 {
 	TestSignalRelayCookedRound(Tests);
 }
+
+#if defined(PULSEFORGE_SIGNAL_RELAY_MULTIPLAYER_TEST)
+void RunSignalRelayMultiplayerTests(TestRunner& Tests)
+{
+	using namespace PulseForge;
+	using namespace PulseForgeGame;
+	const auto Identifier = UUID::Generate();
+	PF_CHECK(Tests, Identifier.has_value());
+	if (!Identifier) return;
+	std::error_code Error;
+	const auto TemporaryRoot = std::filesystem::canonical(std::filesystem::temp_directory_path(Error), Error);
+	PF_CHECK(Tests, !Error);
+	if (Error) return;
+	const auto Root = TemporaryRoot / ("PulseForge Signal Relay Multiplayer " + Identifier->ToString());
+	struct Cleanup final
+	{
+		std::filesystem::path Path;
+		~Cleanup() { std::error_code Error; std::filesystem::remove_all(Path, Error); }
+	} CleanupRoot{ Root };
+	const auto FixtureProjectRoot = Root / "SourceProject";
+	std::filesystem::create_directories(Root, Error);
+	PF_CHECK(Tests, !Error);
+	if (Error) return;
+	std::filesystem::copy(std::filesystem::path(PULSEFORGE_TEST_SOURCE_DIR) / "Samples" / "SignalRelay",
+		FixtureProjectRoot, std::filesystem::copy_options::recursive, Error);
+	PF_CHECK(Tests, !Error);
+	if (Error) return;
+	auto ProjectValue = Project::Open(FixtureProjectRoot / "SignalRelay.pfproj");
+	PF_CHECK(Tests, ProjectValue.has_value());
+	if (!ProjectValue) return;
+	const auto StartupScene = ProjectValue->GetDescription().StartScene;
+	PF_CHECK(Tests, StartupScene.has_value());
+	if (!StartupScene) return;
+	auto Snapshot = AssetDependencyCatalogBuilder::Build(
+		ProjectValue->GetRootPath(), ProjectValue->GetDescription().ID, 1);
+	PF_CHECK(Tests, Snapshot.has_value());
+	if (!Snapshot) return;
+	AssetCookRequest Request;
+	Request.SourceSnapshot = *Snapshot;
+	Request.SourceProjectFile = ProjectValue->GetFilePath();
+	Request.StartupScene = *StartupScene;
+	Request.DynamicRoots = { AssetID(0xa710000000004000ull, 0x8000000000000021ull) };
+	Request.Compatibility = {
+#if defined(_WIN32)
+		"Windows",
+#elif defined(__APPLE__)
+		"macOS",
+#else
+		"Linux",
+#endif
+		"Vulkan", std::string(CookedRuntimeABIIdentifier), CookedBuildConfiguration::Debug };
+	Request.OutputRoot = Root / "Content";
+	const auto Cooked = AssetCookService::Cook(Request);
+	PF_CHECK(Tests, Cooked.has_value());
+	if (!Cooked) return;
+	auto Provider = CookedContentProvider::Open(Request.OutputRoot, Request.Compatibility);
+	PF_CHECK(Tests, Provider.has_value());
+	if (!Provider) return;
+	GameplayInputService PresentationInput;
+	SceneRuntimeDesc PresentationDescription;
+	PresentationDescription.Audio.OutputBackend = AudioOutputBackend::Null;
+	SceneRuntimeServices PresentationServices{ .GameplayInput = &PresentationInput };
+	PlayerSession PresentationSession(*Provider, PresentationDescription, PresentationServices);
+	const auto PresentationStarted = PresentationSession.Start();
+	PF_CHECK(Tests, PresentationStarted.has_value());
+	if (!PresentationStarted) return;
+	std::vector<std::pair<UUID, std::array<float, 3>>> InitialTransforms;
+	for (const Entity& EntityValue : PresentationSession.GetActiveScene()->GetEntities())
+		if (const auto Transform = EntityValue.GetTransform(); Transform)
+			InitialTransforms.emplace_back(EntityValue.GetUUID(), std::array<float, 3>{
+				Transform->Translation.x, Transform->Translation.y, Transform->Translation.z });
+	const RuntimeUIViewport PresentationViewport{
+		.LogicalSize = { 1280.0f, 720.0f }, .FramebufferWidth = 1280, .FramebufferHeight = 720 };
+	for (uint32_t Frame = 0; Frame < 4; ++Frame)
+	{
+		PF_CHECK(Tests, PresentationSession.RefreshRuntimeUIPresentation(PresentationViewport).has_value());
+		PF_CHECK(Tests, PresentationSession.GetRuntimeUIDrawCommands().size() > 0);
+		for (const auto& [EntityID, Position] : InitialTransforms)
+		{
+			const auto EntityValue = PresentationSession.GetActiveScene()->FindEntity(EntityID);
+			PF_CHECK(Tests, EntityValue.has_value());
+			if (!EntityValue) continue;
+			const auto Transform = EntityValue->GetTransform();
+			PF_CHECK(Tests, Transform.has_value());
+			if (Transform)
+				PF_CHECK(Tests, Transform->Translation.x == Position[0] && Transform->Translation.y == Position[1] &&
+					Transform->Translation.z == Position[2]);
+		}
+	}
+	PF_CHECK(Tests, PresentationSession.GetRuntimeUIViewport().FramebufferWidth == PresentationViewport.FramebufferWidth &&
+		PresentationSession.GetRuntimeUIViewport().FramebufferHeight == PresentationViewport.FramebufferHeight);
+	PresentationSession.Stop();
+	auto ServerResult = SignalRelayDedicatedServer::Create(*Provider, 0, 4);
+	PF_CHECK(Tests, ServerResult.has_value());
+	if (!ServerResult) return;
+	auto Server = std::move(*ServerResult);
+	auto FirstResult = SignalRelayNetworkClient::Connect("127.0.0.1", Server->GetPort(), *Provider);
+	auto SecondResult = SignalRelayNetworkClient::Connect("127.0.0.1", Server->GetPort(), *Provider);
+	PF_CHECK(Tests, FirstResult.has_value() && SecondResult.has_value());
+	if (!FirstResult || !SecondResult) return;
+	auto First = std::move(*FirstResult);
+	auto Second = std::move(*SecondResult);
+	std::vector<SignalRelayNetworkClient*> ActiveClients{ First.get(), Second.get() };
+	const auto Pump = [&]()
+	{
+		for (SignalRelayNetworkClient* Client : ActiveClients) Client->Poll();
+		const auto Advanced = Server->Advance(Timestep(1.0 / 60.0));
+		for (SignalRelayNetworkClient* Client : ActiveClients) Client->Poll();
+		return Advanced.has_value();
+	};
+	for (uint32_t Attempt = 0; Attempt < 2000 && (!First->IsReady() || !Second->IsReady()); ++Attempt)
+	{
+		PF_CHECK(Tests, Pump());
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	PF_CHECK(Tests, First->IsReady() && Second->IsReady());
+	PF_CHECK(Tests, First->GetPlayerNumber() != Second->GetPlayerNumber());
+	PF_CHECK(Tests, Server->GetConnectedPlayers() == 2);
+	if (!First->IsReady() || !Second->IsReady()) return;
+
+	const auto Advance = [&](uint32_t Frames)
+	{
+		for (uint32_t Frame = 0; Frame < Frames; ++Frame) PF_CHECK(Tests, Pump());
+	};
+	const auto PressInteract = [&](SignalRelayNetworkClient& Client)
+	{
+		PF_CHECK(Tests, Client.SendInput({ .Interact = true }).has_value());
+		Advance(1);
+		PF_CHECK(Tests, Client.SendInput({}).has_value());
+		Advance(1);
+	};
+	const auto HudContains = [](const SignalRelayNetworkSnapshot& State, std::string_view Text)
+	{
+		return std::any_of(State.Text.begin(), State.Text.end(), [Text](const SignalRelayNetworkText& Entry)
+			{ return Entry.Text.find(Text) != std::string::npos; });
+	};
+	const auto WaitForSnapshot = [&](SignalRelayNetworkClient& Client, const auto& Predicate)
+	{
+		for (uint32_t Attempt = 0; Attempt < 200; ++Attempt)
+		{
+			if (Predicate(Client.GetSnapshot())) return true;
+			if (!Pump()) return false;
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		return Predicate(Client.GetSnapshot());
+	};
+	PressInteract(*First);
+	PF_CHECK(Tests, HudContains(First->GetSnapshot(), "SCORE 050"));
+	PF_CHECK(Tests, First->GetSnapshot().Entities.size() > 1);
+	PF_CHECK(Tests, First->SendInput({ .MoveX = 2.0f }).has_value() == false);
+	PF_CHECK(Tests, Second->SendInput({ .MoveX = 1.0f }).has_value());
+	Advance(75);
+	PF_CHECK(Tests, Second->SendInput({}).has_value());
+	Advance(1);
+	PressInteract(*Second);
+	PF_CHECK(Tests, HudContains(Second->GetSnapshot(), "SCORE 100"));
+	PF_CHECK(Tests, First->SendInput({ .MoveY = -1.0f }).has_value());
+	Advance(30);
+	PF_CHECK(Tests, First->SendInput({}).has_value());
+	Advance(1);
+	PressInteract(*Second);
+	PF_CHECK(Tests, HudContains(First->GetSnapshot(), "FINAL SCORE 200"));
+	PF_CHECK(Tests, HudContains(Second->GetSnapshot(), "FINAL SCORE 200"));
+	PF_CHECK(Tests, First->GetSnapshot().Tick == Second->GetSnapshot().Tick);
+
+	const auto MismatchRoot = Root / "MismatchedContent";
+	std::filesystem::copy(Request.OutputRoot, MismatchRoot, std::filesystem::copy_options::recursive, Error);
+	PF_CHECK(Tests, !Error);
+	if (!Error)
+	{
+		const auto ManifestPath = MismatchRoot / CookedAssetCatalog::ManifestFileName;
+		std::ofstream Manifest(ManifestPath, std::ios::binary | std::ios::app);
+		Manifest << '\n';
+		Manifest.close();
+		PF_CHECK(Tests, !Manifest.fail());
+		auto MismatchedProvider = CookedContentProvider::Open(MismatchRoot, Request.Compatibility);
+		PF_CHECK(Tests, MismatchedProvider.has_value());
+		if (MismatchedProvider)
+		{
+			auto MismatchedClientResult = SignalRelayNetworkClient::Connect("127.0.0.1", Server->GetPort(), *MismatchedProvider);
+			PF_CHECK(Tests, MismatchedClientResult.has_value());
+			if (MismatchedClientResult)
+			{
+				auto MismatchedClient = std::move(*MismatchedClientResult);
+				for (uint32_t Attempt = 0; Attempt < 2000 && MismatchedClient->GetRejection().empty(); ++Attempt)
+				{
+					MismatchedClient->Poll();
+					PF_CHECK(Tests, Server->Advance(Timestep(1.0 / 60.0)).has_value());
+					MismatchedClient->Poll();
+					if (MismatchedClient->GetRejection().empty())
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				PF_CHECK(Tests, !MismatchedClient->GetRejection().empty());
+				PF_CHECK(Tests, MismatchedClient->GetRejection().find("does not match") != std::string::npos);
+				PF_CHECK(Tests, Server->GetConnectedPlayers() == 2);
+			}
+		}
+	}
+
+	auto ThirdResult = SignalRelayNetworkClient::Connect("127.0.0.1", Server->GetPort(), *Provider);
+	PF_CHECK(Tests, ThirdResult.has_value());
+	if (!ThirdResult) return;
+	auto Third = std::move(*ThirdResult);
+	ActiveClients.push_back(Third.get());
+	for (uint32_t Attempt = 0; Attempt < 2000 && (!Third->IsReady() || Third->GetSnapshot().Tick < Server->GetSnapshot().Tick);
+		++Attempt)
+	{
+		First->Poll();
+		Second->Poll();
+		Third->Poll();
+		PF_CHECK(Tests, Server->Advance(Timestep(1.0 / 60.0)).has_value());
+		First->Poll();
+		Second->Poll();
+		Third->Poll();
+		if (!Third->IsReady() || Third->GetSnapshot().Tick < Server->GetSnapshot().Tick)
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	PF_CHECK(Tests, Third->IsReady());
+	PF_CHECK(Tests, Third->GetPlayerNumber() != First->GetPlayerNumber() && Third->GetPlayerNumber() != Second->GetPlayerNumber());
+	PF_CHECK(Tests, Third->GetSnapshot().ConnectedPlayers == 3);
+	PF_CHECK(Tests, HudContains(Third->GetSnapshot(), "FINAL SCORE 200"));
+	auto FourthResult = SignalRelayNetworkClient::Connect("127.0.0.1", Server->GetPort(), *Provider);
+	PF_CHECK(Tests, FourthResult.has_value());
+	if (!FourthResult) return;
+	auto Fourth = std::move(*FourthResult);
+	ActiveClients.push_back(Fourth.get());
+	for (uint32_t Attempt = 0; Attempt < 2000 && (!Fourth->IsReady() || Fourth->GetSnapshot().Tick < Server->GetSnapshot().Tick);
+		++Attempt)
+	{
+		First->Poll();
+		Second->Poll();
+		Third->Poll();
+		Fourth->Poll();
+		PF_CHECK(Tests, Server->Advance(Timestep(1.0 / 60.0)).has_value());
+		Fourth->Poll();
+		if (!Fourth->IsReady() || Fourth->GetSnapshot().Tick < Server->GetSnapshot().Tick)
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	PF_CHECK(Tests, Fourth->IsReady());
+	PF_CHECK(Tests, Fourth->GetSnapshot().ConnectedPlayers == 4);
+	PF_CHECK(Tests, HudContains(Fourth->GetSnapshot(), "FINAL SCORE 200"));
+	auto FifthResult = SignalRelayNetworkClient::Connect("127.0.0.1", Server->GetPort(), *Provider);
+	PF_CHECK(Tests, FifthResult.has_value());
+	if (!FifthResult) return;
+	auto Fifth = std::move(*FifthResult);
+	for (uint32_t Attempt = 0; Attempt < 2000 && Fifth->GetRejection().empty(); ++Attempt)
+	{
+		Fifth->Poll();
+		PF_CHECK(Tests, Server->Advance(Timestep(1.0 / 60.0)).has_value());
+		Fifth->Poll();
+		if (Fifth->GetRejection().empty()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	PF_CHECK(Tests, Fifth->GetRejection().find("full") != std::string::npos);
+	PF_CHECK(Tests, Server->GetConnectedPlayers() == 4);
+
+	First->Disconnect();
+	for (uint32_t Attempt = 0; Attempt < 200 && Server->GetConnectedPlayers() != 3; ++Attempt)
+	{
+		PF_CHECK(Tests, Server->Advance(Timestep(1.0 / 60.0)).has_value());
+		Second->Poll();
+		Third->Poll();
+		Fourth->Poll();
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	PF_CHECK(Tests, Server->GetConnectedPlayers() == 3);
+	Second->Disconnect();
+	for (uint32_t Attempt = 0; Attempt < 200 && Server->GetConnectedPlayers() != 2; ++Attempt)
+	{
+		PF_CHECK(Tests, Server->Advance(Timestep(1.0 / 60.0)).has_value());
+		Third->Poll();
+		Fourth->Poll();
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	PF_CHECK(Tests, Server->GetConnectedPlayers() == 2);
+	PF_CHECK(Tests, WaitForSnapshot(*Third, [](const SignalRelayNetworkSnapshot& State)
+		{ return State.ConnectedPlayers == 2; }));
+
+	auto ReconnectedResult = SignalRelayNetworkClient::Connect("127.0.0.1", Server->GetPort(), *Provider);
+	PF_CHECK(Tests, ReconnectedResult.has_value());
+	if (!ReconnectedResult) return;
+	auto Reconnected = std::move(*ReconnectedResult);
+	ActiveClients.push_back(Reconnected.get());
+	for (uint32_t Attempt = 0; Attempt < 2000 &&
+		(!Reconnected->IsReady() || Reconnected->GetSnapshot().ConnectedPlayers != 3); ++Attempt)
+	{
+		Third->Poll();
+		Reconnected->Poll();
+		PF_CHECK(Tests, Server->Advance(Timestep(1.0 / 60.0)).has_value());
+		Third->Poll();
+		Reconnected->Poll();
+		if (!Reconnected->IsReady() || Reconnected->GetSnapshot().ConnectedPlayers != 3)
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	PF_CHECK(Tests, Reconnected->IsReady());
+	PF_CHECK(Tests, Reconnected->GetPlayerNumber() == First->GetPlayerNumber());
+	PF_CHECK(Tests, Reconnected->GetSnapshot().ConnectedPlayers == 3);
+	PF_CHECK(Tests, HudContains(Reconnected->GetSnapshot(), "FINAL SCORE 200"));
+	for (uint32_t Attempt = 0; Attempt < 200 && !HudContains(Reconnected->GetSnapshot(), "SCORE 000"); ++Attempt)
+	{
+		Reconnected->Poll();
+		Third->Poll();
+		Fourth->Poll();
+		PF_CHECK(Tests, Reconnected->SendInput({ .Retry = true }).has_value());
+		PF_CHECK(Tests, Server->Advance(Timestep(1.0 / 60.0)).has_value());
+		Reconnected->Poll();
+		Third->Poll();
+		Fourth->Poll();
+		if (!HudContains(Reconnected->GetSnapshot(), "SCORE 000"))
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	PF_CHECK(Tests, HudContains(Reconnected->GetSnapshot(), "SCORE 000"));
+	PF_CHECK(Tests, Reconnected->SendInput({}).has_value());
+	PF_CHECK(Tests, WaitForSnapshot(*Third, [&](const SignalRelayNetworkSnapshot& State)
+		{ return HudContains(State, "SCORE 000"); }));
+	PF_CHECK(Tests, WaitForSnapshot(*Fourth, [&](const SignalRelayNetworkSnapshot& State)
+		{ return HudContains(State, "SCORE 000"); }));
+	PF_CHECK(Tests, HudContains(Reconnected->GetSnapshot(), "SCORE 000"));
+	PF_CHECK(Tests, HudContains(Reconnected->GetSnapshot(), "Restore both modules"));
+	Third->Disconnect();
+	Fourth->Disconnect();
+	Reconnected->Disconnect();
+	for (uint32_t Attempt = 0; Attempt < 200 && Server->GetConnectedPlayers() != 0; ++Attempt)
+	{
+		PF_CHECK(Tests, Server->Advance(Timestep(1.0 / 60.0)).has_value());
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	PF_CHECK(Tests, Server->GetConnectedPlayers() == 0);
+	Server->Stop();
+}
+#endif

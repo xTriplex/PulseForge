@@ -35,6 +35,39 @@ namespace PulseForgeGame
 			return true;
 		}
 
+		bool ParseNetworkEndpoint(std::string_view Text, PlayerLaunchConfiguration::NetworkServerEndpoint& Endpoint)
+		{
+			std::string_view Host;
+			std::string_view PortText;
+			if (Text.starts_with('['))
+			{
+				const size_t ClosingBracket = Text.find(']');
+				if (ClosingBracket == std::string_view::npos || ClosingBracket + 1 >= Text.size() || Text[ClosingBracket + 1] != ':')
+					return false;
+				Host = Text.substr(1, ClosingBracket - 1);
+				PortText = Text.substr(ClosingBracket + 2);
+				if (Host.find(':') == std::string_view::npos) return false;
+			}
+			else
+			{
+				const size_t Separator = Text.rfind(':');
+				if (Separator == std::string_view::npos || Text.find(':') != Separator) return false;
+				Host = Text.substr(0, Separator);
+				PortText = Text.substr(Separator + 1);
+			}
+			if (Host.empty() || Host.size() > 255 || PortText.empty()) return false;
+			for (const unsigned char Character : Host)
+				if (Character <= 0x20 || Character == '/' || Character == '\\' || Character == '[' || Character == ']')
+					return false;
+			uint32_t ParsedPort = 0;
+			const auto [End, Error] = std::from_chars(PortText.data(), PortText.data() + PortText.size(), ParsedPort);
+			if (Error != std::errc{} || End != PortText.data() + PortText.size() || ParsedPort == 0 || ParsedPort > 65535)
+				return false;
+			Endpoint.Host.assign(Host);
+			Endpoint.Port = static_cast<uint16_t>(ParsedPort);
+			return true;
+		}
+
 		bool HasProjectExtension(const std::filesystem::path& Path)
 		{
 			std::string Extension = Path.extension().string();
@@ -62,6 +95,7 @@ namespace PulseForgeGame
 		bool HasRenderer = false;
 		bool HasWindowSize = false;
 		bool HasDiagnostics = false;
+		bool HasNetworkServer = false;
 
 		for (size_t Index = 0; Index < Arguments.size(); ++Index)
 		{
@@ -104,6 +138,23 @@ namespace PulseForgeGame
 						"The cooked content root must be an existing directory.", Index));
 				Configuration.CookedContentRoot = std::move(Root);
 				HasCookedContent = true;
+				continue;
+			}
+
+			if (Argument == "--connect")
+			{
+				if (HasNetworkServer)
+					return std::unexpected(MakeError(PlayerLaunchConfigurationErrorCode::DuplicateOption,
+						"The --connect option may be specified only once.", Index));
+				if (Index + 1 >= Arguments.size() || Arguments[Index + 1].starts_with("--"))
+					return std::unexpected(MakeError(PlayerLaunchConfigurationErrorCode::MissingOptionValue,
+						"The --connect option requires a server endpoint in HOST:PORT form.", Index));
+				PlayerLaunchConfiguration::NetworkServerEndpoint Endpoint;
+				if (!ParseNetworkEndpoint(Arguments[++Index], Endpoint))
+					return std::unexpected(MakeError(PlayerLaunchConfigurationErrorCode::InvalidNetworkEndpoint,
+						"The --connect endpoint must be a host and port, using [IPv6]:PORT for IPv6 addresses.", Index));
+				Configuration.NetworkServer = std::move(Endpoint);
+				HasNetworkServer = true;
 				continue;
 			}
 
@@ -186,6 +237,9 @@ namespace PulseForgeGame
 		if (HasProject == HasCookedContent)
 			return std::unexpected(MakeError(PlayerLaunchConfigurationErrorCode::MissingLaunchContent,
 				"Specify exactly one of --project <path> or --cooked-content <root>."));
+		if (Configuration.NetworkServer && !HasCookedContent)
+			return std::unexpected(MakeError(PlayerLaunchConfigurationErrorCode::NetworkRequiresCookedContent,
+				"Signal Relay multiplayer requires a cooked Player launched with --cooked-content."));
 
 		return Configuration;
 	}

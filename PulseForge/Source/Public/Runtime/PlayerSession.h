@@ -96,6 +96,7 @@ namespace PulseForge
 		{
 			return m_Runtime && m_Runtime->SubmitRuntimeUIFrame(Viewport, Events);
 		}
+		[[nodiscard]] std::expected<void, PlayerSessionError> RefreshRuntimeUIPresentation(RuntimeUIViewport Viewport);
 		[[nodiscard]] std::span<const RuntimeUIDrawCommand> GetRuntimeUIDrawCommands() const noexcept
 		{
 			return m_Runtime ? m_Runtime->GetRuntimeUIDrawCommands() : std::span<const RuntimeUIDrawCommand>{};

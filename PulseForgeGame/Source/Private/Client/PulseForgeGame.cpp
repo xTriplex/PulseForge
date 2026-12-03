@@ -14,6 +14,9 @@
 #include "Runtime/CookedContentProvider.h"
 #include "Runtime/PlayerSession.h"
 #include "Scene/Scene.h"
+#if defined(PF_COOKED_RUNTIME_ONLY)
+#include "Network/SignalRelayNetwork.h"
+#endif
 
 #include <cstdlib>
 #include <algorithm>
@@ -23,11 +26,15 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#if defined(PF_COOKED_RUNTIME_ONLY)
+#include <unordered_map>
+#endif
 #include <vector>
 #if defined(PF_PLATFORM_WINDOWS)
 #define WIN32_LEAN_AND_MEAN
@@ -267,6 +274,14 @@ public:
 			.GameplayInput = &PulseForge::Application::Get().GetGameplayInput(),
 			.Diagnostics = PulseForge::Application::Get().GetDiagnosticsRecorder() };
 		auto& Application = PulseForge::Application::Get();
+#if defined(PF_COOKED_RUNTIME_ONLY)
+		if (m_Configuration.NetworkServer)
+		{
+			// The local cooked session supplies scene presentation only. Player actions go to the authoritative host.
+			m_PresentationGameplayInput = std::make_unique<PulseForge::GameplayInputService>();
+			Services.GameplayInput = m_PresentationGameplayInput.get();
+		}
+#endif
 		PulseForge::SceneRuntimeDesc RuntimeDescription{};
 #if defined(PF_DEBUG)
 		if (m_CookedPlayerAcceptance || m_RuntimeUIPackageAcceptance || m_G29PackageAcceptance || m_AudioMixingPackageAcceptance)
@@ -384,6 +399,15 @@ public:
 #endif
 		}
 #if defined(PF_COOKED_RUNTIME_ONLY)
+		if (m_Configuration.NetworkServer)
+		{
+			auto Connected = PulseForgeGame::SignalRelayNetworkClient::Connect(
+				m_Configuration.NetworkServer->Host, m_Configuration.NetworkServer->Port, m_CookedContent);
+			if (!Connected) throw std::runtime_error("Could not start Signal Relay network client: " + Connected.error().Message);
+			m_NetworkClient = std::move(*Connected);
+		}
+#endif
+#if defined(PF_COOKED_RUNTIME_ONLY)
 		m_Session = std::make_unique<PulseForge::PlayerSession>(m_CookedContent, RuntimeDescription, Services);
 #else
 		m_Session = m_CookedContent
@@ -427,6 +451,11 @@ public:
 	void OnUpdate(PulseForge::Timestep DeltaTime) override
 	{
 		auto& Application = PulseForge::Application::Get();
+#if defined(PF_COOKED_RUNTIME_ONLY)
+		const bool NetworkPresentationOnly = m_Configuration.NetworkServer.has_value();
+#else
+		constexpr bool NetworkPresentationOnly = false;
+#endif
 #if defined(PF_DEBUG)
 		if (m_CookedReadbackPending && !m_CookedReadbackPassed)
 			ValidateCookedFrameReadback();
@@ -453,7 +482,7 @@ public:
 				.Consumes = PulseForge::InputDeviceMask::None, .OwnerWindow = Routing.FocusedWindow, .Active = true };
 		}
 		Application.GetGameplayInput().PublishFrame(Routing);
-		if (m_Session && m_Session->HasRuntimeUI())
+		if (m_Session && m_Session->HasRuntimeUI() && !NetworkPresentationOnly)
 		{
 			const PulseForge::RuntimeUIInputPolicy Policy = m_Session->GetRuntimeUIInputPolicy();
 			const auto [FramebufferWidth, FramebufferHeight] = Application.GetWindow().GetFramebufferSize();
@@ -488,6 +517,9 @@ public:
 				m_RuntimeUIInputAdapter, std::move(Sample), Policy);
 			(void)m_Session->SubmitRuntimeUIFrame(Frame.Viewport, Frame.Events);
 		}
+#if defined(PF_COOKED_RUNTIME_ONLY)
+		AdvanceNetworkClient(Application, DeltaTime);
+#endif
 
 		if (m_EditorShutdownChannel.ConsumeRequest())
 		{
@@ -496,7 +528,10 @@ public:
 			PulseForge::Application::Get().RequestClose();
 			return;
 		}
-		if (m_Session)
+		// In network mode this PlayerSession only supplies the cooked scene to the renderer. The dedicated
+		// server is the sole owner that advances gameplay state; clients render its snapshots without simulating
+		// a second copy of the world locally.
+		if (m_Session && !NetworkPresentationOnly)
 		{
 			const auto Advanced = m_Session->Advance(DeltaTime);
 			if (!Advanced)
@@ -557,6 +592,29 @@ public:
 			}
 		}
 		if (!m_SceneRenderer || !m_Session || !m_Session->GetActiveScene()) return;
+#if defined(PF_COOKED_RUNTIME_ONLY)
+		if (m_NetworkClient)
+		{
+			const auto [FramebufferWidth, FramebufferHeight] = Application.GetWindow().GetFramebufferSize();
+			if (FramebufferWidth > 0 && FramebufferHeight > 0)
+			{
+				const PulseForge::RuntimeUIViewport Viewport{
+					.LogicalSize = { static_cast<float>(Application.GetWindow().GetWidth()),
+						static_cast<float>(Application.GetWindow().GetHeight()) },
+					.FramebufferWidth = FramebufferWidth, .FramebufferHeight = FramebufferHeight };
+				const auto Refreshed = m_Session->RefreshRuntimeUIPresentation(Viewport);
+				if (!Refreshed && !m_LoggedPrepareFailure)
+				{
+					PF_ERROR("Could not refresh networked Player Runtime UI: {}", Refreshed.error().Message);
+					m_LoggedPrepareFailure = true;
+				}
+			}
+			ApplyNetworkPresentation();
+			m_SceneRenderer->SetRuntimeUIFrame(
+				m_NetworkRuntimeUICommands, m_Session->GetRuntimeUIViewport(), m_Session->HasRuntimeUI());
+		}
+		else
+#endif
 		if (m_Session->HasRuntimeUI())
 			m_SceneRenderer->SetRuntimeUIFrame(
 				m_Session->GetRuntimeUIDrawCommands(), m_Session->GetRuntimeUIViewport(), true);
@@ -703,6 +761,9 @@ public:
 
 	~ExampleLayer() override
 	{
+#if defined(PF_COOKED_RUNTIME_ONLY)
+		m_NetworkClient.reset();
+#endif
 		m_SceneRenderer.reset();
 		m_Session.reset();
 		if (m_PlayerSmokeShutdownRequested) PF_INFO("PULSEFORGE_PLAYER_RELOCATION_SMOKE_SHUTDOWN=PASS");
@@ -720,6 +781,131 @@ public:
 	}
 
 private:
+#if defined(PF_COOKED_RUNTIME_ONLY)
+	void AdvanceNetworkClient(PulseForge::Application& Application, PulseForge::Timestep DeltaTime)
+	{
+		if (!m_NetworkClient) return;
+		m_NetworkClient->Poll();
+		if (!m_NetworkClient->GetRejection().empty())
+		{
+			if (!m_LoggedNetworkFailure)
+			{
+				PF_ERROR("Signal Relay network session ended: {}", m_NetworkClient->GetRejection());
+				m_LoggedNetworkFailure = true;
+			}
+			Application.RequestClose();
+			return;
+		}
+		if (!m_NetworkClient->IsReady())
+		{
+			m_NetworkConnectElapsed += std::clamp(DeltaTime.GetSeconds(), 0.0, 0.25);
+			if (m_NetworkConnectElapsed > 15.0)
+			{
+				PF_ERROR("Signal Relay server handshake did not complete within 15 seconds");
+				Application.RequestClose();
+			}
+			return;
+		}
+		const auto* Movement = Application.GetGameplayInput().FindAction("relay.move");
+		const auto* Interaction = Application.GetGameplayInput().FindAction("relay.interact");
+		const auto* Retry = Application.GetGameplayInput().FindAction("relay.retry");
+		const auto Sent = m_NetworkClient->SendInput({ .MoveX = Movement ? Movement->X : 0.0f,
+			.MoveY = Movement ? Movement->Y : 0.0f, .Interact = Interaction && Interaction->Held, .Retry = Retry && Retry->Held });
+		if (!Sent && !m_LoggedNetworkFailure)
+		{
+			PF_ERROR("Could not submit Signal Relay gameplay input: {}", Sent.error().Message);
+			m_LoggedNetworkFailure = true;
+		}
+	}
+
+	void ApplyNetworkPresentation()
+	{
+		if (!m_NetworkClient || !m_NetworkClient->IsReady() || !m_Session) return;
+		const auto& Snapshot = m_NetworkClient->GetSnapshot();
+		const auto& ActiveSceneAsset = m_Session->GetActiveSceneAsset();
+		if (ActiveSceneAsset != m_NetworkPresentedScene)
+		{
+			m_NetworkPresentedScene = ActiveSceneAsset;
+			m_NetworkEntityBindings.clear();
+			m_LastNetworkSnapshotTick = 0;
+		}
+		if (Snapshot.Tick > m_LastNetworkSnapshotTick)
+		{
+			PulseForge::Scene* ActiveScene = m_Session->GetActiveScene();
+			if (ActiveScene)
+			{
+				const std::vector<PulseForge::Entity> LocalEntities = ActiveScene->GetEntities();
+				std::vector<PulseForge::UUID> ClaimedEntities;
+				ClaimedEntities.reserve(Snapshot.Entities.size());
+				for (const PulseForgeGame::SignalRelayNetworkEntity& NetworkEntity : Snapshot.Entities)
+				{
+					std::optional<PulseForge::Entity> LocalEntity;
+					if (const auto Binding = m_NetworkEntityBindings.find(NetworkEntity.Id);
+						Binding != m_NetworkEntityBindings.end())
+						LocalEntity = ActiveScene->FindEntity(Binding->second);
+					if (!LocalEntity)
+					{
+						const auto NetworkUUID = PulseForge::UUID::Parse(NetworkEntity.Id);
+						if (NetworkUUID) LocalEntity = ActiveScene->FindEntity(*NetworkUUID);
+					}
+					if (!LocalEntity)
+					{
+						double NearestDistance = (std::numeric_limits<double>::max)();
+						for (const PulseForge::Entity& Candidate : LocalEntities)
+						{
+							if (std::find(ClaimedEntities.begin(), ClaimedEntities.end(), Candidate.GetUUID()) != ClaimedEntities.end())
+								continue;
+							const auto Tag = Candidate.GetTag();
+							const auto Transform = Candidate.GetTransform();
+							if (!Tag || !Transform || Tag->Name != NetworkEntity.Name) continue;
+							const double Dx = static_cast<double>(Transform->Translation.x) - NetworkEntity.Translation[0];
+							const double Dy = static_cast<double>(Transform->Translation.y) - NetworkEntity.Translation[1];
+							const double Dz = static_cast<double>(Transform->Translation.z) - NetworkEntity.Translation[2];
+							const double Distance = Dx * Dx + Dy * Dy + Dz * Dz;
+							if (Distance < NearestDistance)
+							{
+								NearestDistance = Distance;
+								LocalEntity = Candidate;
+							}
+						}
+					}
+					if (!LocalEntity || !*LocalEntity ||
+						std::find(ClaimedEntities.begin(), ClaimedEntities.end(), LocalEntity->GetUUID()) != ClaimedEntities.end())
+						continue;
+					ClaimedEntities.push_back(LocalEntity->GetUUID());
+					m_NetworkEntityBindings.insert_or_assign(NetworkEntity.Id, LocalEntity->GetUUID());
+					if (auto Transform = LocalEntity->GetTransform(); Transform)
+					{
+						Transform->Translation = { NetworkEntity.Translation[0], NetworkEntity.Translation[1], NetworkEntity.Translation[2] };
+						(void)LocalEntity->SetTransform(*Transform);
+					}
+				}
+			}
+			m_LastNetworkSnapshotTick = Snapshot.Tick;
+		}
+
+		const std::span<const PulseForge::RuntimeUIDrawCommand> LocalCommands = m_Session->GetRuntimeUIDrawCommands();
+		m_NetworkRuntimeUICommands.assign(LocalCommands.begin(), LocalCommands.end());
+		for (PulseForge::RuntimeUIDrawCommand& Command : m_NetworkRuntimeUICommands)
+			for (const PulseForgeGame::SignalRelayNetworkText& Text : Snapshot.Text)
+				if (Command.Element.ToString() == Text.Element)
+				{
+					Command.Text = Text.Text;
+					break;
+				}
+		const std::string Status = Snapshot.Tick == 0
+			? "   CONNECTING"
+			: "   ONLINE " + std::to_string(m_NetworkClient->GetPlayerNumber()) + " | " +
+				std::to_string(Snapshot.ConnectedPlayers) + "/" +
+				std::to_string(PulseForgeGame::SignalRelayDedicatedServer::MaximumPlayers);
+		for (PulseForge::RuntimeUIDrawCommand& Command : m_NetworkRuntimeUICommands)
+			if (Command.Text.find("POWER MODULES") != std::string::npos)
+			{
+				Command.Text += Status;
+				break;
+			}
+	}
+#endif
 #if defined(PF_DEBUG)
 	enum class RuntimeUIPackageAcceptanceStage : uint8_t
 	{
@@ -1357,6 +1543,16 @@ private:
 #endif
 	PulseForgeGame::PlayerLaunchConfiguration m_Configuration;
 	std::shared_ptr<const PulseForge::CookedContentProvider> m_CookedContent;
+#if defined(PF_COOKED_RUNTIME_ONLY)
+	std::unique_ptr<PulseForge::GameplayInputService> m_PresentationGameplayInput;
+	std::unique_ptr<PulseForgeGame::SignalRelayNetworkClient> m_NetworkClient;
+	std::unordered_map<std::string, PulseForge::UUID> m_NetworkEntityBindings;
+	std::vector<PulseForge::RuntimeUIDrawCommand> m_NetworkRuntimeUICommands;
+	std::optional<PulseForge::AssetID> m_NetworkPresentedScene;
+	uint64_t m_LastNetworkSnapshotTick = 0;
+	double m_NetworkConnectElapsed = 0.0;
+	bool m_LoggedNetworkFailure = false;
+#endif
 	std::unique_ptr<PulseForge::PlayerSession> m_Session;
 	PulseForge::RuntimeUIInputAdapter m_RuntimeUIInputAdapter;
 	std::unique_ptr<PulseForge::SceneRenderer> m_SceneRenderer;

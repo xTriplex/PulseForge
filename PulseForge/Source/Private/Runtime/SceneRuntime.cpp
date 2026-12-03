@@ -2269,6 +2269,30 @@ namespace PulseForge
 		return true;
 	}
 
+	std::expected<void, SceneRuntimeError> SceneRuntime::RefreshRuntimeUIPresentation(RuntimeUIViewport Viewport)
+	{
+		if (!m_Impl || m_Impl->State != Impl::Lifecycle::Active)
+			return std::unexpected(MakeError(SceneRuntimeErrorCode::NotRunning, SceneRuntimeSubsystem::None,
+				"Refreshing Runtime UI presentation requires an active scene runtime"));
+		m_Impl->RuntimeUIView = Viewport;
+		if (!m_Impl->RuntimeUI)
+		{
+			m_Impl->RuntimeUIDrawCommands.clear();
+			return {};
+		}
+
+		auto& Canvas = *m_Impl->RuntimeUI;
+		auto Layout = Canvas.Controller.Layout(Canvas.Document, Viewport, Canvas.TreeGeneration);
+		if (!Layout)
+			return std::unexpected(MakeError(SceneRuntimeErrorCode::UpdateFailed, SceneRuntimeSubsystem::None,
+				"Could not refresh Runtime UI presentation: " + Layout.error().Message));
+		Canvas.Layout = std::move(*Layout);
+		Canvas.DrawCommands = BuildRuntimeUIDrawList(Canvas.Document, Canvas.Layout,
+			Canvas.Controller.GetFocusedElement(), Canvas.Controller.GetHoveredElement());
+		m_Impl->RuntimeUIDrawCommands = Canvas.DrawCommands;
+		return {};
+	}
+
 	std::span<const RuntimeUIDrawCommand> SceneRuntime::GetRuntimeUIDrawCommands() const noexcept
 	{
 		return m_Impl ? std::span<const RuntimeUIDrawCommand>(m_Impl->RuntimeUIDrawCommands) :

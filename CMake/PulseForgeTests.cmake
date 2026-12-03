@@ -317,6 +317,33 @@ if(BUILD_TESTING)
 	endif()
 	add_test(NAME PulseForge.ScriptingRuntime COMMAND PulseForgeScriptingRuntimeTests)
 	add_test(NAME PulseForge.SignalRelay.SourceAndCookedPlayer COMMAND PulseForgeScriptingRuntimeTests --signal-relay-only)
+	add_executable(PulseForgeSignalRelayMultiplayerTests
+		Tests/SignalRelayMultiplayerTestMain.cpp
+		Tests/SignalRelayCookedPlayerTests.cpp)
+	target_include_directories(PulseForgeSignalRelayMultiplayerTests PRIVATE Tests PulseForge/Vendor/json/include)
+	target_compile_definitions(PulseForgeSignalRelayMultiplayerTests PRIVATE
+		PF_COOKED_RUNTIME_ONLY PULSEFORGE_SIGNAL_RELAY_MULTIPLAYER_TEST
+		PULSEFORGE_TEST_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+	target_link_libraries(PulseForgeSignalRelayMultiplayerTests PRIVATE PulseForgeAssetServices
+		PulseForgeAssetCookService PulseForgeAssetDependencyCatalog PulseForgeInput PulseForgeSignalRelayNetwork)
+	set_property(TARGET PulseForgeSignalRelayMultiplayerTests PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
+	add_test(NAME PulseForge.SignalRelay.Multiplayer COMMAND PulseForgeSignalRelayMultiplayerTests)
+	if(PULSEFORGE_PLATFORM_LINUX)
+		add_executable(PulseForgeSignalRelayMultiplayerProcessTests Tests/SignalRelayMultiplayerProcessTestMain.cpp)
+		target_include_directories(PulseForgeSignalRelayMultiplayerProcessTests PRIVATE Tests)
+		target_compile_definitions(PulseForgeSignalRelayMultiplayerProcessTests PRIVATE PF_COOKED_RUNTIME_ONLY
+			"PF_BUILD_CONFIGURATION=\"$<CONFIG>\"" "PULSEFORGE_TEST_SOURCE_DIR=\"${PROJECT_SOURCE_DIR}\"")
+		target_compile_definitions(PulseForgeSignalRelayMultiplayerProcessTests PRIVATE
+			"PULSEFORGE_SIGNAL_RELAY_SERVER_EXE=\"$<TARGET_FILE:PulseForgeDedicatedServer>\""
+			"PULSEFORGE_SIGNAL_RELAY_CLIENT_EXE=\"$<TARGET_FILE:PulseForgeSignalRelayNetworkProcessClient>\"")
+		target_link_libraries(PulseForgeSignalRelayMultiplayerProcessTests PRIVATE PulseForgeAssetServices
+			PulseForgeAssetCookService PulseForgeAssetDependencyCatalog PulseForgeInput)
+		add_dependencies(PulseForgeSignalRelayMultiplayerProcessTests
+			PulseForgeDedicatedServer PulseForgeSignalRelayNetworkProcessClient)
+		set_property(TARGET PulseForgeSignalRelayMultiplayerProcessTests PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
+		add_test(NAME PulseForge.SignalRelay.MultiplayerProcesses COMMAND PulseForgeSignalRelayMultiplayerProcessTests)
+		set_tests_properties(PulseForge.SignalRelay.MultiplayerProcesses PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+	endif()
 
 	add_executable(PulseForgeBlueprintRuntimeTests
 		Tests/BlueprintProgramTestMain.cpp
@@ -533,6 +560,7 @@ if(BUILD_TESTING)
 		PulseForgeBlueprintRuntimeTests
 		PulseForgeSkeletalAnimationTests
 		PulseForgeScriptingRuntimeTests
+		PulseForgeSignalRelayMultiplayerTests
 		PulseForgePlayerLaunchConfigurationTests
 		PulseForgeBufferUpdateTests
 	)
@@ -594,6 +622,12 @@ if(BUILD_TESTING)
 	endif()
 	if(TARGET PulseForgeHeadlessHost)
 		list(APPEND PULSEFORGE_TEST_EXECUTABLE_TARGETS PulseForgeHeadlessHost)
+	endif()
+	if(TARGET PulseForgeDedicatedServer)
+		list(APPEND PULSEFORGE_TEST_EXECUTABLE_TARGETS PulseForgeDedicatedServer)
+	endif()
+	if(TARGET PulseForgeSignalRelayMultiplayerProcessTests)
+		list(APPEND PULSEFORGE_TEST_EXECUTABLE_TARGETS PulseForgeSignalRelayMultiplayerProcessTests)
 	endif()
 
 	add_custom_target(PulseForgeTests)

@@ -47,6 +47,11 @@ namespace PulseForge
 		return m_Catalog->GetProjectID();
 	}
 
+	const std::filesystem::path& CookedContentProvider::GetContentRoot() const noexcept
+	{
+		return m_Catalog->GetContentRoot();
+	}
+
 	const AudioMixGains& CookedContentProvider::GetAudioMixDefaults() const noexcept
 	{
 		return m_Catalog->GetAudioMixDefaults();

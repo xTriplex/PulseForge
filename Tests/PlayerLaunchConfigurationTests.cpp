@@ -90,6 +90,32 @@ namespace
 		const std::array CookedArguments = { std::string_view("--cooked-content"), std::string_view(RootPath) };
 		const auto Cooked = ParsePlayerLaunchConfiguration(CookedArguments, TemporaryDirectory);
 		PF_CHECK(Tests, Cooked && Cooked->CookedContentRoot == std::filesystem::absolute(Root).lexically_normal());
+		const std::array NetworkArguments = { std::string_view("--cooked-content"), std::string_view(RootPath),
+			std::string_view("--connect"), std::string_view("127.0.0.1:7777") };
+		const auto Network = ParsePlayerLaunchConfiguration(NetworkArguments, TemporaryDirectory);
+		PF_CHECK(Tests, Network && Network->NetworkServer && Network->NetworkServer->Host == "127.0.0.1" &&
+			Network->NetworkServer->Port == 7777);
+		const std::array IPv6NetworkArguments = { std::string_view("--cooked-content"), std::string_view(RootPath),
+			std::string_view("--connect"), std::string_view("[::1]:65535") };
+		const auto IPv6Network = ParsePlayerLaunchConfiguration(IPv6NetworkArguments, TemporaryDirectory);
+		PF_CHECK(Tests, IPv6Network && IPv6Network->NetworkServer && IPv6Network->NetworkServer->Host == "::1" &&
+			IPv6Network->NetworkServer->Port == 65535);
+		for (const std::string_view InvalidEndpoint : { "host", "host:0", "host:65536", "::1:7777", "[::1]7777", "host:port" })
+		{
+			const std::array InvalidNetworkArguments = { std::string_view("--cooked-content"), std::string_view(RootPath),
+				std::string_view("--connect"), InvalidEndpoint };
+			const auto InvalidNetwork = ParsePlayerLaunchConfiguration(InvalidNetworkArguments, TemporaryDirectory);
+			PF_CHECK(Tests, !InvalidNetwork && InvalidNetwork.error().Code == PlayerLaunchConfigurationErrorCode::InvalidNetworkEndpoint);
+		}
+		const std::array SourceNetworkArguments = { std::string_view("--project"), std::string_view(ProjectPath),
+			std::string_view("--connect"), std::string_view("localhost:7777") };
+		const auto SourceNetwork = ParsePlayerLaunchConfiguration(SourceNetworkArguments, Root);
+		PF_CHECK(Tests, !SourceNetwork && SourceNetwork.error().Code == PlayerLaunchConfigurationErrorCode::NetworkRequiresCookedContent);
+		const std::array DuplicateNetworkArguments = { std::string_view("--cooked-content"), std::string_view(RootPath),
+			std::string_view("--connect"), std::string_view("localhost:7777"), std::string_view("--connect"),
+			std::string_view("localhost:7778") };
+		const auto DuplicateNetwork = ParsePlayerLaunchConfiguration(DuplicateNetworkArguments, TemporaryDirectory);
+		PF_CHECK(Tests, !DuplicateNetwork && DuplicateNetwork.error().Code == PlayerLaunchConfigurationErrorCode::DuplicateOption);
 		const std::array RuntimeAbiOverride = { std::string_view("--cooked-content"), std::string_view(RootPath),
 			std::string_view("--runtime-abi"), std::string_view("test-runtime-abi") };
 		const auto RuntimeAbiOverrideResult = ParsePlayerLaunchConfiguration(RuntimeAbiOverride, TemporaryDirectory);
