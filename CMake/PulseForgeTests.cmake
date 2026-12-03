@@ -185,6 +185,17 @@ if(BUILD_TESTING)
 			"-DPULSEFORGE_COOK_EXECUTABLE=$<TARGET_FILE:PulseForgeCook>"
 			"-DPULSEFORGE_TEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}"
 			-P "${CMAKE_CURRENT_SOURCE_DIR}/Tests/CMake/TestCookConfigurationCLI.cmake")
+	if(PULSEFORGE_PLATFORM_LINUX AND TARGET PulseForgeHeadlessHost)
+		add_test(NAME PulseForge.HeadlessSignalRelay
+			COMMAND "${CMAKE_COMMAND}"
+				"-DPULSEFORGE_COOK_EXECUTABLE=$<TARGET_FILE:PulseForgeCook>"
+				"-DPULSEFORGE_HEADLESS_HOST=$<TARGET_FILE:PulseForgeHeadlessHost>"
+				"-DPULSEFORGE_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+				"-DPULSEFORGE_TEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/Tests"
+				"-DPULSEFORGE_CONFIGURATION=$<CONFIG>"
+				-P "${CMAKE_CURRENT_SOURCE_DIR}/Tests/CMake/TestHeadlessSignalRelay.cmake")
+		set_tests_properties(PulseForge.HeadlessSignalRelay PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
+	endif()
 	add_executable(PulseForgeCookedAssetCatalogTests Tests/CookedAssetCatalogTests.cpp)
 	target_include_directories(PulseForgeCookedAssetCatalogTests PRIVATE PulseForge/Vendor/json/include)
 	target_link_libraries(PulseForgeCookedAssetCatalogTests PRIVATE PulseForgeCookedAssetCatalog)
@@ -580,6 +591,9 @@ if(BUILD_TESTING)
 	endif()
 	if(TARGET PulseForgeLinuxWindowLifecycleValidation)
 		list(APPEND PULSEFORGE_TEST_EXECUTABLE_TARGETS PulseForgeLinuxWindowLifecycleValidation)
+	endif()
+	if(TARGET PulseForgeHeadlessHost)
+		list(APPEND PULSEFORGE_TEST_EXECUTABLE_TARGETS PulseForgeHeadlessHost)
 	endif()
 
 	add_custom_target(PulseForgeTests)

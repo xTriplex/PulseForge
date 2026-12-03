@@ -37,6 +37,22 @@ target_link_libraries(PulseForgeCookedGame PRIVATE PulseForgeApplication PulseFo
 
 include("${CMAKE_CURRENT_LIST_DIR}/PulseForgeRuntimeTargetClosure.cmake")
 
+if(PULSEFORGE_PLATFORM_LINUX)
+	add_executable(PulseForgeHeadlessHost PulseForgeGame/Source/Private/Server/HeadlessHost.cpp)
+	target_include_directories(PulseForgeHeadlessHost PRIVATE PulseForge/Vendor/json/include)
+	target_compile_definitions(PulseForgeHeadlessHost PRIVATE "PF_BUILD_CONFIGURATION=\"$<CONFIG>\"")
+	target_link_libraries(PulseForgeHeadlessHost PRIVATE PulseForgeCookedRuntime PulseForgeCookedRuntimeProvider PulseForgeCore)
+	set_property(TARGET PulseForgeHeadlessHost PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
+
+	foreach(ForbiddenTarget IN ITEMS
+			PulseForge PulseForgeApplication PulseForgeWindow PulseForgeRenderer PulseForgeSceneRenderer
+			PulseForgeCookedSceneRenderer PulseForgeImGui PulseForgeEditorUI)
+		if(TARGET ${ForbiddenTarget})
+			pulseforge_assert_no_runtime_target_dependency(PulseForgeHeadlessHost "${ForbiddenTarget}")
+		endif()
+	endforeach()
+endif()
+
 foreach(ForbiddenTarget IN ITEMS
 		PulseForge PulseForgeAssetImporters PulseForgeAssetServices PulseForgeAssetDependencyCatalog
 		PulseForgeAssetCpuProducts PulseForgeDerivedData PulseForgeAssetCatalog PulseForgeMaterialGraphCompiler)

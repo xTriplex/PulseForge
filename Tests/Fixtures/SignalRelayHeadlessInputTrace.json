@@ -1,0 +1,18 @@
+{
+  "format": "PulseForgeHeadlessInputTrace",
+  "version": 1,
+  "frameCount": 113,
+  "frameDeltaSeconds": 0.016666666666666666,
+  "events": [
+    { "frame": 0, "kind": "Pressed", "control": "Key.Space" },
+    { "frame": 1, "kind": "Released", "control": "Key.Space" },
+    { "frame": 2, "kind": "Pressed", "control": "Key.D" },
+    { "frame": 77, "kind": "Released", "control": "Key.D" },
+    { "frame": 78, "kind": "Pressed", "control": "Key.Space" },
+    { "frame": 79, "kind": "Released", "control": "Key.Space" },
+    { "frame": 80, "kind": "Pressed", "control": "Key.W" },
+    { "frame": 110, "kind": "Released", "control": "Key.W" },
+    { "frame": 111, "kind": "Pressed", "control": "Key.Space" },
+    { "frame": 112, "kind": "Released", "control": "Key.Space" }
+  ]
+}
