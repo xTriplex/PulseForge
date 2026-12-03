@@ -48,6 +48,7 @@ namespace
 			std::cerr << "Signal Relay driver did not join a two-player session\n";
 			return 3;
 		}
+		constexpr uint32_t RoundCount = 3;
 		const auto PressInteract = [&Client](std::string_view ExpectedText)
 		{
 			if (!Client.SendInput({ .Interact = true })) return false;
@@ -66,13 +67,58 @@ namespace
 			return WaitFor(Client, [&Client, ReleaseTick] { return Client.GetSnapshot().Tick >= ReleaseTick; });
 		};
 
-		if (!PressInteract("SCORE 050") || !MoveForTicks({ .MoveX = 1.0f }, 75) || !PressInteract("SCORE 100") ||
-			!MoveForTicks({ .MoveY = -1.0f }, 30) || !PressInteract("FINAL SCORE 200"))
+		for (uint32_t Round = 1; Round <= RoundCount; ++Round)
 		{
-			std::cerr << "Signal Relay authoritative driver sequence did not complete\n";
-			return 4;
+			if (!PressInteract("SCORE 050") || !MoveForTicks({ .MoveX = 1.0f }, 75) || !PressInteract("SCORE 100") ||
+				!MoveForTicks({ .MoveY = -1.0f }, 30) || !PressInteract("FINAL SCORE 200"))
+			{
+				std::cerr << "Signal Relay authoritative driver sequence did not complete round " << Round << '\n';
+				return 4;
+			}
+			if (Round == RoundCount) continue;
+
+			if (!MoveForTicks({}, 6) || !Client.SendInput({ .Retry = true }) ||
+				!WaitFor(Client, [&Client] { return HasText(Client.GetSnapshot(), "SCORE 000"); }) ||
+				!Client.SendInput({}) ||
+				!WaitFor(Client, [&Client] { return HasText(Client.GetSnapshot(), "Restore both modules"); }) ||
+				!MoveForTicks({}, 6))
+			{
+				std::cerr << "Signal Relay authoritative driver could not reset after round " << Round << '\n';
+				return 5;
+			}
 		}
-		std::cout << "PULSEFORGE_SIGNAL_RELAY_CLIENT=PASS role=driver final_tick=" << Client.GetSnapshot().Tick << '\n';
+		std::cout << "PULSEFORGE_SIGNAL_RELAY_CLIENT=PASS role=driver completed_rounds=" << RoundCount
+			<< " final_tick=" << Client.GetSnapshot().Tick << '\n';
+		return 0;
+	}
+
+	int RunObserver(SignalRelayNetworkClient& Client)
+	{
+		if (!WaitFor(Client, [&Client] { return Client.IsReady() && Client.GetSnapshot().ConnectedPlayers >= 2; }))
+		{
+			std::cerr << "Signal Relay observer did not join a two-player session\n";
+			return 3;
+		}
+		constexpr uint32_t RoundCount = 3;
+		for (uint32_t Round = 1; Round <= RoundCount; ++Round)
+		{
+			if (!WaitFor(Client, [&Client] { return HasText(Client.GetSnapshot(), "SCORE 050"); }) ||
+				!WaitFor(Client, [&Client] { return HasText(Client.GetSnapshot(), "SCORE 100"); }) ||
+				!WaitFor(Client, [&Client] { return HasText(Client.GetSnapshot(), "FINAL SCORE 200"); }))
+			{
+				std::cerr << "Signal Relay observer missed authoritative state in round " << Round << '\n';
+				return 4;
+			}
+			if (Round == RoundCount) continue;
+			if (!WaitFor(Client, [&Client] { return HasText(Client.GetSnapshot(), "SCORE 000"); }) ||
+				!WaitFor(Client, [&Client] { return HasText(Client.GetSnapshot(), "Restore both modules"); }))
+			{
+				std::cerr << "Signal Relay observer missed the reset after round " << Round << '\n';
+				return 5;
+			}
+		}
+		std::cout << "PULSEFORGE_SIGNAL_RELAY_CLIENT=PASS role=observer completed_rounds=" << RoundCount
+			<< " final_tick=" << Client.GetSnapshot().Tick << '\n';
 		return 0;
 	}
 }
@@ -127,12 +173,6 @@ int main(int ArgumentCount, char** ArgumentValues)
 		std::cerr << "Signal Relay network client role must be driver or observer\n";
 		return 2;
 	}
-	if (!WaitFor(*Client, [Client = Client.get()] { return Client->IsReady() && HasText(Client->GetSnapshot(), "FINAL SCORE 200"); }))
-	{
-		std::cerr << "Signal Relay observer did not receive the completed authoritative round\n";
-		return 4;
-	}
-	std::cout << "PULSEFORGE_SIGNAL_RELAY_CLIENT=PASS role=observer final_tick=" << Client->GetSnapshot().Tick << '\n';
-	return 0;
+	return RunObserver(*Client);
 #endif
 }

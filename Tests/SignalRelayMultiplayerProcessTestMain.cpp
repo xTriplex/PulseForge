@@ -266,7 +266,11 @@ namespace
 			if (Client.ExitCode != 0)
 				std::cerr << "Signal Relay process client failed (exit " << Client.ExitCode << "): " << ReadLog(Client.Log) << '\n';
 			else
-				PF_CHECK(Tests, ReadLog(Client.Log).find("PULSEFORGE_SIGNAL_RELAY_CLIENT=PASS") != std::string::npos);
+			{
+				const std::string Log = ReadLog(Client.Log);
+				PF_CHECK(Tests, Log.find("PULSEFORGE_SIGNAL_RELAY_CLIENT=PASS") != std::string::npos);
+				PF_CHECK(Tests, Log.find("completed_rounds=3") != std::string::npos);
+			}
 		}
 		StopServer(Server);
 		PF_CHECK(Tests, Server.OutputText.find("PULSEFORGE_SERVER_STOP=PASS") != std::string::npos);

@@ -24,6 +24,13 @@
 namespace
 {
 	using namespace PulseForge;
+	#if defined(PULSEFORGE_SIGNAL_RELAY_MULTIPLAYER_TEST)
+	bool SignalRelayHudContains(const PulseForgeGame::SignalRelayNetworkSnapshot& State, std::string_view Text)
+	{
+		return std::any_of(State.Text.begin(), State.Text.end(), [Text](const PulseForgeGame::SignalRelayNetworkText& Entry)
+			{ return Entry.Text.find(Text) != std::string::npos; });
+	}
+	#endif
 
 	void TestSignalRelayCookedRound(TestRunner& Tests)
 	{
@@ -303,18 +310,6 @@ void RunSignalRelayMultiplayerTests(TestRunner& Tests)
 	{
 		for (uint32_t Frame = 0; Frame < Frames; ++Frame) PF_CHECK(Tests, Pump());
 	};
-	const auto PressInteract = [&](SignalRelayNetworkClient& Client)
-	{
-		PF_CHECK(Tests, Client.SendInput({ .Interact = true }).has_value());
-		Advance(1);
-		PF_CHECK(Tests, Client.SendInput({}).has_value());
-		Advance(1);
-	};
-	const auto HudContains = [](const SignalRelayNetworkSnapshot& State, std::string_view Text)
-	{
-		return std::any_of(State.Text.begin(), State.Text.end(), [Text](const SignalRelayNetworkText& Entry)
-			{ return Entry.Text.find(Text) != std::string::npos; });
-	};
 	const auto WaitForSnapshot = [&](SignalRelayNetworkClient& Client, const auto& Predicate)
 	{
 		for (uint32_t Attempt = 0; Attempt < 200; ++Attempt)
@@ -325,23 +320,36 @@ void RunSignalRelayMultiplayerTests(TestRunner& Tests)
 		}
 		return Predicate(Client.GetSnapshot());
 	};
-	PressInteract(*First);
-	PF_CHECK(Tests, HudContains(First->GetSnapshot(), "SCORE 050"));
+	const auto PressInteract = [&](SignalRelayNetworkClient& Client, std::string_view ExpectedText)
+	{
+		if (!Client.SendInput({ .Interact = true }) ||
+			!WaitForSnapshot(Client, [ExpectedText](const SignalRelayNetworkSnapshot& State)
+				{ return SignalRelayHudContains(State, ExpectedText); }))
+			return false;
+		if (!Client.SendInput({})) return false;
+		const uint64_t ReleaseTick = Client.GetSnapshot().Tick + 1;
+		return WaitForSnapshot(Client, [ReleaseTick](const SignalRelayNetworkSnapshot& State)
+			{ return State.Tick >= ReleaseTick; });
+	};
+	PF_CHECK(Tests, PressInteract(*First, "SCORE 050"));
+	PF_CHECK(Tests, WaitForSnapshot(*Second, [](const SignalRelayNetworkSnapshot& State)
+		{ return SignalRelayHudContains(State, "SCORE 050"); }));
 	PF_CHECK(Tests, First->GetSnapshot().Entities.size() > 1);
 	PF_CHECK(Tests, First->SendInput({ .MoveX = 2.0f }).has_value() == false);
 	PF_CHECK(Tests, Second->SendInput({ .MoveX = 1.0f }).has_value());
 	Advance(75);
 	PF_CHECK(Tests, Second->SendInput({}).has_value());
 	Advance(1);
-	PressInteract(*Second);
-	PF_CHECK(Tests, HudContains(Second->GetSnapshot(), "SCORE 100"));
+	PF_CHECK(Tests, PressInteract(*Second, "SCORE 100"));
+	PF_CHECK(Tests, WaitForSnapshot(*First, [](const SignalRelayNetworkSnapshot& State)
+		{ return SignalRelayHudContains(State, "SCORE 100"); }));
 	PF_CHECK(Tests, First->SendInput({ .MoveY = -1.0f }).has_value());
 	Advance(30);
 	PF_CHECK(Tests, First->SendInput({}).has_value());
 	Advance(1);
-	PressInteract(*Second);
-	PF_CHECK(Tests, HudContains(First->GetSnapshot(), "FINAL SCORE 200"));
-	PF_CHECK(Tests, HudContains(Second->GetSnapshot(), "FINAL SCORE 200"));
+	PF_CHECK(Tests, PressInteract(*Second, "FINAL SCORE 200"));
+	PF_CHECK(Tests, WaitForSnapshot(*First, [](const SignalRelayNetworkSnapshot& State)
+		{ return SignalRelayHudContains(State, "FINAL SCORE 200"); }));
 	PF_CHECK(Tests, First->GetSnapshot().Tick == Second->GetSnapshot().Tick);
 
 	const auto MismatchRoot = Root / "MismatchedContent";
@@ -399,7 +407,8 @@ void RunSignalRelayMultiplayerTests(TestRunner& Tests)
 	PF_CHECK(Tests, Third->IsReady());
 	PF_CHECK(Tests, Third->GetPlayerNumber() != First->GetPlayerNumber() && Third->GetPlayerNumber() != Second->GetPlayerNumber());
 	PF_CHECK(Tests, Third->GetSnapshot().ConnectedPlayers == 3);
-	PF_CHECK(Tests, HudContains(Third->GetSnapshot(), "FINAL SCORE 200"));
+	PF_CHECK(Tests, WaitForSnapshot(*Third, [](const SignalRelayNetworkSnapshot& State)
+		{ return SignalRelayHudContains(State, "FINAL SCORE 200"); }));
 	auto FourthResult = SignalRelayNetworkClient::Connect("127.0.0.1", Server->GetPort(), *Provider);
 	PF_CHECK(Tests, FourthResult.has_value());
 	if (!FourthResult) return;
@@ -419,7 +428,8 @@ void RunSignalRelayMultiplayerTests(TestRunner& Tests)
 	}
 	PF_CHECK(Tests, Fourth->IsReady());
 	PF_CHECK(Tests, Fourth->GetSnapshot().ConnectedPlayers == 4);
-	PF_CHECK(Tests, HudContains(Fourth->GetSnapshot(), "FINAL SCORE 200"));
+	PF_CHECK(Tests, WaitForSnapshot(*Fourth, [](const SignalRelayNetworkSnapshot& State)
+		{ return SignalRelayHudContains(State, "FINAL SCORE 200"); }));
 	auto FifthResult = SignalRelayNetworkClient::Connect("127.0.0.1", Server->GetPort(), *Provider);
 	PF_CHECK(Tests, FifthResult.has_value());
 	if (!FifthResult) return;
@@ -475,28 +485,20 @@ void RunSignalRelayMultiplayerTests(TestRunner& Tests)
 	PF_CHECK(Tests, Reconnected->IsReady());
 	PF_CHECK(Tests, Reconnected->GetPlayerNumber() == First->GetPlayerNumber());
 	PF_CHECK(Tests, Reconnected->GetSnapshot().ConnectedPlayers == 3);
-	PF_CHECK(Tests, HudContains(Reconnected->GetSnapshot(), "FINAL SCORE 200"));
-	for (uint32_t Attempt = 0; Attempt < 200 && !HudContains(Reconnected->GetSnapshot(), "SCORE 000"); ++Attempt)
-	{
-		Reconnected->Poll();
-		Third->Poll();
-		Fourth->Poll();
-		PF_CHECK(Tests, Reconnected->SendInput({ .Retry = true }).has_value());
-		PF_CHECK(Tests, Server->Advance(Timestep(1.0 / 60.0)).has_value());
-		Reconnected->Poll();
-		Third->Poll();
-		Fourth->Poll();
-		if (!HudContains(Reconnected->GetSnapshot(), "SCORE 000"))
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
-	}
-	PF_CHECK(Tests, HudContains(Reconnected->GetSnapshot(), "SCORE 000"));
+	PF_CHECK(Tests, WaitForSnapshot(*Reconnected, [](const SignalRelayNetworkSnapshot& State)
+		{ return SignalRelayHudContains(State, "FINAL SCORE 200"); }));
+	PF_CHECK(Tests, Reconnected->SendInput({ .Retry = true }).has_value());
+	PF_CHECK(Tests, WaitForSnapshot(*Reconnected, [](const SignalRelayNetworkSnapshot& State)
+		{ return SignalRelayHudContains(State, "SCORE 000"); }));
 	PF_CHECK(Tests, Reconnected->SendInput({}).has_value());
+	PF_CHECK(Tests, WaitForSnapshot(*Reconnected, [](const SignalRelayNetworkSnapshot& State)
+		{ return SignalRelayHudContains(State, "Restore both modules"); }));
 	PF_CHECK(Tests, WaitForSnapshot(*Third, [&](const SignalRelayNetworkSnapshot& State)
-		{ return HudContains(State, "SCORE 000"); }));
+		{ return SignalRelayHudContains(State, "SCORE 000"); }));
 	PF_CHECK(Tests, WaitForSnapshot(*Fourth, [&](const SignalRelayNetworkSnapshot& State)
-		{ return HudContains(State, "SCORE 000"); }));
-	PF_CHECK(Tests, HudContains(Reconnected->GetSnapshot(), "SCORE 000"));
-	PF_CHECK(Tests, HudContains(Reconnected->GetSnapshot(), "Restore both modules"));
+		{ return SignalRelayHudContains(State, "SCORE 000"); }));
+	PF_CHECK(Tests, SignalRelayHudContains(Reconnected->GetSnapshot(), "SCORE 000"));
+	PF_CHECK(Tests, SignalRelayHudContains(Reconnected->GetSnapshot(), "Restore both modules"));
 	Third->Disconnect();
 	Fourth->Disconnect();
 	Reconnected->Disconnect();
