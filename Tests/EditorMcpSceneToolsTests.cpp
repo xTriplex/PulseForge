@@ -706,6 +706,13 @@ namespace
 			}
 			return std::nullopt;
 		};
+		const auto Notify = [&](Json Notification)
+		{
+			const std::string Frame = Notification.dump() + "\n";
+			DWORD Written = 0;
+			return WriteFile(Handles.Input, Frame.data(), static_cast<DWORD>(Frame.size()), &Written, nullptr) != FALSE &&
+				Written == Frame.size();
+		};
 #else
 		int ChildInput[2]{ -1, -1 }, ChildOutput[2]{ -1, -1 };
 		PF_CHECK(Tests, pipe(ChildInput) == 0 && pipe(ChildOutput) == 0);
@@ -753,49 +760,78 @@ namespace
 			}
 			return std::nullopt;
 		};
-#endif
-		const Json Metadata = { { "io.modelcontextprotocol/protocolVersion", "2026-07-28" },
-			{ "io.modelcontextprotocol/clientCapabilities", Json::object() },
-			{ "io.modelcontextprotocol/clientInfo", { { "name", "PulseForge stdio client test" }, { "version", "1" } } } };
-		const auto MetaParams = [&](Json Parameters = Json::object())
+		const auto Notify = [&](Json Notification)
 		{
-			Parameters["_meta"] = Metadata;
+			const std::string Frame = Notification.dump() + "\n";
+			size_t Offset = 0;
+			while (Offset < Frame.size())
+			{
+				const ssize_t Written = write(Handles.Input, Frame.data() + Offset, Frame.size() - Offset);
+				if (Written < 0 && errno == EINTR) continue;
+				if (Written <= 0) return false;
+				Offset += static_cast<size_t>(Written);
+			}
+			return true;
+		};
+#endif
+		const Json Initialize = { { "jsonrpc", "2.0" }, { "id", 1 }, { "method", "initialize" },
+			{ "params", { { "protocolVersion", "2025-11-25" }, { "capabilities", Json::object() },
+				{ "clientInfo", { { "name", "PulseForge standard MCP regression" }, { "version", "1" } } } } } };
+		auto Initialized = Exchange(Initialize);
+		PF_CHECK(Tests, Initialized && (*Initialized)["result"]["protocolVersion"] == "2025-11-25");
+		PF_CHECK(Tests, Initialized && (*Initialized)["result"]["capabilities"]["tools"]["listChanged"] == false);
+		PF_CHECK(Tests, Initialized && (*Initialized)["result"]["serverInfo"]["name"].is_string());
+		PF_CHECK(Tests, Notify({ { "jsonrpc", "2.0" }, { "method", "notifications/initialized" } }));
+		const auto PlainParams = [&](Json Parameters = Json::object())
+		{
 			return Parameters;
 		};
-		auto Discovery = Exchange({ { "jsonrpc", "2.0" }, { "id", 1 }, { "method", "server/discover" },
-			{ "params", MetaParams() } });
-		PF_CHECK(Tests, Discovery && (*Discovery)["result"]["supportedVersions"][0] == "2026-07-28");
 		auto Tools = Exchange({ { "jsonrpc", "2.0" }, { "id", 2 }, { "method", "tools/list" },
-			{ "params", MetaParams() } });
+			{ "params", PlainParams() } });
 		PF_CHECK(Tests, Tools && (*Tools)["result"]["tools"].size() >= 14);
 		PF_CHECK(Tests, Tools && std::any_of((*Tools)["result"]["tools"].begin(), (*Tools)["result"]["tools"].end(),
 			[](const Json& Tool) { return Tool.value("name", std::string{}) == "ui.set_text"; }));
+		if (Tools)
+		{
+			const auto CreateTool = std::find_if((*Tools)["result"]["tools"].begin(), (*Tools)["result"]["tools"].end(),
+				[](const Json& Tool) { return Tool.value("name", std::string{}) == "scene.create_entity"; });
+			PF_CHECK(Tests, CreateTool != (*Tools)["result"]["tools"].end());
+			if (CreateTool != (*Tools)["result"]["tools"].end())
+			{
+				PF_CHECK(Tests, (*CreateTool)["inputSchema"]["type"] == "object");
+				const Json Required = (*CreateTool)["inputSchema"]["required"];
+				PF_CHECK(Tests, std::find(Required.begin(), Required.end(), "projectId") != Required.end());
+				PF_CHECK(Tests, std::find(Required.begin(), Required.end(), "sceneId") != Required.end());
+				PF_CHECK(Tests, std::find(Required.begin(), Required.end(), "expectedRevision") != Required.end());
+				PF_CHECK(Tests, std::find(Required.begin(), Required.end(), "name") != Required.end());
+			}
+		}
 		auto Project = Exchange({ { "jsonrpc", "2.0" }, { "id", 3 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "project.inspect" }, { "arguments", Json::object() } }) } });
+			{ "params", PlainParams({ { "name", "project.inspect" }, { "arguments", Json::object() } }) } });
 		PF_CHECK(Tests, Project && (*Project)["result"]["isError"] == false);
 		if (!Project) return;
 		const Json ProjectInfo = (*Project)["result"]["structuredContent"];
 		auto Scene = Exchange({ { "jsonrpc", "2.0" }, { "id", 4 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "scene.inspect" }, { "arguments", Json::object() } }) } });
+			{ "params", PlainParams({ { "name", "scene.inspect" }, { "arguments", Json::object() } }) } });
 		PF_CHECK(Tests, Scene && (*Scene)["result"]["structuredContent"]["dirty"] == false);
 		PF_CHECK(Tests, Scene && (*Scene)["result"]["structuredContent"]["revision"].is_number_unsigned());
 		if (!Scene) return;
 		const Json SceneInfo = (*Scene)["result"]["structuredContent"];
 		auto Created = Exchange({ { "jsonrpc", "2.0" }, { "id", 5 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "scene.create_entity" }, { "arguments", {
+			{ "params", PlainParams({ { "name", "scene.create_entity" }, { "arguments", {
 				{ "projectId", ProjectInfo["projectId"] }, { "sceneId", SceneInfo["sceneId"] },
 				{ "expectedRevision", SceneInfo["revision"] }, { "name", "MCP stdio entity" } } } }) } });
 		PF_CHECK(Tests, Created && (*Created)["result"]["isError"] == false);
 		if (Created) PF_CHECK(Tests, (*Created)["result"]["structuredContent"]["created"] == true);
 		const Json StaleRequest = { { "jsonrpc", "2.0" }, { "id", 6 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "scene.create_entity" }, { "arguments", {
+			{ "params", PlainParams({ { "name", "scene.create_entity" }, { "arguments", {
 				{ "projectId", ProjectInfo["projectId"] }, { "sceneId", SceneInfo["sceneId"] },
 				{ "expectedRevision", SceneInfo["revision"] }, { "name", "stale must not mutate" } } } }) } };
 		auto Stale = Exchange(StaleRequest);
 		PF_CHECK(Tests, Stale && (*Stale)["result"]["isError"] == true);
 		PF_CHECK(Tests, Stale && (*Stale)["result"]["structuredContent"]["error"].get<std::string>().find("stale") != std::string::npos);
 		auto SceneAfterStale = Exchange({ { "jsonrpc", "2.0" }, { "id", 21 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "scene.inspect" }, { "arguments", Json::object() } }) } });
+			{ "params", PlainParams({ { "name", "scene.inspect" }, { "arguments", Json::object() } }) } });
 		PF_CHECK(Tests, SceneAfterStale && (*SceneAfterStale)["result"]["isError"] == false);
 		PF_CHECK(Tests, SceneAfterStale &&
 			(*SceneAfterStale)["result"]["structuredContent"]["revision"] ==
@@ -805,7 +841,7 @@ namespace
 		PF_CHECK(Tests, SceneAfterStale && (*SceneAfterStale)["result"]["structuredContent"]["canUndo"] == true &&
 			(*SceneAfterStale)["result"]["structuredContent"]["canRedo"] == false);
 		auto Assets = Exchange({ { "jsonrpc", "2.0" }, { "id", 7 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "assets.list" }, { "arguments", { { "limit", 256 } } } }) } });
+			{ "params", PlainParams({ { "name", "assets.list" }, { "arguments", { { "limit", 256 } } } }) } });
 		PF_CHECK(Tests, Assets && (*Assets)["result"]["isError"] == false);
 		if (!Assets) return;
 		const auto UIRecord = std::find_if((*Assets)["result"]["structuredContent"]["assets"].begin(),
@@ -815,55 +851,55 @@ namespace
 		if (UIRecord == (*Assets)["result"]["structuredContent"]["assets"].end()) return;
 		const std::string UIAssetID = (*UIRecord)["assetId"].get<std::string>();
 		auto PlayBeforeStart = Exchange({ { "jsonrpc", "2.0" }, { "id", 14 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "play.inspect" }, { "arguments", Json::object() } }) } });
+			{ "params", PlainParams({ { "name", "play.inspect" }, { "arguments", Json::object() } }) } });
 		PF_CHECK(Tests, PlayBeforeStart && (*PlayBeforeStart)["result"]["isError"] == false &&
 			(*PlayBeforeStart)["result"]["structuredContent"]["running"] == false);
 		auto StartPlay = Exchange({ { "jsonrpc", "2.0" }, { "id", 15 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "play.start" }, { "arguments", Json::object() } }) } });
+			{ "params", PlainParams({ { "name", "play.start" }, { "arguments", Json::object() } }) } });
 		PF_CHECK(Tests, StartPlay && (*StartPlay)["result"]["isError"] == false &&
 			(*StartPlay)["result"]["structuredContent"]["running"] == true);
 		auto PlayInitial = Exchange({ { "jsonrpc", "2.0" }, { "id", 16 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "play.inspect" }, { "arguments", Json::object() } }) } });
+			{ "params", PlainParams({ { "name", "play.inspect" }, { "arguments", Json::object() } }) } });
 		PF_CHECK(Tests, PlayInitial && (*PlayInitial)["result"]["structuredContent"]["entityName"] == "MCP Play Actor" &&
 			(*PlayInitial)["result"]["structuredContent"]["translation"][0] == 0.0 &&
 			(*PlayInitial)["result"]["structuredContent"]["scriptDiagnostics"] == 0);
 		auto PlayAction = Exchange({ { "jsonrpc", "2.0" }, { "id", 17 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "play.send_action" }, { "arguments", {
+			{ "params", PlainParams({ { "name", "play.send_action" }, { "arguments", {
 				{ "actionId", "mcp.step" }, { "bindingId", "space" }, { "frames", 1 } } } }) } });
 		PF_CHECK(Tests, PlayAction && (*PlayAction)["result"]["isError"] == false &&
 			(*PlayAction)["result"]["structuredContent"]["queued"] == true);
 		auto PlayAfterAction = Exchange({ { "jsonrpc", "2.0" }, { "id", 18 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "play.inspect" }, { "arguments", Json::object() } }) } });
+			{ "params", PlainParams({ { "name", "play.inspect" }, { "arguments", Json::object() } }) } });
 		PF_CHECK(Tests, PlayAfterAction && (*PlayAfterAction)["result"]["structuredContent"]["running"] == true &&
 			(*PlayAfterAction)["result"]["structuredContent"]["translation"][0] == 1.0 &&
 			(*PlayAfterAction)["result"]["structuredContent"]["scriptDiagnostics"] == 0);
 		auto MoveAction = Exchange({ { "jsonrpc", "2.0" }, { "id", 22 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "play.send_action" }, { "arguments", {
+			{ "params", PlainParams({ { "name", "play.send_action" }, { "arguments", {
 				{ "actionId", "mcp.move" }, { "bindingId", "right" }, { "frames", 3 } } } }) } });
 		PF_CHECK(Tests, MoveAction && (*MoveAction)["result"]["isError"] == false &&
 			(*MoveAction)["result"]["structuredContent"]["queued"] == true);
 		auto PlayAfterMove = Exchange({ { "jsonrpc", "2.0" }, { "id", 23 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "play.inspect" }, { "arguments", Json::object() } }) } });
+			{ "params", PlainParams({ { "name", "play.inspect" }, { "arguments", Json::object() } }) } });
 		PF_CHECK(Tests, PlayAfterMove && (*PlayAfterMove)["result"]["structuredContent"]["running"] == true &&
 			(*PlayAfterMove)["result"]["structuredContent"]["translation"][0] == 4.0 &&
 			(*PlayAfterMove)["result"]["structuredContent"]["translation"][2] == 0.0 &&
 			(*PlayAfterMove)["result"]["structuredContent"]["scriptDiagnostics"] == 0);
 		auto StopPlay = Exchange({ { "jsonrpc", "2.0" }, { "id", 19 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "play.stop" }, { "arguments", Json::object() } }) } });
+			{ "params", PlainParams({ { "name", "play.stop" }, { "arguments", Json::object() } }) } });
 		PF_CHECK(Tests, StopPlay && (*StopPlay)["result"]["isError"] == false &&
 			(*StopPlay)["result"]["structuredContent"]["running"] == false);
 		auto PlayAfterStop = Exchange({ { "jsonrpc", "2.0" }, { "id", 20 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "play.inspect" }, { "arguments", Json::object() } }) } });
+			{ "params", PlainParams({ { "name", "play.inspect" }, { "arguments", Json::object() } }) } });
 		PF_CHECK(Tests, PlayAfterStop && (*PlayAfterStop)["result"]["structuredContent"]["running"] == false);
 		auto OpenUI = Exchange({ { "jsonrpc", "2.0" }, { "id", 8 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "ui.open" }, { "arguments", { { "assetId", UIAssetID } } } }) } });
+			{ "params", PlainParams({ { "name", "ui.open" }, { "arguments", { { "assetId", UIAssetID } } } }) } });
 		PF_CHECK(Tests, OpenUI && (*OpenUI)["result"]["isError"] == false);
 		if (!OpenUI) return;
 		const Json UIInitial = (*OpenUI)["result"]["structuredContent"];
 		PF_CHECK(Tests, UIInitial["dirty"] == false && UIInitial["canUndo"] == false && UIInitial["elementCount"] == 1);
 		const std::string UIElementID = UIInitial["elements"][0]["elementId"].get<std::string>();
 		auto UIEdit = Exchange({ { "jsonrpc", "2.0" }, { "id", 9 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "ui.set_text" }, { "arguments", {
+			{ "params", PlainParams({ { "name", "ui.set_text" }, { "arguments", {
 				{ "assetId", UIAssetID }, { "elementId", UIElementID },
 				{ "expectedRevision", UIInitial["revision"] }, { "text", "Edited through MCP stdio" } } } }) } });
 		PF_CHECK(Tests, UIEdit && (*UIEdit)["result"]["isError"] == false);
@@ -872,12 +908,12 @@ namespace
 		PF_CHECK(Tests, UIEdited["dirty"] == true && UIEdited["canUndo"] == true &&
 			UIEdited["elements"][0]["text"] == "Edited through MCP stdio");
 		auto UIStale = Exchange({ { "jsonrpc", "2.0" }, { "id", 10 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "ui.set_text" }, { "arguments", {
+			{ "params", PlainParams({ { "name", "ui.set_text" }, { "arguments", {
 				{ "assetId", UIAssetID }, { "elementId", UIElementID },
 				{ "expectedRevision", UIInitial["revision"] }, { "text", "stale UI edit" } } } }) } });
 		PF_CHECK(Tests, UIStale && (*UIStale)["result"]["isError"] == true);
 		auto UIUndo = Exchange({ { "jsonrpc", "2.0" }, { "id", 11 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "ui.undo" }, { "arguments", {
+			{ "params", PlainParams({ { "name", "ui.undo" }, { "arguments", {
 				{ "assetId", UIAssetID }, { "expectedRevision", UIEdited["revision"] } } } }) } });
 		PF_CHECK(Tests, UIUndo && (*UIUndo)["result"]["isError"] == false);
 		if (!UIUndo) return;
@@ -885,14 +921,14 @@ namespace
 		PF_CHECK(Tests, UIUndone["changed"] == true && UIUndone["canRedo"] == true &&
 			UIUndone["elements"][0]["text"] == "Before MCP edit");
 		auto UIRedo = Exchange({ { "jsonrpc", "2.0" }, { "id", 12 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "ui.redo" }, { "arguments", {
+			{ "params", PlainParams({ { "name", "ui.redo" }, { "arguments", {
 				{ "assetId", UIAssetID }, { "expectedRevision", UIUndone["revision"] } } } }) } });
 		PF_CHECK(Tests, UIRedo && (*UIRedo)["result"]["isError"] == false);
 		if (!UIRedo) return;
 		const Json UIRedone = (*UIRedo)["result"]["structuredContent"];
 		PF_CHECK(Tests, UIRedone["changed"] == true && UIRedone["elements"][0]["text"] == "Edited through MCP stdio");
 		auto UISave = Exchange({ { "jsonrpc", "2.0" }, { "id", 13 }, { "method", "tools/call" },
-			{ "params", MetaParams({ { "name", "ui.save" }, { "arguments", {
+			{ "params", PlainParams({ { "name", "ui.save" }, { "arguments", {
 				{ "assetId", UIAssetID }, { "expectedRevision", UIRedone["revision"] } } } }) } });
 		PF_CHECK(Tests, UISave && (*UISave)["result"]["isError"] == false);
 		PF_CHECK(Tests, UISave && (*UISave)["result"]["structuredContent"]["dirty"] == false);
