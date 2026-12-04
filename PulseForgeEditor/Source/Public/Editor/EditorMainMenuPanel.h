@@ -19,6 +19,7 @@ namespace PulseForgeEditor
 	enum class EditorMainMenuActionKind : uint8_t
 	{
 		NewProject,
+		NewEmptyProject,
 		OpenProject,
 		CloseProject,
 		Exit,

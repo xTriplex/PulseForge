@@ -10,6 +10,12 @@
 
 namespace PulseForgeEditor
 {
+	enum class EditorProjectCreationTemplate : uint8_t
+	{
+		Empty,
+		Starter3D
+	};
+
 	struct PreparedEditorProject
 	{
 		PulseForge::Project Project;
@@ -28,6 +34,7 @@ namespace PulseForgeEditor
 	[[nodiscard]] std::expected<PreparedEditorProject, EditorProjectPreparationError> PrepareEditorProjectOpen(
 		const std::filesystem::path& ProjectFile, PulseForge::DiagnosticRecorder* Diagnostics = nullptr);
 	[[nodiscard]] std::expected<PreparedEditorProject, EditorProjectPreparationError> PrepareEditorProjectCreation(
-		const std::filesystem::path& ProjectFile);
+		const std::filesystem::path& ProjectFile,
+		EditorProjectCreationTemplate Template = EditorProjectCreationTemplate::Empty);
 	[[nodiscard]] std::optional<std::string> CommitPreparedProjectSettings(PreparedEditorProject& Prepared);
 }

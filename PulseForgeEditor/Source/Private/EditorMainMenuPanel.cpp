@@ -41,6 +41,7 @@ namespace PulseForgeEditor
 		if (ImGui::BeginMenu("File"))
 		{
 			if (Style.MenuItem(EditorIcon::NewDocument, "New Project...")) Submit(EditorMainMenuActionKind::NewProject);
+			if (Style.MenuItem(EditorIcon::NewDocument, "New Empty Project...")) Submit(EditorMainMenuActionKind::NewEmptyProject);
 			if (Style.MenuItem(EditorIcon::FolderOpen, "Open Project...")) Submit(EditorMainMenuActionKind::OpenProject);
 			if (State.ProjectOpen && Style.MenuItem(EditorIcon::Close, "Close Project")) Submit(EditorMainMenuActionKind::CloseProject);
 			ImGui::Separator();

@@ -1,6 +1,10 @@
 #include "TestEditorSupport.h"
 
 #include "Assets/AssetTypes.h"
+#include "Assets/GltfMeshImporter.h"
+#include "Assets/MaterialAssetService.h"
+#include "Assets/AssetReferenceValidator.h"
+#include "Assets/SceneAssetService.h"
 
 namespace
 {
@@ -429,6 +433,125 @@ namespace
 			PF_CHECK(Tests, !BrokenLoad && BrokenLoad.error().Message.find("could not be opened") != std::string::npos);
 		}
 	}
+
+	void TestThreeDStarterProjectCreation(TestRunner& Tests)
+	{
+		using namespace PulseForge;
+		using namespace PulseForgeEditor;
+		const auto Identifier = UUID::Generate();
+		PF_CHECK(Tests, Identifier.has_value());
+		if (!Identifier) return;
+
+		std::error_code FileError;
+		const std::filesystem::path TemporaryDirectoryAlias = std::filesystem::temp_directory_path(FileError);
+		PF_CHECK(Tests, !FileError);
+		if (FileError) return;
+		const std::filesystem::path TemporaryDirectory = std::filesystem::canonical(TemporaryDirectoryAlias, FileError);
+		PF_CHECK(Tests, !FileError);
+		if (FileError) return;
+		const std::filesystem::path Root = TemporaryDirectory / ("PulseForge 3D Starter Test " + Identifier->ToString());
+		struct DirectoryCleanup final
+		{
+			std::filesystem::path Path;
+			~DirectoryCleanup() { std::error_code Error; std::filesystem::remove_all(Path, Error); }
+		} Cleanup{ Root };
+
+		const std::filesystem::path FirstProjectFile = Root / "First Project" / "First Project.pfproj";
+		auto FirstPrepared = PrepareEditorProjectCreation(FirstProjectFile, EditorProjectCreationTemplate::Starter3D);
+		PF_CHECK(Tests, FirstPrepared.has_value());
+		if (!FirstPrepared) return;
+		if (!FirstPrepared->StartupSceneError.empty())
+			std::cerr << "3D starter preparation reported: " << FirstPrepared->StartupSceneError << '\n';
+		PF_CHECK(Tests, FirstPrepared->StartupSceneError.empty());
+		PF_CHECK(Tests, FirstPrepared->StartupScene != nullptr);
+		PF_CHECK(Tests, FirstPrepared->StartupSceneAsset.has_value());
+		PF_CHECK(Tests, FirstPrepared->StartupScene && FirstPrepared->StartupScene->GetEntityCount() == 4);
+		if (!FirstPrepared->StartupScene || !FirstPrepared->StartupSceneAsset) return;
+
+		const AssetRegistry& FirstRegistry = FirstPrepared->Project.GetAssetRegistry();
+		const auto FirstAssets = FirstRegistry.GetAssets();
+		const auto MeshRecord = std::find_if(FirstAssets.begin(), FirstAssets.end(), [](const AssetRecord& Asset)
+			{ return Asset.ProjectRelativePath == std::filesystem::path("Assets/Models/StarterCube.gltf"); });
+		const auto MaterialRecord = std::find_if(FirstAssets.begin(), FirstAssets.end(), [](const AssetRecord& Asset)
+			{ return Asset.ProjectRelativePath == std::filesystem::path("Assets/Materials/Starter.material"); });
+		PF_CHECK(Tests, MeshRecord != FirstAssets.end());
+		PF_CHECK(Tests, MaterialRecord != FirstAssets.end());
+		if (MeshRecord == FirstAssets.end() || MaterialRecord == FirstAssets.end()) return;
+		PF_CHECK(Tests, MeshRecord->ID != MaterialRecord->ID);
+		PF_CHECK(Tests, MeshRecord->ID != *FirstPrepared->StartupSceneAsset);
+		PF_CHECK(Tests, MaterialRecord->ID != *FirstPrepared->StartupSceneAsset);
+
+		const auto ImportedCube = GltfMeshImporter::ImportStaticPrimitive(
+			MeshRecord->ID, FirstPrepared->Project.GetRootPath(), FirstRegistry);
+		PF_CHECK(Tests, ImportedCube.has_value());
+		PF_CHECK(Tests, ImportedCube && ImportedCube->Vertices.size() == 24 && ImportedCube->Indices.size() == 36);
+		const auto StarterMaterial = MaterialAssetService::Load(
+			MaterialRecord->ID, FirstPrepared->Project.GetRootPath(), FirstRegistry);
+		PF_CHECK(Tests, StarterMaterial.has_value());
+		PF_CHECK(Tests, StarterMaterial && StarterMaterial->BaseColorFactor == glm::vec4(0.18f, 0.42f, 0.72f, 1.0f));
+
+		std::optional<UUID> CameraUUID;
+		std::optional<UUID> CubeUUID;
+		for (const Entity& Object : FirstPrepared->StartupScene->GetEntities())
+		{
+			const auto Tag = Object.GetTag();
+			PF_CHECK(Tests, Tag.has_value());
+			if (!Tag) continue;
+			if (Tag->Name == "Starter Camera")
+			{
+				CameraUUID = Object.GetUUID();
+				const auto Camera = Object.GetCamera();
+				PF_CHECK(Tests, Camera && Camera->has_value() && Camera->value().IsPrimary);
+			}
+			else if (Tag->Name == "Starter Cube")
+			{
+				CubeUUID = Object.GetUUID();
+				const auto Mesh = Object.GetMeshRenderer();
+				PF_CHECK(Tests, Mesh && Mesh->has_value() && Mesh->value().MeshAsset == MeshRecord->ID &&
+					Mesh->value().MaterialAsset == MaterialRecord->ID);
+			}
+			else if (Tag->Name == "Key Light")
+			{
+				const auto Light = Object.GetDirectionalLight();
+				PF_CHECK(Tests, Light && Light->has_value());
+			}
+		}
+		PF_CHECK(Tests, CameraUUID.has_value());
+		PF_CHECK(Tests, CubeUUID.has_value());
+
+		const AssetID FirstSceneID = *FirstPrepared->StartupSceneAsset;
+		PF_CHECK(Tests, !CommitPreparedProjectSettings(*FirstPrepared).has_value());
+		const auto FirstReopened = PrepareEditorProjectOpen(FirstProjectFile);
+		if (!FirstReopened)
+			std::cerr << "3D starter reopen failed: " << FirstReopened.error().Message << '\n';
+		PF_CHECK(Tests, FirstReopened.has_value());
+		PF_CHECK(Tests, FirstReopened && FirstReopened->StartupSceneAsset == FirstSceneID);
+		PF_CHECK(Tests, FirstReopened && FirstReopened->StartupScene && FirstReopened->StartupScene->GetEntityCount() == 4);
+		if (FirstReopened && FirstReopened->StartupScene)
+		{
+			PF_CHECK(Tests, FirstReopened->StartupScene->FindEntity(*CameraUUID).has_value());
+			PF_CHECK(Tests, FirstReopened->StartupScene->FindEntity(*CubeUUID).has_value());
+			const auto References = AssetReferenceValidator::Validate(
+				*FirstReopened->StartupScene, FirstReopened->Project.GetAssetRegistry());
+			PF_CHECK(Tests, References.has_value());
+			PF_CHECK(Tests, References && References->empty());
+		}
+
+		const std::filesystem::path SecondProjectFile = Root / "Second Project" / "Second Project.pfproj";
+		auto SecondPrepared = PrepareEditorProjectCreation(SecondProjectFile, EditorProjectCreationTemplate::Starter3D);
+		PF_CHECK(Tests, SecondPrepared.has_value());
+		if (!SecondPrepared || !SecondPrepared->StartupSceneAsset) return;
+		const auto SecondAssets = SecondPrepared->Project.GetAssetRegistry().GetAssets();
+		for (const AssetRecord& Asset : FirstAssets)
+			PF_CHECK(Tests, std::none_of(SecondAssets.begin(), SecondAssets.end(), [&Asset](const AssetRecord& Other)
+				{ return Other.ID == Asset.ID; }));
+		PF_CHECK(Tests, *SecondPrepared->StartupSceneAsset != FirstSceneID);
+
+		const std::filesystem::path EmptyProjectFile = Root / "Empty Project" / "Empty Project.pfproj";
+		auto EmptyPrepared = PrepareEditorProjectCreation(EmptyProjectFile, EditorProjectCreationTemplate::Empty);
+		PF_CHECK(Tests, EmptyPrepared.has_value());
+		PF_CHECK(Tests, EmptyPrepared && EmptyPrepared->StartupScene && EmptyPrepared->StartupScene->GetEntityCount() == 0);
+	}
 	void TestBundledValidationProjectAssetRegistry(TestRunner& Tests)
 	{
 		using namespace PulseForge;
@@ -528,5 +651,6 @@ namespace
 void RunEditorProjectLoadingTests(TestRunner& Tests)
 {
 	TestEditorCommandLineAndStartupProjectLoading(Tests);
+	TestThreeDStarterProjectCreation(Tests);
 	TestBundledValidationProjectAssetRegistry(Tests);
 }

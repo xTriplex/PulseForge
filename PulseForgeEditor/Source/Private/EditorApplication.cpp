@@ -2728,14 +2728,14 @@ namespace
 			return std::move(*Result);
 		}
 
-		void CreateProject()
+		void CreateProject(PulseForgeEditor::EditorProjectCreationTemplate Template)
 		{
 			static constexpr PulseForgeEditor::EditorFileDialogFilter Filter{ "PulseForge Project", "pfproj" };
 			auto ProjectFile = ShowSaveDialog(&Filter, {}, "NewProject.pfproj");
 			if (!ProjectFile) return;
 			if (ProjectFile->extension().empty()) *ProjectFile += ".pfproj";
 			const std::filesystem::path ChosenPath = *ProjectFile;
-			QueueAfterSave([this, ChosenPath] { CreateProjectAt(ChosenPath); });
+			QueueAfterSave([this, ChosenPath, Template] { CreateProjectAt(ChosenPath, Template); });
 		}
 
 		bool ClearCurrentProjectDocumentState(std::function<void()> OnDocumentsClosed = {})
@@ -2861,9 +2861,11 @@ namespace
 			return true;
 		}
 
-		void CreateProjectAt(const std::filesystem::path& ProjectFile)
+		void CreateProjectAt(
+			const std::filesystem::path& ProjectFile,
+			PulseForgeEditor::EditorProjectCreationTemplate Template)
 		{
-			auto Created = PulseForgeEditor::PrepareEditorProjectCreation(ProjectFile);
+			auto Created = PulseForgeEditor::PrepareEditorProjectCreation(ProjectFile, Template);
 			if (!Created)
 			{
 				SetError(Created.error().Message);
@@ -2880,7 +2882,9 @@ namespace
 			if (!ActivatePreparedProject(std::move(*Created), true)) return;
 			if (!SceneError.empty()) SetError(std::move(SceneError));
 			else if (!SceneWarning.empty()) SetWarning(std::move(SceneWarning));
-			else SetStatus("Created project " + ProjectName + " with Assets/Main.scene.");
+			else if (Template == PulseForgeEditor::EditorProjectCreationTemplate::Starter3D)
+				SetStatus("Created 3D starter project " + ProjectName + " with a camera, light, ground, and starter cube.");
+			else SetStatus("Created empty project " + ProjectName + " with Assets/Main.scene.");
 		}
 
 		void OpenProject()
@@ -6735,7 +6739,10 @@ namespace
 			switch (Action.Kind)
 			{
 			case EditorMainMenuActionKind::NewProject:
-				CreateProject();
+			CreateProject(PulseForgeEditor::EditorProjectCreationTemplate::Starter3D);
+			break;
+		case EditorMainMenuActionKind::NewEmptyProject:
+			CreateProject(PulseForgeEditor::EditorProjectCreationTemplate::Empty);
 				break;
 			case EditorMainMenuActionKind::OpenProject:
 				OpenProject();
