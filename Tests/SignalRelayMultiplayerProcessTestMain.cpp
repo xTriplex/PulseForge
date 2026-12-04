@@ -8,18 +8,23 @@
 #include "TestSupport.h"
 
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -41,6 +46,152 @@ namespace
 		pid_t PID = -1;
 		std::filesystem::path Log;
 		int ExitCode = -1;
+	};
+
+	class SnapshotNetworkConditioner final
+	{
+	public:
+		~SnapshotNetworkConditioner() { Stop(); }
+		SnapshotNetworkConditioner() = default;
+		SnapshotNetworkConditioner(const SnapshotNetworkConditioner&) = delete;
+		SnapshotNetworkConditioner& operator=(const SnapshotNetworkConditioner&) = delete;
+
+		bool Bind(uint16_t ServerPort)
+		{
+			m_Socket = ::socket(AF_INET, SOCK_DGRAM, 0);
+			if (m_Socket < 0) return false;
+			const int Flags = ::fcntl(m_Socket, F_GETFL, 0);
+			if (Flags < 0 || ::fcntl(m_Socket, F_SETFL, Flags | O_NONBLOCK) != 0) return false;
+
+			sockaddr_in LocalAddress{};
+			LocalAddress.sin_family = AF_INET;
+			LocalAddress.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			LocalAddress.sin_port = 0;
+			if (::bind(m_Socket, reinterpret_cast<const sockaddr*>(&LocalAddress), sizeof(LocalAddress)) != 0) return false;
+			socklen_t AddressLength = sizeof(LocalAddress);
+			if (::getsockname(m_Socket, reinterpret_cast<sockaddr*>(&LocalAddress), &AddressLength) != 0) return false;
+			m_Port = ntohs(LocalAddress.sin_port);
+			m_ServerAddress.sin_family = AF_INET;
+			m_ServerAddress.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			m_ServerAddress.sin_port = htons(ServerPort);
+			return true;
+		}
+
+		bool Start()
+		{
+			if (m_Socket < 0 || m_Worker.joinable()) return false;
+			m_Stop.store(false, std::memory_order_relaxed);
+			m_Worker = std::thread([this] { Run(); });
+			return true;
+		}
+
+		void Stop()
+		{
+			m_Stop.store(true, std::memory_order_relaxed);
+			if (m_Worker.joinable()) m_Worker.join();
+			if (m_Socket >= 0)
+			{
+				::close(m_Socket);
+				m_Socket = -1;
+			}
+		}
+
+		[[nodiscard]] uint16_t GetPort() const noexcept { return m_Port; }
+		[[nodiscard]] uint64_t GetForwardedServerPackets() const noexcept
+		{
+			return m_ForwardedServerPackets.load(std::memory_order_relaxed);
+		}
+		[[nodiscard]] uint64_t GetDroppedServerPackets() const noexcept
+		{
+			return m_DroppedServerPackets.load(std::memory_order_relaxed);
+		}
+
+	private:
+		struct DelayedPacket final
+		{
+			std::vector<uint8_t> Bytes;
+			sockaddr_in Destination{};
+			std::chrono::steady_clock::time_point Due;
+		};
+
+		void Run()
+		{
+			std::array<uint8_t, 65536> Buffer{};
+			std::vector<DelayedPacket> Delayed;
+			uint64_t ServerPacketSequence = 0;
+			while (!m_Stop.load(std::memory_order_relaxed))
+			{
+				pollfd Descriptor{ .fd = m_Socket, .events = POLLIN };
+				const int PollResult = ::poll(&Descriptor, 1, 5);
+				if (PollResult > 0 && (Descriptor.revents & POLLIN) != 0)
+				{
+					for (;;)
+					{
+						sockaddr_in Source{};
+						socklen_t SourceLength = sizeof(Source);
+						const ssize_t ByteCount = ::recvfrom(m_Socket, Buffer.data(), Buffer.size(), 0,
+							reinterpret_cast<sockaddr*>(&Source), &SourceLength);
+						if (ByteCount < 0)
+						{
+							if (errno == EINTR) continue;
+							break;
+						}
+						const bool FromServer = Source.sin_port == m_ServerAddress.sin_port &&
+							Source.sin_addr.s_addr == m_ServerAddress.sin_addr.s_addr;
+						if (!FromServer)
+						{
+							m_ClientAddress = Source;
+							m_HasClient = true;
+							(void)::sendto(m_Socket, Buffer.data(), static_cast<size_t>(ByteCount), 0,
+								reinterpret_cast<const sockaddr*>(&m_ServerAddress), sizeof(m_ServerAddress));
+							continue;
+						}
+						if (!m_HasClient) continue;
+						const uint64_t Sequence = ++ServerPacketSequence;
+						// Leave the initial handshake untouched; then drop a deterministic 1-in-23 downlink packet.
+						if (Sequence > 12 && Sequence % 23 == 0)
+						{
+							m_DroppedServerPackets.fetch_add(1, std::memory_order_relaxed);
+							continue;
+						}
+						if (Delayed.size() >= 512)
+						{
+							m_DroppedServerPackets.fetch_add(1, std::memory_order_relaxed);
+							continue;
+						}
+						DelayedPacket Packet;
+						Packet.Bytes.assign(Buffer.begin(), Buffer.begin() + ByteCount);
+						Packet.Destination = m_ClientAddress;
+						Packet.Due = std::chrono::steady_clock::now() + std::chrono::milliseconds(18 + (Sequence % 4) * 9);
+						Delayed.push_back(std::move(Packet));
+					}
+				}
+
+				const auto Now = std::chrono::steady_clock::now();
+				for (auto It = Delayed.begin(); It != Delayed.end();)
+				{
+					if (It->Due > Now)
+					{
+						++It;
+						continue;
+					}
+					if (::sendto(m_Socket, It->Bytes.data(), It->Bytes.size(), 0,
+						reinterpret_cast<const sockaddr*>(&It->Destination), sizeof(It->Destination)) >= 0)
+						m_ForwardedServerPackets.fetch_add(1, std::memory_order_relaxed);
+					It = Delayed.erase(It);
+				}
+			}
+		}
+
+		int m_Socket = -1;
+		uint16_t m_Port = 0;
+		sockaddr_in m_ServerAddress{};
+		sockaddr_in m_ClientAddress{};
+		bool m_HasClient = false;
+		std::atomic_bool m_Stop = false;
+		std::atomic_uint64_t m_ForwardedServerPackets = 0;
+		std::atomic_uint64_t m_DroppedServerPackets = 0;
+		std::thread m_Worker;
 	};
 
 	void StopServer(ServerProcess& Server)
@@ -131,7 +282,7 @@ namespace
 	}
 
 	ClientProcess StartClient(
-		const std::filesystem::path& ContentRoot, uint16_t Port, std::string_view Role, const std::filesystem::path& Log)
+		const std::filesystem::path& ContentRoot, uint16_t EndpointPort, std::string_view Role, const std::filesystem::path& Log)
 	{
 		ClientProcess Client;
 		Client.Log = Log;
@@ -145,7 +296,7 @@ namespace
 			::close(LogFile);
 			const std::string Executable(PULSEFORGE_SIGNAL_RELAY_CLIENT_EXE);
 			const std::string Content = ContentRoot.string();
-			const std::string PortText = std::to_string(Port);
+			const std::string PortText = std::to_string(EndpointPort);
 			const std::string RoleText(Role);
 			std::array<char*, 8> Arguments{
 				const_cast<char*>(Executable.c_str()), const_cast<char*>("--content-root"),
@@ -255,9 +406,24 @@ namespace
 			StopServer(Server);
 			return;
 		}
+		SnapshotNetworkConditioner FirstConditioner;
+		SnapshotNetworkConditioner SecondConditioner;
+		const bool FirstBound = FirstConditioner.Bind(Server.Port);
+		const bool SecondBound = SecondConditioner.Bind(Server.Port);
+		PF_CHECK(Tests, FirstBound && SecondBound);
+		if (!FirstBound || !SecondBound)
+		{
+			FirstConditioner.Stop();
+			SecondConditioner.Stop();
+			StopServer(Server);
+			return;
+		}
 		std::vector<ClientProcess> Clients;
-		Clients.push_back(StartClient(Request.OutputRoot, Server.Port, "driver", Root / "driver.log"));
-		Clients.push_back(StartClient(Request.OutputRoot, Server.Port, "observer", Root / "observer.log"));
+		Clients.push_back(StartClient(Request.OutputRoot, FirstConditioner.GetPort(), "driver", Root / "driver.log"));
+		Clients.push_back(StartClient(Request.OutputRoot, SecondConditioner.GetPort(), "observer", Root / "observer.log"));
+		const bool FirstConditioned = FirstConditioner.Start();
+		const bool SecondConditioned = SecondConditioner.Start();
+		PF_CHECK(Tests, FirstConditioned && SecondConditioned);
 		const bool Finished = WaitForClients(Clients);
 		PF_CHECK(Tests, Finished);
 		for (const ClientProcess& Client : Clients)
@@ -272,6 +438,17 @@ namespace
 				PF_CHECK(Tests, Log.find("completed_rounds=3") != std::string::npos);
 			}
 		}
+		PF_CHECK(Tests, FirstConditioner.GetForwardedServerPackets() > 0);
+		PF_CHECK(Tests, SecondConditioner.GetForwardedServerPackets() > 0);
+		PF_CHECK(Tests, FirstConditioner.GetDroppedServerPackets() > 0);
+		PF_CHECK(Tests, SecondConditioner.GetDroppedServerPackets() > 0);
+		std::cout << "Signal Relay downlink impairment: delay_ms=18..45 jitter_step_ms=9 drop=1/23 after handshake; first forwarded="
+			<< FirstConditioner.GetForwardedServerPackets()
+			<< " dropped=" << FirstConditioner.GetDroppedServerPackets()
+			<< ", second forwarded=" << SecondConditioner.GetForwardedServerPackets()
+			<< " dropped=" << SecondConditioner.GetDroppedServerPackets() << '\n';
+		FirstConditioner.Stop();
+		SecondConditioner.Stop();
 		StopServer(Server);
 		PF_CHECK(Tests, Server.OutputText.find("PULSEFORGE_SERVER_STOP=PASS") != std::string::npos);
 		if (Server.OutputText.find("PULSEFORGE_SERVER_STOP=PASS") == std::string::npos)
