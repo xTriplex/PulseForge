@@ -317,6 +317,7 @@ if(BUILD_TESTING)
 	endif()
 	add_test(NAME PulseForge.ScriptingRuntime COMMAND PulseForgeScriptingRuntimeTests)
 	add_test(NAME PulseForge.SignalRelay.SourceAndCookedPlayer COMMAND PulseForgeScriptingRuntimeTests --signal-relay-only)
+	add_test(NAME PulseForge.PatternRelay.SourcePlayer COMMAND PulseForgeScriptingRuntimeTests --pattern-relay-only)
 	add_executable(PulseForgeSignalRelayMultiplayerTests
 		Tests/SignalRelayMultiplayerTestMain.cpp
 		Tests/SignalRelayCookedPlayerTests.cpp)
@@ -705,6 +706,15 @@ if(BUILD_TESTING)
 					--template-descriptor "$<TARGET_FILE_DIR:PulseForgeCookedGame>/PulseForgePlayerTemplate.json"
 					--source-project "${CMAKE_CURRENT_SOURCE_DIR}/Samples/SignalRelay/SignalRelay.pfproj")
 			set_tests_properties(PulseForge.SignalRelay.ExportedOfflinePackageInteraction
+				PROPERTIES RUN_SERIAL TRUE TIMEOUT 360 CONFIGURATIONS Debug)
+			add_test(NAME PulseForge.PatternRelay.ExportedPackageInteraction
+				COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Tests/Platform/RuntimeUIPackageAcceptance.py"
+					--scenario pattern-relay
+					--export "$<TARGET_FILE:PulseForgeExport>"
+					--template-root "${PF_COOKED_PLAYER_TEMPLATE_ROOT}"
+					--template-descriptor "$<TARGET_FILE_DIR:PulseForgeCookedGame>/PulseForgePlayerTemplate.json"
+					--source-project "${CMAKE_CURRENT_SOURCE_DIR}/Samples/PatternRelay/PatternRelay.pfproj")
+			set_tests_properties(PulseForge.PatternRelay.ExportedPackageInteraction
 				PROPERTIES RUN_SERIAL TRUE TIMEOUT 360 CONFIGURATIONS Debug)
 			if(WIN32)
 				add_test(NAME PulseForge.G29ReferenceGame.DefaultOutputLongPathInteraction

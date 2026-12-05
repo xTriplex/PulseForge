@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "actions": [
+    { "id": "pattern.pad.1", "type": "Digital", "context": "Gameplay", "bindings": [
+      { "id": "pattern.pad.1.key", "kind": "Button", "primary": "Key.Digit1", "scaleX": 1.0, "scaleY": 0.0, "deadZone": 0.0, "modifiers": [] }
+    ] },
+    { "id": "pattern.pad.2", "type": "Digital", "context": "Gameplay", "bindings": [
+      { "id": "pattern.pad.2.key", "kind": "Button", "primary": "Key.Digit2", "scaleX": 1.0, "scaleY": 0.0, "deadZone": 0.0, "modifiers": [] }
+    ] },
+    { "id": "pattern.pad.3", "type": "Digital", "context": "Gameplay", "bindings": [
+      { "id": "pattern.pad.3.key", "kind": "Button", "primary": "Key.Digit3", "scaleX": 1.0, "scaleY": 0.0, "deadZone": 0.0, "modifiers": [] }
+    ] },
+    { "id": "pattern.pad.4", "type": "Digital", "context": "Gameplay", "bindings": [
+      { "id": "pattern.pad.4.key", "kind": "Button", "primary": "Key.Digit4", "scaleX": 1.0, "scaleY": 0.0, "deadZone": 0.0, "modifiers": [] }
+    ] },
+    { "id": "pattern.retry", "type": "Digital", "context": "Gameplay", "bindings": [
+      { "id": "pattern.retry.key", "kind": "Button", "primary": "Key.R", "scaleX": 1.0, "scaleY": 0.0, "deadZone": 0.0, "modifiers": [] }
+    ] }
+  ]
+}

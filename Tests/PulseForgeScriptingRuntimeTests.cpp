@@ -8,6 +8,7 @@ void RunGameplayInputStoreTests(TestRunner& Tests);
 void RunBlueprintProgramTests(TestRunner& Tests);
 void RunBlueprintSceneRuntimeTests(TestRunner& Tests);
 void RunSignalRelaySourceProjectTests(TestRunner& Tests);
+void RunPatternRelaySourceProjectTests(TestRunner& Tests);
 void RunSignalRelayCookedPlayerTests(TestRunner& Tests);
 
 int main(int Argc, char** Argv)
@@ -18,6 +19,11 @@ int main(int Argc, char** Argv)
 	{
 		RunSignalRelaySourceProjectTests(Tests);
 		RunSignalRelayCookedPlayerTests(Tests);
+		return Tests.Finish();
+	}
+	if (Argc == 2 && std::string_view(Argv[1]) == "--pattern-relay-only")
+	{
+		RunPatternRelaySourceProjectTests(Tests);
 		return Tests.Finish();
 	}
 

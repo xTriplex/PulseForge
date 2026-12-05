@@ -279,6 +279,15 @@ public:
 			m_SignalRelayOfflinePackageAcceptance = true;
 			PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_INPUT=synthetic-mapped-gameplay");
 		}
+		if (const char* PatternRelayAcceptance = std::getenv("PULSEFORGE_PATTERN_RELAY_PACKAGE_ACCEPTANCE"))
+		{
+			if (std::string_view(PatternRelayAcceptance) != "1")
+				throw std::runtime_error("Pattern Relay package acceptance must be enabled with value '1'");
+			if (m_Configuration.NetworkServer)
+				throw std::runtime_error("Pattern Relay package acceptance cannot use a network server endpoint");
+			m_PatternRelayPackageAcceptance = true;
+			PF_INFO("PULSEFORGE_PATTERN_RELAY_PACKAGE_INPUT=synthetic-mapped-gameplay");
+		}
 		if (const char* RelayAcceptance = std::getenv("PULSEFORGE_SIGNAL_RELAY_PACKAGE_ACCEPTANCE"))
 		{
 			const std::string_view Role(RelayAcceptance);
@@ -319,7 +328,7 @@ public:
 		if (m_CookedPlayerAcceptance || m_RuntimeUIPackageAcceptance || m_G29PackageAcceptance ||
 			m_AudioMixingPackageAcceptance || PrivatePlayerNullAudio
 #if defined(PF_COOKED_RUNTIME_ONLY)
-			|| m_SignalRelayPackageAcceptance || m_SignalRelayOfflinePackageAcceptance
+			|| m_SignalRelayPackageAcceptance || m_SignalRelayOfflinePackageAcceptance || m_PatternRelayPackageAcceptance
 #endif
 		)
 		{
@@ -334,6 +343,10 @@ public:
 				PF_INFO("PULSEFORGE_G29_PACKAGE_AUDIO_BACKEND=NULL; deterministic output selected for reference-game acceptance");
 			if (m_SignalRelayOfflinePackageAcceptance)
 				PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_AUDIO_BACKEND=NULL; deterministic output selected");
+#if defined(PF_COOKED_RUNTIME_ONLY)
+			if (m_PatternRelayPackageAcceptance)
+				PF_INFO("PULSEFORGE_PATTERN_RELAY_PACKAGE_AUDIO_BACKEND=NULL; deterministic output selected");
+#endif
 			if (m_AudioMixingPackageAcceptance)
 				PF_INFO("PULSEFORGE_AUDIO_MIXING_PACKAGE_BACKEND=NULL; explicit silent output selected for package acceptance");
 		}
@@ -361,6 +374,15 @@ public:
 				PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_CONTENT=PASS; Signal Relay project, Arena startup, "
 					"and RelayModule dynamic root");
 			}
+#if defined(PF_COOKED_RUNTIME_ONLY)
+			if (m_PatternRelayPackageAcceptance)
+			{
+				if (m_CookedContent->GetProjectID().ToString() != "a7200000-0000-4000-8000-000000000001" ||
+					m_CookedContent->GetStartupScene().ToString() != "a7200000-0000-4000-8000-000000000010")
+					throw std::runtime_error("Pattern Relay package acceptance opened an unexpected cooked project or startup scene");
+				PF_INFO("PULSEFORGE_PATTERN_RELAY_PACKAGE_CONTENT=PASS; Pattern Relay project and PatternRoom startup");
+			}
+#endif
 			if (m_CookedPlayerAcceptance)
 			{
 				if (m_CookedContent->GetDynamicRoots().empty())
@@ -381,7 +403,7 @@ public:
 #if defined(PF_DEBUG)
 		if (m_CookedPlayerAcceptance || m_RuntimeUIPackageAcceptance || m_G29PackageAcceptance || m_AudioMixingPackageAcceptance
 #if defined(PF_COOKED_RUNTIME_ONLY)
-			|| m_SignalRelayOfflinePackageAcceptance
+			|| m_SignalRelayOfflinePackageAcceptance || m_PatternRelayPackageAcceptance
 #endif
 		)
 		{
@@ -395,6 +417,10 @@ public:
 				PF_INFO("PULSEFORGE_G29_PACKAGE_USER_DATA=PASS; root={}", PathToUtf8(*UserDataRoot));
 			if (m_SignalRelayOfflinePackageAcceptance)
 				PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_USER_DATA=PASS; root={}", PathToUtf8(*UserDataRoot));
+#if defined(PF_COOKED_RUNTIME_ONLY)
+			if (m_PatternRelayPackageAcceptance)
+				PF_INFO("PULSEFORGE_PATTERN_RELAY_PACKAGE_USER_DATA=PASS; root={}", PathToUtf8(*UserDataRoot));
+#endif
 			if (m_AudioMixingPackageAcceptance)
 				PF_INFO("PULSEFORGE_AUDIO_MIXING_PACKAGE_USER_DATA=PASS; root={}", PathToUtf8(*UserDataRoot));
 		}
@@ -531,6 +557,9 @@ public:
 		if (m_SignalRelayOfflinePackageAcceptance && Application.GetInputWindowID() != 0)
 			Routing.FocusedWindow = Application.GetInputWindowID();
 		AdvanceSignalRelayOfflinePackageInput(Application, DeltaTime, Routing.FocusedWindow);
+		if (m_PatternRelayPackageAcceptance && Application.GetInputWindowID() != 0)
+			Routing.FocusedWindow = Application.GetInputWindowID();
+		AdvancePatternRelayPackageInput(Application, DeltaTime, Routing.FocusedWindow);
 #endif
 		if (m_AudioMixingPackageAcceptance && Application.GetInputWindowID() != 0)
 			Routing.FocusedWindow = Application.GetInputWindowID();
@@ -607,6 +636,28 @@ public:
 			}
 			else
 				m_LoggedRuntimeFailure = false;
+			if (Advanced && m_Session->HasRuntimeUI() && !NetworkPresentationOnly)
+			{
+				const auto [FramebufferWidth, FramebufferHeight] = Application.GetWindow().GetFramebufferSize();
+				if (FramebufferWidth > 0 && FramebufferHeight > 0)
+				{
+					const PulseForge::RuntimeUIViewport Viewport{
+						.LogicalSize = { static_cast<float>(Application.GetWindow().GetWidth()),
+							static_cast<float>(Application.GetWindow().GetHeight()) },
+						.FramebufferWidth = FramebufferWidth, .FramebufferHeight = FramebufferHeight };
+					const auto Refreshed = m_Session->RefreshRuntimeUIPresentation(Viewport);
+					if (!Refreshed)
+					{
+						if (!m_LoggedRuntimeUIRefreshFailure)
+						{
+							PF_ERROR("Could not refresh Player Runtime UI: {}", Refreshed.error().Message);
+							m_LoggedRuntimeUIRefreshFailure = true;
+						}
+					}
+					else
+						m_LoggedRuntimeUIRefreshFailure = false;
+				}
+			}
 #if defined(PF_DEBUG)
 			if (m_CookedPlayerAcceptance && Advanced && Advanced->PhysicsSteps > 0 && !m_CookedRuntimeReady)
 			{
@@ -715,6 +766,7 @@ public:
 			AdvanceG29PackageAcceptanceChecks(Application);
 #if defined(PF_COOKED_RUNTIME_ONLY)
 			AdvanceSignalRelayOfflinePackageChecks(Application);
+			AdvancePatternRelayPackageChecks(Application);
 #endif
 #endif
 	}
@@ -740,6 +792,12 @@ public:
 		{
 			m_SignalRelayOfflinePackageRendered = true;
 			PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_RENDERED=PASS; cooked scene geometry and authored HUD submitted");
+		}
+		if (m_PatternRelayPackageAcceptance && !m_PatternRelayPackageRendered && m_Session &&
+			m_Session->HasRuntimeUI() && Rendered->GeometryDrawCount > 0 && Rendered->RuntimeUIQuadCount > 0)
+		{
+			m_PatternRelayPackageRendered = true;
+			PF_INFO("PULSEFORGE_PATTERN_RELAY_PACKAGE_RENDERED=PASS; cooked board geometry and authored HUD submitted");
 		}
 #endif
 		if (m_RuntimeUIPackageAcceptance && !m_RuntimeUIPackageMenuRendered && m_Session && m_Session->HasRuntimeUI())
@@ -848,6 +906,8 @@ public:
 			PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SHUTDOWN=PASS; orderly Player shutdown");
 		if (m_SignalRelayOfflinePackageComplete && !m_SignalRelayOfflinePackageFailed)
 			PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_SHUTDOWN=PASS; Player exited normally after gameplay and retry");
+		if (m_PatternRelayPackageComplete && !m_PatternRelayPackageFailed)
+			PF_INFO("PULSEFORGE_PATTERN_RELAY_PACKAGE_SHUTDOWN=PASS; Player exited normally after three rounds and retry");
 #endif
 		if (m_RuntimeUIPackageSmokeShutdownRequested) PF_INFO("PULSEFORGE_RUNTIME_UI_PACKAGE_SHUTDOWN=PASS");
 		if (m_RuntimeUIPackageAcceptanceComplete && !m_RuntimeUIPackageAcceptanceFailed)
@@ -1302,6 +1362,24 @@ private:
 		PressRetry,
 		ReleaseRetry,
 		AwaitReset,
+		Complete,
+		Failed
+	};
+
+	enum class PatternRelayPackageStage : uint8_t
+	{
+		ObserveScene,
+		WaitForInput,
+		ReleaseWrongAnswer,
+		AwaitWrongAnswer,
+		PressRetry,
+		ReleaseRetry,
+		AwaitRetry,
+		ReleasePad,
+		AwaitPad,
+		PressFinalRetry,
+		ReleaseFinalRetry,
+		AwaitFinalReset,
 		Complete,
 		Failed
 	};
@@ -1965,6 +2043,267 @@ private:
 		PF_ERROR("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE=FAIL; {}", Reason);
 		Application.RequestClose();
 	}
+
+	bool QueuePatternRelayPackageKey(PulseForge::Application& Application, PulseForge::InputWindowID Window,
+		PulseForge::InputKey Key, PulseForge::InputEventKind Kind)
+	{
+		if (!Application.GetGameplayInput().QueueEvent({ .Kind = Kind,
+			.Control = { .Device = PulseForge::InputDevice::Keyboard, .Code = static_cast<uint16_t>(Key) }, .Window = Window }))
+		{
+			FailPatternRelayPackageAcceptance(Application, "could not queue a synthetic mapped gameplay key");
+			return false;
+		}
+		PF_INFO("PULSEFORGE_PATTERN_RELAY_PACKAGE_KEY; code={} kind={} window={}",
+			static_cast<uint16_t>(Key), static_cast<unsigned int>(Kind), Window);
+		return true;
+	}
+
+	std::string ReadPatternRelayPackageHud(std::string_view ElementName) const
+	{
+		static const auto PromptID = PulseForge::UUID::Parse("a7220000-0000-4000-8000-000000000041");
+		static const auto DetailID = PulseForge::UUID::Parse("a7220000-0000-4000-8000-000000000042");
+		static const auto InputID = PulseForge::UUID::Parse("a7220000-0000-4000-8000-000000000043");
+		static const auto ScoreID = PulseForge::UUID::Parse("a7220000-0000-4000-8000-000000000044");
+		const auto& Element = ElementName == "prompt" ? PromptID :
+			(ElementName == "detail" ? DetailID : (ElementName == "input" ? InputID : ScoreID));
+		if (!Element || !m_Session) return {};
+		for (const PulseForge::RuntimeUIDrawCommand& Command : m_Session->GetRuntimeUIDrawCommands())
+			if (Command.Element == *Element) return Command.Text;
+		return {};
+	}
+
+	void AdvancePatternRelayPackageInput(
+		PulseForge::Application& Application, PulseForge::Timestep DeltaTime, PulseForge::InputWindowID Window)
+	{
+		if (!m_PatternRelayPackageAcceptance || m_PatternRelayPackageComplete || m_PatternRelayPackageFailed) return;
+		m_PatternRelayPackageElapsed += std::clamp(DeltaTime.GetSeconds(), 0.0, 0.25);
+		const uint32_t ProgressBucket = static_cast<uint32_t>(m_PatternRelayPackageElapsed / 5.0);
+		if (ProgressBucket > m_PatternRelayPackageLastProgressBucket)
+		{
+			m_PatternRelayPackageLastProgressBucket = ProgressBucket;
+			PF_INFO("PULSEFORGE_PATTERN_RELAY_PACKAGE_PROGRESS; elapsed={:.1f} round={} pad={} stage={} "
+				"prompt='{}' detail='{}' input='{}' score='{}'",
+				m_PatternRelayPackageElapsed, m_PatternRelayPackageRound + 1, m_PatternRelayPackagePad + 1,
+				static_cast<unsigned int>(m_PatternRelayPackageStage), ReadPatternRelayPackageHud("prompt"),
+				ReadPatternRelayPackageHud("detail"), ReadPatternRelayPackageHud("input"),
+				ReadPatternRelayPackageHud("score"));
+		}
+		if (m_PatternRelayPackageElapsed > 60.0)
+		{
+			FailPatternRelayPackageAcceptance(Application, "the bounded three-round interaction exceeded 60 seconds");
+			return;
+		}
+		if (!m_Session)
+		{
+			FailPatternRelayPackageAcceptance(Application, "the Player session disappeared during the interaction");
+			return;
+		}
+		if (Window == 0)
+		{
+			FailPatternRelayPackageAcceptance(Application, "the package Player has no input window for the next mapped action");
+			return;
+		}
+
+		static constexpr std::array<std::array<PulseForge::InputKey, 5>, 3> Sequences{{
+			{ PulseForge::InputKey::Digit1, PulseForge::InputKey::Digit3, PulseForge::InputKey::Digit2,
+				PulseForge::InputKey::Space, PulseForge::InputKey::Space },
+			{ PulseForge::InputKey::Digit4, PulseForge::InputKey::Digit2, PulseForge::InputKey::Digit1,
+				PulseForge::InputKey::Digit3, PulseForge::InputKey::Space },
+			{ PulseForge::InputKey::Digit2, PulseForge::InputKey::Digit4, PulseForge::InputKey::Digit1,
+				PulseForge::InputKey::Digit3, PulseForge::InputKey::Digit2 }
+		}};
+		static constexpr std::array<uint32_t, 3> SequenceLengths{ 3, 4, 5 };
+
+		switch (m_PatternRelayPackageStage)
+		{
+		case PatternRelayPackageStage::WaitForInput:
+		{
+			const std::string Prompt = ReadPatternRelayPackageHud("prompt");
+			if (Prompt == "SIGNAL LOST")
+			{
+				FailPatternRelayPackageAcceptance(Application,
+					"the authored round timer expired before the next acceptance input");
+				break;
+			}
+			if (Prompt != "REPEAT IT") break;
+			if (m_PatternRelayPackageWrongAnswer)
+			{
+				if (QueuePatternRelayPackageKey(Application, Window, PulseForge::InputKey::Digit2,
+					PulseForge::InputEventKind::Pressed))
+					m_PatternRelayPackageStage = PatternRelayPackageStage::ReleaseWrongAnswer;
+				break;
+			}
+			if (m_PatternRelayPackageRound >= Sequences.size() ||
+				m_PatternRelayPackagePad >= SequenceLengths[m_PatternRelayPackageRound])
+			{
+				FailPatternRelayPackageAcceptance(Application, "the acceptance sequence exceeded the authored pattern bounds");
+				break;
+			}
+			if (QueuePatternRelayPackageKey(Application, Window,
+				Sequences[m_PatternRelayPackageRound][m_PatternRelayPackagePad], PulseForge::InputEventKind::Pressed))
+				m_PatternRelayPackageStage = PatternRelayPackageStage::ReleasePad;
+			break;
+		}
+		case PatternRelayPackageStage::ReleaseWrongAnswer:
+			if (QueuePatternRelayPackageKey(Application, Window, PulseForge::InputKey::Digit2,
+				PulseForge::InputEventKind::Released))
+				m_PatternRelayPackageStage = PatternRelayPackageStage::AwaitWrongAnswer;
+			break;
+		case PatternRelayPackageStage::PressRetry:
+			if (QueuePatternRelayPackageKey(Application, Window, PulseForge::InputKey::R,
+				PulseForge::InputEventKind::Pressed))
+				m_PatternRelayPackageStage = PatternRelayPackageStage::ReleaseRetry;
+			break;
+		case PatternRelayPackageStage::ReleaseRetry:
+			if (QueuePatternRelayPackageKey(Application, Window, PulseForge::InputKey::R,
+				PulseForge::InputEventKind::Released))
+				m_PatternRelayPackageStage = PatternRelayPackageStage::AwaitRetry;
+			break;
+		case PatternRelayPackageStage::ReleasePad:
+			if (QueuePatternRelayPackageKey(Application, Window,
+				Sequences[m_PatternRelayPackageRound][m_PatternRelayPackagePad], PulseForge::InputEventKind::Released))
+				m_PatternRelayPackageStage = PatternRelayPackageStage::AwaitPad;
+			break;
+		case PatternRelayPackageStage::PressFinalRetry:
+			if (QueuePatternRelayPackageKey(Application, Window, PulseForge::InputKey::R,
+				PulseForge::InputEventKind::Pressed))
+				m_PatternRelayPackageStage = PatternRelayPackageStage::ReleaseFinalRetry;
+			break;
+		case PatternRelayPackageStage::ReleaseFinalRetry:
+			if (QueuePatternRelayPackageKey(Application, Window, PulseForge::InputKey::R,
+				PulseForge::InputEventKind::Released))
+				m_PatternRelayPackageStage = PatternRelayPackageStage::AwaitFinalReset;
+			break;
+		case PatternRelayPackageStage::ObserveScene:
+		case PatternRelayPackageStage::AwaitWrongAnswer:
+		case PatternRelayPackageStage::AwaitRetry:
+		case PatternRelayPackageStage::AwaitPad:
+		case PatternRelayPackageStage::AwaitFinalReset:
+		case PatternRelayPackageStage::Complete:
+		case PatternRelayPackageStage::Failed:
+			break;
+		}
+	}
+
+	void AdvancePatternRelayPackageChecks(PulseForge::Application& Application)
+	{
+		if (!m_PatternRelayPackageAcceptance || m_PatternRelayPackageComplete || m_PatternRelayPackageFailed || !m_Session)
+			return;
+
+		const std::string Prompt = ReadPatternRelayPackageHud("prompt");
+		const std::string Detail = ReadPatternRelayPackageHud("detail");
+		const std::string Score = ReadPatternRelayPackageHud("score");
+		switch (m_PatternRelayPackageStage)
+		{
+		case PatternRelayPackageStage::ObserveScene:
+			if (m_Session->GetActiveSceneAsset() &&
+				m_Session->GetActiveSceneAsset()->ToString() == "a7200000-0000-4000-8000-000000000010" &&
+				m_Session->HasRuntimeUI() && Prompt == "WATCH THE SEQUENCE" &&
+				Score.find("ROUND 1 / 3") == 0 && Score.find("SCORE 000") != std::string::npos)
+			{
+				m_PatternRelayPackageStage = PatternRelayPackageStage::WaitForInput;
+				PF_INFO("PULSEFORGE_PATTERN_RELAY_PACKAGE_GAMEPLAY=PASS; cooked PatternRoom and authored Runtime UI are active");
+			}
+			break;
+		case PatternRelayPackageStage::AwaitWrongAnswer:
+			if (Prompt == "SIGNAL LOST" && Detail == "PRESS R TO TRY AGAIN" &&
+				Score.find("SCORE 000     STREAK 0") != std::string::npos)
+			{
+				m_PatternRelayPackageStage = PatternRelayPackageStage::PressRetry;
+				PF_INFO("PULSEFORGE_PATTERN_RELAY_PACKAGE_WRONG_ANSWER=PASS; an incorrect mapped pad ended the round");
+			}
+			break;
+		case PatternRelayPackageStage::AwaitRetry:
+			if (Prompt == "WATCH THE SEQUENCE" && Detail == "1   -   3   -   2" &&
+				Score.find("ROUND 1 / 3") == 0 && Score.find("SCORE 000     STREAK 0") != std::string::npos)
+			{
+				m_PatternRelayPackageWrongAnswer = false;
+				m_PatternRelayPackageStage = PatternRelayPackageStage::WaitForInput;
+				PF_INFO("PULSEFORGE_PATTERN_RELAY_PACKAGE_RETRY=PASS; wrong-answer retry restored round one and cleared the score");
+			}
+			break;
+		case PatternRelayPackageStage::AwaitPad:
+		{
+			if (Prompt == "SIGNAL LOST")
+			{
+				FailPatternRelayPackageAcceptance(Application,
+					"the authored round timer expired while waiting for the accepted pad result");
+				break;
+			}
+			static constexpr std::array<std::array<int, 5>, 3> Scores{{
+				{ 10, 20, 130, 0, 0 }, { 140, 150, 160, 270, 0 }, { 280, 290, 300, 310, 420 } }};
+			static constexpr std::array<int, 3> StreaksAfterRound{ 1, 2, 3 };
+			std::string ScoreDigits = std::to_string(Scores[m_PatternRelayPackageRound][m_PatternRelayPackagePad]);
+			ScoreDigits.insert(ScoreDigits.begin(), 3 - ScoreDigits.size(), '0');
+			const bool CompletesRound = m_PatternRelayPackagePad + 1 ==
+				(m_PatternRelayPackageRound == 0 ? 3u : (m_PatternRelayPackageRound == 1 ? 4u : 5u));
+			const int ExpectedStreak = CompletesRound ? StreaksAfterRound[m_PatternRelayPackageRound] :
+				static_cast<int>(m_PatternRelayPackageRound);
+			const std::string ExpectedScore = "SCORE " + ScoreDigits + "     STREAK " + std::to_string(ExpectedStreak);
+			if (Score.find(ExpectedScore) == std::string::npos) break;
+
+			if (CompletesRound)
+			{
+				if (m_PatternRelayPackageRound == 0)
+					PF_INFO("PULSEFORGE_PATTERN_RELAY_PACKAGE_SCORE_130=PASS; round one score and streak matched");
+				else if (m_PatternRelayPackageRound == 1)
+					PF_INFO("PULSEFORGE_PATTERN_RELAY_PACKAGE_SCORE_270=PASS; round two score and streak matched");
+				else
+				{
+					if (Prompt != "PATTERN MASTER" || Detail != "THREE ROUNDS COMPLETE")
+						break;
+					PF_INFO("PULSEFORGE_PATTERN_RELAY_PACKAGE_SCORE_420=PASS; three rounds won with streak three");
+					PF_INFO("PULSEFORGE_PATTERN_RELAY_PACKAGE_WIN=PASS; final result displayed in the authored HUD");
+					m_PatternRelayPackageStage = PatternRelayPackageStage::PressFinalRetry;
+					break;
+				}
+				++m_PatternRelayPackageRound;
+				m_PatternRelayPackagePad = 0;
+				m_PatternRelayPackageStage = PatternRelayPackageStage::WaitForInput;
+			}
+			else
+			{
+				++m_PatternRelayPackagePad;
+				m_PatternRelayPackageStage = PatternRelayPackageStage::WaitForInput;
+			}
+			break;
+		}
+		case PatternRelayPackageStage::AwaitFinalReset:
+			if (Prompt == "WATCH THE SEQUENCE" && Detail == "1   -   3   -   2" &&
+				Score.find("ROUND 1 / 3") == 0 && Score.find("SCORE 000     STREAK 0") != std::string::npos)
+			{
+				m_PatternRelayPackageStage = PatternRelayPackageStage::Complete;
+				m_PatternRelayPackageComplete = true;
+				PF_INFO("PULSEFORGE_PATTERN_RELAY_PACKAGE_RETRY_RESET=PASS; final retry restored the initial state");
+				PF_INFO("PULSEFORGE_PATTERN_RELAY_PACKAGE=PASS; wrong-answer recovery, three rounds, and final reset completed");
+				Application.RequestClose();
+			}
+			break;
+		case PatternRelayPackageStage::WaitForInput:
+		case PatternRelayPackageStage::ReleaseWrongAnswer:
+		case PatternRelayPackageStage::PressRetry:
+		case PatternRelayPackageStage::ReleaseRetry:
+		case PatternRelayPackageStage::ReleasePad:
+		case PatternRelayPackageStage::PressFinalRetry:
+		case PatternRelayPackageStage::ReleaseFinalRetry:
+		case PatternRelayPackageStage::Complete:
+		case PatternRelayPackageStage::Failed:
+			break;
+		}
+	}
+
+	void FailPatternRelayPackageAcceptance(PulseForge::Application& Application, std::string_view Reason)
+	{
+		if (m_PatternRelayPackageFailed) return;
+		const PatternRelayPackageStage FailedStage = m_PatternRelayPackageStage;
+		m_PatternRelayPackageFailed = true;
+		m_PatternRelayPackageStage = PatternRelayPackageStage::Failed;
+		PF_ERROR("PULSEFORGE_PATTERN_RELAY_PACKAGE=FAIL; round={} pad={} stage={} prompt='{}' detail='{}' score='{}'; {}",
+			m_PatternRelayPackageRound + 1, m_PatternRelayPackagePad + 1,
+			static_cast<unsigned int>(FailedStage), ReadPatternRelayPackageHud("prompt"),
+			ReadPatternRelayPackageHud("detail"), ReadPatternRelayPackageHud("score"), Reason);
+		Application.RequestClose();
+	}
 #endif
 
 	void AdvanceRuntimeUIPackageAcceptanceChecks(PulseForge::Application& Application)
@@ -2169,6 +2508,7 @@ private:
 	bool m_LoggedPrepareFailure = false;
 	bool m_LoggedRenderFailure = false;
 	bool m_LoggedRuntimeFailure = false;
+	bool m_LoggedRuntimeUIRefreshFailure = false;
 	bool m_LoggedSceneDraw = false;
 	bool m_PlayerSmokeExitAfterRender = false;
 	bool m_PlayerSmokeShutdownRequested = false;
@@ -2223,6 +2563,17 @@ private:
 	bool m_SignalRelayOfflinePackageRendered = false;
 	SignalRelayOfflinePackageStage m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::ObserveArena;
 	double m_SignalRelayOfflinePackageElapsed = 0.0;
+	bool m_PatternRelayPackageAcceptance = false;
+	bool m_PatternRelayPackageComplete = false;
+	bool m_PatternRelayPackageFailed = false;
+	bool m_PatternRelayPackageRendered = false;
+	bool m_PatternRelayPackageWrongAnswer = true;
+	uint32_t m_PatternRelayPackageRound = 0;
+	uint32_t m_PatternRelayPackagePad = 0;
+	uint32_t m_PatternRelayPackageLastProgressBucket = 0;
+	int m_PatternRelayPackageExpectedScore = 0;
+	PatternRelayPackageStage m_PatternRelayPackageStage = PatternRelayPackageStage::ObserveScene;
+	double m_PatternRelayPackageElapsed = 0.0;
 	bool m_SignalRelayPackageAcceptance = false;
 	bool m_SignalRelayPackageDriver = false;
 	bool m_SignalRelayPackageLateObserver = false;

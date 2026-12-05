@@ -1983,6 +1983,138 @@ namespace
 		PF_CHECK(Tests, RestartedPosition && RestartedPosition->Translation == glm::vec3(-3.0f, 0.55f, 0.0f));
 		Session.Stop();
 	}
+
+	void TestPatternRelaySourceProjectRound(TestRunner& Tests)
+	{
+		using namespace PulseForge;
+		const auto FixtureID = UUID::Generate();
+		PF_CHECK(Tests, FixtureID.has_value());
+		if (!FixtureID) return;
+		std::error_code Error;
+		const auto TemporaryRoot = std::filesystem::canonical(std::filesystem::temp_directory_path(Error), Error);
+		PF_CHECK(Tests, !Error);
+		if (Error) return;
+		const auto FixtureRoot = TemporaryRoot / ("PulseForge Pattern Relay Source " + FixtureID->ToString());
+		struct FixtureCleanup final
+		{
+			std::filesystem::path Path;
+			~FixtureCleanup() { std::error_code Error; std::filesystem::remove_all(Path, Error); }
+		} Cleanup{ FixtureRoot };
+		std::filesystem::create_directories(FixtureRoot.parent_path(), Error);
+		PF_CHECK(Tests, !Error);
+		if (Error) return;
+		std::filesystem::copy(
+			std::filesystem::path(PULSEFORGE_TEST_SOURCE_DIR) / "Samples" / "PatternRelay",
+			FixtureRoot, std::filesystem::copy_options::recursive, Error);
+		PF_CHECK(Tests, !Error);
+		if (Error) return;
+		const std::filesystem::path ProjectFile = FixtureRoot / "PatternRelay.pfproj";
+		auto Project = Project::Open(ProjectFile);
+		PF_CHECK(Tests, Project.has_value());
+		if (!Project) return;
+
+		GameplayInputService GameplayInput;
+		auto InputMap = LoadProjectGameplayActionMap(Project->GetRootPath());
+		PF_CHECK(Tests, InputMap.has_value());
+		if (!InputMap) return;
+		PF_CHECK(Tests, GameplayInput.SetActionMap(std::move(*InputMap)).has_value());
+
+		SceneRuntimeDesc RuntimeDescription;
+		RuntimeDescription.Audio.OutputBackend = AudioOutputBackend::Null;
+		SceneRuntimeServices RuntimeServices{ .GameplayInput = &GameplayInput };
+		PlayerSession Session(ProjectFile, RuntimeDescription, RuntimeServices);
+		const auto Started = Session.Start();
+		if (!Started) std::cerr << "PatternRelay start error: " << Started.error().Message << '\n';
+		PF_CHECK(Tests, Started.has_value());
+		if (!Session.IsRunning()) return;
+
+		InputRoutingState Routing;
+		Routing.FocusedWindow = 1;
+		Routing.Contexts[0] = { InputContext::Gameplay, InputDeviceMask::Keyboard, 1, true };
+		Routing.ContextCount = 1;
+		const auto AdvanceFrame = [&](double DeltaTime = 1.0 / 60.0)
+		{
+			GameplayInput.PublishFrame(Routing);
+			if (!Session.Advance(Timestep(DeltaTime))) return false;
+			return Session.RefreshRuntimeUIPresentation({ .LogicalSize = { 1280.0f, 720.0f },
+				.FramebufferWidth = 1280, .FramebufferHeight = 720 }).has_value();
+		};
+		const auto SendKey = [&](InputKey Key)
+		{
+			const InputControl Control{ InputDevice::Keyboard, static_cast<uint16_t>(Key) };
+			return GameplayInput.QueueEvent({ .Kind = InputEventKind::Pressed, .Control = Control, .Window = 1 }) &&
+				AdvanceFrame() && GameplayInput.QueueEvent({ .Kind = InputEventKind::Released, .Control = Control, .Window = 1 }) &&
+				AdvanceFrame();
+		};
+		const auto FindHudText = [&Session](std::string_view ElementText) -> std::string
+		{
+			const auto Element = UUID::Parse(ElementText);
+			if (!Element) return {};
+			for (const RuntimeUIDrawCommand& Command : Session.GetRuntimeUIDrawCommands())
+				if (Command.Element == *Element) return Command.Text;
+			return {};
+		};
+		constexpr std::string_view PromptID = "a7220000-0000-4000-8000-000000000041";
+		constexpr std::string_view DetailID = "a7220000-0000-4000-8000-000000000042";
+		constexpr std::string_view InputID = "a7220000-0000-4000-8000-000000000043";
+		constexpr std::string_view ScoreID = "a7220000-0000-4000-8000-000000000044";
+
+		PF_CHECK(Tests, AdvanceFrame());
+		PF_CHECK(Tests, FindHudText(PromptID) == "WATCH THE SEQUENCE");
+		PF_CHECK(Tests, FindHudText(DetailID) == "1   -   3   -   2");
+		PF_CHECK(Tests, FindHudText(ScoreID).find("ROUND 1 / 3     TIME 12.0     SCORE 000     STREAK 0") == 0);
+		PF_CHECK(Tests, AdvanceFrame(3.1));
+		PF_CHECK(Tests, FindHudText(PromptID) == "REPEAT IT");
+		PF_CHECK(Tests, FindHudText(InputID) == "INPUT  _  _  _  _  _");
+		PF_CHECK(Tests, SendKey(InputKey::Digit2)); // The opening sequence starts at pad 1.
+		PF_CHECK(Tests, FindHudText(PromptID) == "SIGNAL LOST");
+		PF_CHECK(Tests, FindHudText(ScoreID).find("SCORE 000     STREAK 0") != std::string::npos);
+
+		PF_CHECK(Tests, SendKey(InputKey::R));
+		PF_CHECK(Tests, FindHudText(PromptID) == "WATCH THE SEQUENCE");
+		PF_CHECK(Tests, FindHudText(ScoreID).find("ROUND 1 / 3     TIME 12.0     SCORE 000     STREAK 0") == 0);
+		PF_CHECK(Tests, AdvanceFrame(12.1));
+		PF_CHECK(Tests, FindHudText(PromptID) == "SIGNAL LOST");
+		PF_CHECK(Tests, FindHudText(DetailID) == "PRESS R TO TRY AGAIN");
+
+		PF_CHECK(Tests, SendKey(InputKey::R));
+		constexpr std::array<std::array<InputKey, 5>, 3> SequenceKeys{{
+			{ InputKey::Digit1, InputKey::Digit3, InputKey::Digit2, InputKey::Space, InputKey::Space },
+			{ InputKey::Digit4, InputKey::Digit2, InputKey::Digit1, InputKey::Digit3, InputKey::Space },
+			{ InputKey::Digit2, InputKey::Digit4, InputKey::Digit1, InputKey::Digit3, InputKey::Digit2 }
+		}};
+		constexpr std::array<size_t, 3> SequenceLengths{ 3, 4, 5 };
+		constexpr std::array<std::array<int, 5>, 3> ExpectedScores{{
+			{ 10, 20, 130, 0, 0 }, { 140, 150, 160, 270, 0 }, { 280, 290, 300, 310, 420 } }};
+		constexpr std::array<std::string_view, 3> ScoreStates{
+			"SCORE 130     STREAK 1", "SCORE 270     STREAK 2", "SCORE 420     STREAK 3" };
+		for (size_t Round = 0; Round < SequenceKeys.size(); ++Round)
+		{
+			PF_CHECK(Tests, AdvanceFrame(3.1));
+			PF_CHECK(Tests, FindHudText(PromptID) == "REPEAT IT");
+			for (size_t Pad = 0; Pad < SequenceLengths[Round]; ++Pad)
+			{
+				PF_CHECK(Tests, SendKey(SequenceKeys[Round][Pad]));
+				std::string ExpectedScoreDigits = std::to_string(ExpectedScores[Round][Pad]);
+				ExpectedScoreDigits.insert(ExpectedScoreDigits.begin(), 3 - ExpectedScoreDigits.size(), '0');
+				const size_t RoundCompleted = Pad + 1 == SequenceLengths[Round] ? 1u : 0u;
+				const std::string ExpectedPadScore = "SCORE " + ExpectedScoreDigits + "     STREAK " +
+					std::to_string(Round + RoundCompleted);
+				PF_CHECK(Tests, FindHudText(ScoreID).find(ExpectedPadScore) != std::string::npos);
+			}
+			PF_CHECK(Tests, FindHudText(ScoreID).find(ScoreStates[Round]) != std::string::npos);
+			if (Round + 1 < SequenceKeys.size())
+			{
+				const std::string ExpectedRound = "ROUND " + std::to_string(Round + 2) + " / 3     TIME 12.0";
+				PF_CHECK(Tests, FindHudText(ScoreID).find(ExpectedRound) == 0);
+				PF_CHECK(Tests, FindHudText(PromptID) == "WATCH THE SEQUENCE");
+			}
+		}
+		PF_CHECK(Tests, FindHudText(PromptID) == "PATTERN MASTER");
+		PF_CHECK(Tests, FindHudText(DetailID) == "THREE ROUNDS COMPLETE");
+		PF_CHECK(Tests, FindHudText(ScoreID).find("SCORE 420     STREAK 3") != std::string::npos);
+		Session.Stop();
+	}
 } // namespace
 
 void RunPlayerSessionTests(TestRunner& Tests)
@@ -1993,9 +2125,15 @@ void RunPlayerSessionTests(TestRunner& Tests)
 	TestCookedPlayerSessionDoesNotOpenSourceProject(Tests);
 	TestCookedPlayerReconcilesLiveBlueprintBindingAndRetiresTimer(Tests);
 	TestSignalRelaySourceProjectRound(Tests);
+	TestPatternRelaySourceProjectRound(Tests);
 }
 
 void RunSignalRelaySourceProjectTests(TestRunner& Tests)
 {
 	TestSignalRelaySourceProjectRound(Tests);
+}
+
+void RunPatternRelaySourceProjectTests(TestRunner& Tests)
+{
+	TestPatternRelaySourceProjectRound(Tests);
 }

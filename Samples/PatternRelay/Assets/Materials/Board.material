@@ -1,0 +1,10 @@
+{
+  "format": "PulseForgeMaterial",
+  "version": 3,
+  "baseColorFactor": [0.035, 0.09, 0.14, 1.0],
+  "metallicFactor": 0.2,
+  "roughnessFactor": 0.72,
+  "normalScale": 1.0,
+  "occlusionStrength": 1.0,
+  "emissiveFactor": [0.0, 0.01, 0.025]
+}

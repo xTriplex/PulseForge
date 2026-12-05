@@ -1,0 +1,70 @@
+{
+  "format": "PulseForgeScene",
+  "version": 14,
+  "entities": [
+    {
+      "uuid": "a7210000-0000-4000-8000-000000000010",
+      "tag": { "name": "Pattern Room Camera" },
+      "transform": { "translation": [0.0, 11.0, 8.0], "rotation": [0.90630779, -0.42261826, 0.0, 0.0], "scale": [1.0, 1.0, 1.0] },
+      "camera": { "verticalFovRadians": 0.78539816, "nearClipPlane": 0.1, "farClipPlane": 100.0, "primary": true, "projection": "orthographic", "orthographicHeight": 14.0 },
+      "audioListener": { "primary": true },
+      "parent": null
+    },
+    {
+      "uuid": "a7210000-0000-4000-8000-000000000011",
+      "tag": { "name": "Pattern Room Light" },
+      "transform": { "translation": [0.0, 8.0, 1.0], "rotation": [0.92387953, -0.38268343, 0.0, 0.0], "scale": [1.0, 1.0, 1.0] },
+      "directionalLight": { "color": [0.65, 0.82, 1.0], "intensity": 2.0, "castShadows": true, "shadowDistance": 25.0, "shadowBias": 1.0, "shadowNormalBias": 0.025, "shadowSoftness": 1.0 },
+      "parent": null
+    },
+    {
+      "uuid": "a7210000-0000-4000-8000-000000000012",
+      "tag": { "name": "Pattern Board" },
+      "transform": { "translation": [0.0, -0.25, 0.0], "rotation": [1.0, 0.0, 0.0, 0.0], "scale": [8.0, 0.5, 5.0] },
+      "meshRenderer": { "meshAsset": "a7200000-0000-4000-8000-000000000020", "materialAsset": "a7200000-0000-4000-8000-000000000030" },
+      "parent": null
+    },
+    {
+      "uuid": "a7210000-0000-4000-8000-000000000013",
+      "tag": { "name": "Pad One - Red" },
+      "transform": { "translation": [-3.0, 0.55, 0.0], "rotation": [1.0, 0.0, 0.0, 0.0], "scale": [1.1, 1.1, 1.1] },
+      "meshRenderer": { "meshAsset": "a7200000-0000-4000-8000-000000000020", "materialAsset": "a7200000-0000-4000-8000-000000000031" },
+      "parent": null
+    },
+    {
+      "uuid": "a7210000-0000-4000-8000-000000000014",
+      "tag": { "name": "Pad Two - Amber" },
+      "transform": { "translation": [-1.0, 0.55, 0.0], "rotation": [1.0, 0.0, 0.0, 0.0], "scale": [1.1, 1.1, 1.1] },
+      "meshRenderer": { "meshAsset": "a7200000-0000-4000-8000-000000000020", "materialAsset": "a7200000-0000-4000-8000-000000000032" },
+      "parent": null
+    },
+    {
+      "uuid": "a7210000-0000-4000-8000-000000000015",
+      "tag": { "name": "Pad Three - Cyan" },
+      "transform": { "translation": [1.0, 0.55, 0.0], "rotation": [1.0, 0.0, 0.0, 0.0], "scale": [1.1, 1.1, 1.1] },
+      "meshRenderer": { "meshAsset": "a7200000-0000-4000-8000-000000000020", "materialAsset": "a7200000-0000-4000-8000-000000000033" },
+      "parent": null
+    },
+    {
+      "uuid": "a7210000-0000-4000-8000-000000000016",
+      "tag": { "name": "Pad Four - Violet" },
+      "transform": { "translation": [3.0, 0.55, 0.0], "rotation": [1.0, 0.0, 0.0, 0.0], "scale": [1.1, 1.1, 1.1] },
+      "meshRenderer": { "meshAsset": "a7200000-0000-4000-8000-000000000020", "materialAsset": "a7200000-0000-4000-8000-000000000034" },
+      "parent": null
+    },
+    {
+      "uuid": "a7210000-0000-4000-8000-000000000017",
+      "tag": { "name": "Pattern Relay Controller" },
+      "transform": { "translation": [0.0, 0.0, 0.0], "rotation": [1.0, 0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0] },
+      "script": { "asset": "a7200000-0000-4000-8000-000000000012", "enabled": true },
+      "parent": null
+    },
+    {
+      "uuid": "a7210000-0000-4000-8000-000000000018",
+      "tag": { "name": "Pattern Relay HUD" },
+      "transform": { "translation": [0.0, 0.0, 0.0], "rotation": [1.0, 0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0] },
+      "runtimeUICanvas": { "documentAsset": "a7200000-0000-4000-8000-000000000011", "enabled": true, "inputPolicy": "passive" },
+      "parent": null
+    }
+  ]
+}
