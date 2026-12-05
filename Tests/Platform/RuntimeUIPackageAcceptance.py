@@ -41,6 +41,18 @@ G29_REQUIRED_MARKERS = (
     "PULSEFORGE_G29_PACKAGE_ACCEPTANCE=PASS",
     "PULSEFORGE_G29_PACKAGE_SHUTDOWN=PASS",
 )
+SIGNAL_RELAY_OFFLINE_REQUIRED_MARKERS = (
+    "PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_CONTENT=PASS",
+    "PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_GAMEPLAY=PASS",
+    "PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_RENDERED=PASS",
+    "PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_SCORE_050=PASS",
+    "PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_MOVE=PASS",
+    "PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_SCORE_100=PASS",
+    "PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_WIN=PASS",
+    "PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_RETRY=PASS",
+    "PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE=PASS",
+    "PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_SHUTDOWN=PASS",
+)
 
 
 def run(command: list[str], cwd: Path, timeout: int, log: Path | None = None,
@@ -313,7 +325,7 @@ def main() -> int:
     parser.add_argument("--template-root", type=Path)
     parser.add_argument("--template-descriptor", type=Path)
     parser.add_argument("--source-project", type=Path)
-    parser.add_argument("--scenario", choices=("runtime-ui", "g29"), default="runtime-ui")
+    parser.add_argument("--scenario", choices=("runtime-ui", "g29", "signal-relay-offline"), default="runtime-ui")
     parser.add_argument("--configuration", choices=("Debug", "Release"), default="Debug")
     parser.add_argument("--default-output", action="store_true",
                         help="exercise the editor's per-user default export destination")
@@ -369,7 +381,7 @@ def main() -> int:
 
     for path in (args.export, args.template_root, args.template_descriptor, args.source_project):
         if not path.exists():
-            raise RuntimeError(f"required G18 package input is missing: {path}")
+            raise RuntimeError(f"required exported package input is missing: {path}")
 
     temporary_parent = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())).resolve()
     temporary_parent.mkdir(parents=True, exist_ok=True)
@@ -383,22 +395,28 @@ def main() -> int:
         project_file = project_root / args.source_project.name
         project = json.loads(project_file.read_text(encoding="utf-8"))
         is_g29 = args.scenario == "g29"
-        prefix = "G29" if is_g29 else "G18"
+        is_signal_relay_offline = args.scenario == "signal-relay-offline"
+        prefix = "SignalRelayOffline" if is_signal_relay_offline else ("G29" if is_g29 else "G18")
         target_platform, architecture, executable_relative_path = export_target(sys.platform)
         profile = {
             "format": "PulseForgeBuildProfile",
             "version": 1,
-            "profileId": "b0290000-0000-4000-8000-0000000001f0" if is_g29 else "b0180000-0000-4000-8000-0000000001f0",
-            "displayName": "G29 Reference Game Package Acceptance" if is_g29 else "G18 Runtime UI Package Acceptance",
+            "profileId": ("b0210000-0000-4000-8000-0000000001f0" if is_signal_relay_offline else
+                          ("b0290000-0000-4000-8000-0000000001f0" if is_g29 else
+                           "b0180000-0000-4000-8000-0000000001f0")),
+            "displayName": ("Signal Relay Offline Player Package Acceptance" if is_signal_relay_offline else
+                            ("G29 Reference Game Package Acceptance" if is_g29 else
+                             "G18 Runtime UI Package Acceptance")),
             "targetPlatform": target_platform,
             "architecture": architecture,
             "configuration": args.configuration,
             "renderer": "Vulkan",
             "startupScene": project["startScene"],
-            # Runtime Lua chooses the gameplay scene by stable asset ID, so the package
-            # profile must declare it as a dynamic cook root.
-            "dynamicRoots": ["b0180000-0000-4000-8000-000000000011"],
-            "defaultOutputPath": "Build/Exports/G29Acceptance" if is_g29 else "Build/Exports/G18Acceptance",
+            # Include each sample's runtime-loaded asset in the package's dynamic roots.
+            "dynamicRoots": (["a7100000-0000-4000-8000-000000000021"] if is_signal_relay_offline else
+                             ["b0180000-0000-4000-8000-000000000011"]),
+            "defaultOutputPath": ("Build/Exports/SignalRelayOfflineAcceptance" if is_signal_relay_offline else
+                                  ("Build/Exports/G29Acceptance" if is_g29 else "Build/Exports/G18Acceptance")),
             "window": {"width": 960, "height": 540},
         }
         profile_path = root / f"{prefix} Acceptance.pfbuildprofile"
@@ -475,6 +493,8 @@ def main() -> int:
             configure_linux_xvfb_environment(environment)
         if is_g29:
             environment["PULSEFORGE_G29_PACKAGE_ACCEPTANCE"] = "1"
+        elif is_signal_relay_offline:
+            environment["PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_ACCEPTANCE"] = "1"
         else:
             environment["PULSEFORGE_RUNTIME_UI_PACKAGE_ACCEPTANCE"] = "1"
         user_data = Path(environment["PULSEFORGE_USER_DATA_DIR"])
@@ -501,15 +521,18 @@ def main() -> int:
                                              process_log, environment, root)
             else:
                 output = run(player_command, unrelated_cwd, args.timeout_seconds, process_log, environment)
-            required_markers = G29_REQUIRED_MARKERS if is_g29 else RUNTIME_UI_REQUIRED_MARKERS
+            required_markers = (SIGNAL_RELAY_OFFLINE_REQUIRED_MARKERS if is_signal_relay_offline else
+                                (G29_REQUIRED_MARKERS if is_g29 else RUNTIME_UI_REQUIRED_MARKERS))
             missing = [marker for marker in required_markers if marker not in output]
             if missing:
                 raise RuntimeError(f"{prefix} package omitted behavior markers {missing}; inspect {process_log}\n{output[-16000:]}")
             after = digest_tree(package)
             if before != after:
                 raise RuntimeError("read-only G18 package contents changed during the interaction run")
-            user_data_prefix = ("PULSEFORGE_G29_PACKAGE_USER_DATA=PASS; root=" if is_g29 else
-                               "PULSEFORGE_RUNTIME_UI_PACKAGE_USER_DATA=PASS; root=")
+            user_data_prefix = ("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_USER_DATA=PASS; root="
+                                if is_signal_relay_offline else
+                                ("PULSEFORGE_G29_PACKAGE_USER_DATA=PASS; root=" if is_g29 else
+                                 "PULSEFORGE_RUNTIME_UI_PACKAGE_USER_DATA=PASS; root="))
             user_data_lines = [line for line in output.splitlines() if user_data_prefix in line]
             if len(user_data_lines) != 1:
                 raise RuntimeError(f"Player did not report exactly one resolved {prefix} user-data root")
@@ -519,6 +542,9 @@ def main() -> int:
             if is_g29:
                 print("G29_REFERENCE_EXPORTED_PACKAGE=PASS; source removed; unrelated CWD; package write denied; "
                       "mapped Menu→Start and Space; gameplay scene; animated rig pose; exact +10 score; normal exit")
+            elif is_signal_relay_offline:
+                print("SIGNAL_RELAY_OFFLINE_EXPORTED_PACKAGE=PASS; source removed; unrelated CWD; package write denied; "
+                      "synthetic mapped D/Space/W/R gameplay; 050/100/200 round result; retry reset; normal exit")
             else:
                 print("G18_RUNTIME_UI_EXPORTED_PACKAGE=PASS; source removed; unrelated CWD; package write denied; "
                       "synthetic mapped Player input; menu/gameplay/HUD/pause/resume; normal exit")

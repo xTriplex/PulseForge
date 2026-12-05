@@ -270,6 +270,15 @@ public:
 				throw std::runtime_error("Audio mixing package acceptance mode must be 'exercise' or 'verify'");
 		}
 #if defined(PF_COOKED_RUNTIME_ONLY)
+		if (const char* RelayOfflineAcceptance = std::getenv("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_ACCEPTANCE"))
+		{
+			if (std::string_view(RelayOfflineAcceptance) != "1")
+				throw std::runtime_error("Signal Relay offline package acceptance must be enabled with value '1'");
+			if (m_Configuration.NetworkServer)
+				throw std::runtime_error("Signal Relay offline package acceptance cannot use a network server endpoint");
+			m_SignalRelayOfflinePackageAcceptance = true;
+			PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_INPUT=synthetic-mapped-gameplay");
+		}
 		if (const char* RelayAcceptance = std::getenv("PULSEFORGE_SIGNAL_RELAY_PACKAGE_ACCEPTANCE"))
 		{
 			const std::string_view Role(RelayAcceptance);
@@ -310,7 +319,7 @@ public:
 		if (m_CookedPlayerAcceptance || m_RuntimeUIPackageAcceptance || m_G29PackageAcceptance ||
 			m_AudioMixingPackageAcceptance || PrivatePlayerNullAudio
 #if defined(PF_COOKED_RUNTIME_ONLY)
-			|| m_SignalRelayPackageAcceptance
+			|| m_SignalRelayPackageAcceptance || m_SignalRelayOfflinePackageAcceptance
 #endif
 		)
 		{
@@ -323,6 +332,8 @@ public:
 				PF_INFO("PULSEFORGE_RUNTIME_UI_PACKAGE_AUDIO_BACKEND=NULL; deterministic output selected for G18 package acceptance");
 			if (m_G29PackageAcceptance)
 				PF_INFO("PULSEFORGE_G29_PACKAGE_AUDIO_BACKEND=NULL; deterministic output selected for reference-game acceptance");
+			if (m_SignalRelayOfflinePackageAcceptance)
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_AUDIO_BACKEND=NULL; deterministic output selected");
 			if (m_AudioMixingPackageAcceptance)
 				PF_INFO("PULSEFORGE_AUDIO_MIXING_PACKAGE_BACKEND=NULL; explicit silent output selected for package acceptance");
 		}
@@ -339,6 +350,17 @@ public:
 			if (!Opened) throw std::runtime_error("Could not open cooked player content: " + Opened.error().Message);
 			m_CookedContent = std::move(*Opened);
 #if defined(PF_DEBUG)
+			if (m_SignalRelayOfflinePackageAcceptance)
+			{
+				const PulseForge::AssetID ExpectedDynamicRoot(0xa710000000004000ull, 0x8000000000000021ull);
+				if (m_CookedContent->GetProjectID().ToString() != "a7100000-0000-4000-8000-000000000001" ||
+					m_CookedContent->GetStartupScene().ToString() != "a7100000-0000-4000-8000-000000000010" ||
+					std::find(m_CookedContent->GetDynamicRoots().begin(), m_CookedContent->GetDynamicRoots().end(),
+						ExpectedDynamicRoot) == m_CookedContent->GetDynamicRoots().end())
+					throw std::runtime_error("Signal Relay offline package acceptance opened an unexpected cooked project/profile");
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_CONTENT=PASS; Signal Relay project, Arena startup, "
+					"and RelayModule dynamic root");
+			}
 			if (m_CookedPlayerAcceptance)
 			{
 				if (m_CookedContent->GetDynamicRoots().empty())
@@ -357,7 +379,11 @@ public:
 		}
 		auto UserDataRoot = PulseForge::Platform::GetUserDataDirectory();
 #if defined(PF_DEBUG)
-		if (m_CookedPlayerAcceptance || m_RuntimeUIPackageAcceptance || m_G29PackageAcceptance || m_AudioMixingPackageAcceptance)
+		if (m_CookedPlayerAcceptance || m_RuntimeUIPackageAcceptance || m_G29PackageAcceptance || m_AudioMixingPackageAcceptance
+#if defined(PF_COOKED_RUNTIME_ONLY)
+			|| m_SignalRelayOfflinePackageAcceptance
+#endif
+		)
 		{
 			if (!UserDataRoot)
 				throw std::runtime_error("Player package acceptance could not resolve its isolated user-data directory");
@@ -367,6 +393,8 @@ public:
 				PF_INFO("PULSEFORGE_RUNTIME_UI_PACKAGE_USER_DATA=PASS; root={}", PathToUtf8(*UserDataRoot));
 			if (m_G29PackageAcceptance)
 				PF_INFO("PULSEFORGE_G29_PACKAGE_USER_DATA=PASS; root={}", PathToUtf8(*UserDataRoot));
+			if (m_SignalRelayOfflinePackageAcceptance)
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_USER_DATA=PASS; root={}", PathToUtf8(*UserDataRoot));
 			if (m_AudioMixingPackageAcceptance)
 				PF_INFO("PULSEFORGE_AUDIO_MIXING_PACKAGE_USER_DATA=PASS; root={}", PathToUtf8(*UserDataRoot));
 		}
@@ -499,6 +527,11 @@ public:
 		if (m_G29PackageAcceptance && Application.GetInputWindowID() != 0)
 			Routing.FocusedWindow = Application.GetInputWindowID();
 		AdvanceG29PackageAcceptanceInput(Application, DeltaTime, Routing.FocusedWindow);
+#if defined(PF_COOKED_RUNTIME_ONLY)
+		if (m_SignalRelayOfflinePackageAcceptance && Application.GetInputWindowID() != 0)
+			Routing.FocusedWindow = Application.GetInputWindowID();
+		AdvanceSignalRelayOfflinePackageInput(Application, DeltaTime, Routing.FocusedWindow);
+#endif
 		if (m_AudioMixingPackageAcceptance && Application.GetInputWindowID() != 0)
 			Routing.FocusedWindow = Application.GetInputWindowID();
 		AdvanceAudioMixingPackageInput(Application, DeltaTime, Routing.FocusedWindow);
@@ -680,6 +713,9 @@ public:
 			Application.RequestClose();
 		}
 			AdvanceG29PackageAcceptanceChecks(Application);
+#if defined(PF_COOKED_RUNTIME_ONLY)
+			AdvanceSignalRelayOfflinePackageChecks(Application);
+#endif
 #endif
 	}
 
@@ -698,6 +734,14 @@ public:
 		}
 		m_LoggedRenderFailure = false;
 #if defined(PF_DEBUG)
+#if defined(PF_COOKED_RUNTIME_ONLY)
+		if (m_SignalRelayOfflinePackageAcceptance && !m_SignalRelayOfflinePackageRendered && m_Session &&
+			m_Session->HasRuntimeUI() && Rendered->GeometryDrawCount > 0)
+		{
+			m_SignalRelayOfflinePackageRendered = true;
+			PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_RENDERED=PASS; cooked scene geometry and authored HUD submitted");
+		}
+#endif
 		if (m_RuntimeUIPackageAcceptance && !m_RuntimeUIPackageMenuRendered && m_Session && m_Session->HasRuntimeUI())
 		{
 			const auto Commands = m_Session->GetRuntimeUIDrawCommands();
@@ -802,6 +846,8 @@ public:
 #if defined(PF_COOKED_RUNTIME_ONLY)
 		if (m_SignalRelayPackageComplete && !m_SignalRelayPackageAcceptanceFailed)
 			PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SHUTDOWN=PASS; orderly Player shutdown");
+		if (m_SignalRelayOfflinePackageComplete && !m_SignalRelayOfflinePackageFailed)
+			PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_SHUTDOWN=PASS; Player exited normally after gameplay and retry");
 #endif
 		if (m_RuntimeUIPackageSmokeShutdownRequested) PF_INFO("PULSEFORGE_RUNTIME_UI_PACKAGE_SHUTDOWN=PASS");
 		if (m_RuntimeUIPackageAcceptanceComplete && !m_RuntimeUIPackageAcceptanceFailed)
@@ -1237,6 +1283,29 @@ private:
 	};
 
 #if defined(PF_COOKED_RUNTIME_ONLY)
+	enum class SignalRelayOfflinePackageStage : uint8_t
+	{
+		ObserveArena,
+		PressFirst,
+		ReleaseFirst,
+		AwaitFirst,
+		PressMoveRight,
+		HoldMoveRight,
+		PressSecond,
+		ReleaseSecond,
+		AwaitSecond,
+		PressMoveUp,
+		HoldMoveUp,
+		PressRelay,
+		ReleaseRelay,
+		AwaitWin,
+		PressRetry,
+		ReleaseRetry,
+		AwaitReset,
+		Complete,
+		Failed
+	};
+
 	enum class SignalRelayPackageStage : uint8_t
 	{
 		InteractFirst,
@@ -1656,6 +1725,248 @@ private:
 		Application.RequestClose();
 	}
 
+#if defined(PF_COOKED_RUNTIME_ONLY)
+	bool QueueSignalRelayOfflinePackageKey(PulseForge::Application& Application,
+		PulseForge::InputWindowID Window, PulseForge::InputKey Key, PulseForge::InputEventKind Kind)
+	{
+		if (!Application.GetGameplayInput().QueueEvent({ .Kind = Kind,
+			.Control = { .Device = PulseForge::InputDevice::Keyboard, .Code = static_cast<uint16_t>(Key) }, .Window = Window }))
+		{
+			FailSignalRelayOfflinePackageAcceptance(Application, "could not queue a synthetic mapped gameplay key");
+			return false;
+		}
+		return true;
+	}
+
+	bool TryReadSignalRelayPlayerPosition(float& X, float& Z) const
+	{
+		static const auto PlayerID = PulseForge::UUID::Parse("a7110000-0000-4000-8000-000000000013");
+		if (!PlayerID || !m_Session || !m_Session->GetActiveScene()) return false;
+		const auto Player = m_Session->GetActiveScene()->FindEntity(*PlayerID);
+		if (!Player) return false;
+		const auto Transform = Player->GetTransform();
+		if (!Transform || !std::isfinite(Transform->Translation.x) || !std::isfinite(Transform->Translation.z)) return false;
+		X = Transform->Translation.x;
+		Z = Transform->Translation.z;
+		return true;
+	}
+
+	std::string ReadSignalRelayOfflineHud(std::string_view ElementName) const
+	{
+		static const auto ScoreElement = PulseForge::UUID::Parse("a7120000-0000-4000-8000-000000000042");
+		static const auto StateElement = PulseForge::UUID::Parse("a7120000-0000-4000-8000-000000000043");
+		const auto& Element = ElementName == "score" ? ScoreElement : StateElement;
+		if (!Element || !m_Session) return {};
+		for (const PulseForge::RuntimeUIDrawCommand& Command : m_Session->GetRuntimeUIDrawCommands())
+			if (Command.Element == *Element) return Command.Text;
+		return {};
+	}
+
+	void AdvanceSignalRelayOfflinePackageInput(
+		PulseForge::Application& Application, PulseForge::Timestep DeltaTime, PulseForge::InputWindowID Window)
+	{
+		if (!m_SignalRelayOfflinePackageAcceptance || m_SignalRelayOfflinePackageComplete ||
+			m_SignalRelayOfflinePackageFailed)
+			return;
+		m_SignalRelayOfflinePackageElapsed += std::clamp(DeltaTime.GetSeconds(), 0.0, 0.25);
+		if (m_SignalRelayOfflinePackageElapsed > 45.0)
+		{
+			FailSignalRelayOfflinePackageAcceptance(Application, "the bounded offline gameplay sequence exceeded 45 seconds");
+			return;
+		}
+		if (Window == 0 || !m_Session) return;
+
+		switch (m_SignalRelayOfflinePackageStage)
+		{
+		case SignalRelayOfflinePackageStage::PressFirst:
+			if (QueueSignalRelayOfflinePackageKey(Application, Window, PulseForge::InputKey::Space,
+				PulseForge::InputEventKind::Pressed))
+				m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::ReleaseFirst;
+			break;
+		case SignalRelayOfflinePackageStage::ReleaseFirst:
+			if (QueueSignalRelayOfflinePackageKey(Application, Window, PulseForge::InputKey::Space,
+				PulseForge::InputEventKind::Released))
+				m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::AwaitFirst;
+			break;
+		case SignalRelayOfflinePackageStage::PressMoveRight:
+			if (QueueSignalRelayOfflinePackageKey(Application, Window, PulseForge::InputKey::D,
+				PulseForge::InputEventKind::Pressed))
+				m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::HoldMoveRight;
+			break;
+		case SignalRelayOfflinePackageStage::HoldMoveRight:
+		{
+			float X = 0.0f;
+			float Z = 0.0f;
+			if (TryReadSignalRelayPlayerPosition(X, Z) && X >= 1.90f &&
+				QueueSignalRelayOfflinePackageKey(Application, Window, PulseForge::InputKey::D,
+					PulseForge::InputEventKind::Released))
+				m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::PressSecond;
+			break;
+		}
+		case SignalRelayOfflinePackageStage::PressSecond:
+			if (QueueSignalRelayOfflinePackageKey(Application, Window, PulseForge::InputKey::Space,
+				PulseForge::InputEventKind::Pressed))
+				m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::ReleaseSecond;
+			break;
+		case SignalRelayOfflinePackageStage::ReleaseSecond:
+			if (QueueSignalRelayOfflinePackageKey(Application, Window, PulseForge::InputKey::Space,
+				PulseForge::InputEventKind::Released))
+				m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::AwaitSecond;
+			break;
+		case SignalRelayOfflinePackageStage::PressMoveUp:
+			if (QueueSignalRelayOfflinePackageKey(Application, Window, PulseForge::InputKey::W,
+				PulseForge::InputEventKind::Pressed))
+				m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::HoldMoveUp;
+			break;
+		case SignalRelayOfflinePackageStage::HoldMoveUp:
+		{
+			float X = 0.0f;
+			float Z = 0.0f;
+			if (TryReadSignalRelayPlayerPosition(X, Z) && Z <= -1.90f &&
+				QueueSignalRelayOfflinePackageKey(Application, Window, PulseForge::InputKey::W,
+					PulseForge::InputEventKind::Released))
+				m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::PressRelay;
+			break;
+		}
+		case SignalRelayOfflinePackageStage::PressRelay:
+			if (QueueSignalRelayOfflinePackageKey(Application, Window, PulseForge::InputKey::Space,
+				PulseForge::InputEventKind::Pressed))
+				m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::ReleaseRelay;
+			break;
+		case SignalRelayOfflinePackageStage::ReleaseRelay:
+			if (QueueSignalRelayOfflinePackageKey(Application, Window, PulseForge::InputKey::Space,
+				PulseForge::InputEventKind::Released))
+				m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::AwaitWin;
+			break;
+		case SignalRelayOfflinePackageStage::PressRetry:
+			if (QueueSignalRelayOfflinePackageKey(Application, Window, PulseForge::InputKey::R,
+				PulseForge::InputEventKind::Pressed))
+				m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::ReleaseRetry;
+			break;
+		case SignalRelayOfflinePackageStage::ReleaseRetry:
+			if (QueueSignalRelayOfflinePackageKey(Application, Window, PulseForge::InputKey::R,
+				PulseForge::InputEventKind::Released))
+				m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::AwaitReset;
+			break;
+		case SignalRelayOfflinePackageStage::ObserveArena:
+		case SignalRelayOfflinePackageStage::AwaitFirst:
+		case SignalRelayOfflinePackageStage::AwaitSecond:
+		case SignalRelayOfflinePackageStage::AwaitWin:
+		case SignalRelayOfflinePackageStage::AwaitReset:
+		case SignalRelayOfflinePackageStage::Complete:
+		case SignalRelayOfflinePackageStage::Failed:
+			break;
+		}
+	}
+
+	void AdvanceSignalRelayOfflinePackageChecks(PulseForge::Application& Application)
+	{
+		if (!m_SignalRelayOfflinePackageAcceptance || m_SignalRelayOfflinePackageComplete ||
+			m_SignalRelayOfflinePackageFailed || !m_Session)
+			return;
+		const std::string Score = ReadSignalRelayOfflineHud("score");
+		const std::string State = ReadSignalRelayOfflineHud("state");
+		switch (m_SignalRelayOfflinePackageStage)
+		{
+		case SignalRelayOfflinePackageStage::ObserveArena:
+			if (m_Session->GetActiveSceneAsset() &&
+				m_Session->GetActiveSceneAsset()->ToString() == "a7100000-0000-4000-8000-000000000010" &&
+				m_Session->HasRuntimeUI() && Score == "POWER MODULES  0 / 2    SCORE 000")
+			{
+				m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::PressFirst;
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_GAMEPLAY=PASS; cooked Arena and authored HUD are active");
+			}
+			break;
+		case SignalRelayOfflinePackageStage::AwaitFirst:
+			if (Score == "POWER MODULES  1 / 2    SCORE 050")
+			{
+				m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::PressMoveRight;
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_SCORE_050=PASS; Space activated the first module");
+			}
+			break;
+		case SignalRelayOfflinePackageStage::AwaitSecond:
+			if (Score == "POWER MODULES  2 / 2    SCORE 100")
+			{
+				float X = 0.0f;
+				float Z = 0.0f;
+				if (!TryReadSignalRelayPlayerPosition(X, Z) || X < 1.80f || X > 2.90f || std::abs(Z) > 0.20f)
+				{
+					FailSignalRelayOfflinePackageAcceptance(Application,
+						"D movement did not place the Player at the second module before interaction");
+					return;
+				}
+				m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::PressMoveUp;
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_MOVE=PASS; mapped D moved the Player to the second module");
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_SCORE_100=PASS; Space activated the second module");
+			}
+			break;
+		case SignalRelayOfflinePackageStage::HoldMoveRight:
+		case SignalRelayOfflinePackageStage::HoldMoveUp:
+			break;
+		case SignalRelayOfflinePackageStage::AwaitWin:
+			if (Score == "POWER MODULES  2 / 2    SCORE 200" &&
+				State == "SIGNAL RESTORED  -  FINAL SCORE 200  -  PRESS R")
+			{
+				float X = 0.0f;
+				float Z = 0.0f;
+				const bool HasPosition = TryReadSignalRelayPlayerPosition(X, Z);
+				const float RelayDeltaX = X - 3.0f;
+				const float RelayDeltaZ = Z + 3.0f;
+				if (!HasPosition || RelayDeltaX * RelayDeltaX + RelayDeltaZ * RelayDeltaZ > 6.25f)
+				{
+					FailSignalRelayOfflinePackageAcceptance(Application,
+						"W movement did not place the Player at the relay before interaction");
+					return;
+				}
+				m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::PressRetry;
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_WIN=PASS; authored round ended at score 200");
+			}
+			break;
+		case SignalRelayOfflinePackageStage::AwaitReset:
+			if (Score == "POWER MODULES  0 / 2    SCORE 000" &&
+				State == "Restore both modules, then reach the red relay.")
+			{
+				float X = 0.0f;
+				float Z = 0.0f;
+				if (!TryReadSignalRelayPlayerPosition(X, Z) || std::abs(X + 3.0f) > 0.01f || std::abs(Z) > 0.01f)
+				{
+					FailSignalRelayOfflinePackageAcceptance(Application,
+						"retry reset the HUD but did not restore the Player spawn position");
+					return;
+				}
+				m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::Complete;
+				m_SignalRelayOfflinePackageComplete = true;
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE_RETRY=PASS; HUD and Player returned to round start");
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE=PASS; one offline round and retry completed");
+				Application.RequestClose();
+			}
+			break;
+		case SignalRelayOfflinePackageStage::PressFirst:
+		case SignalRelayOfflinePackageStage::ReleaseFirst:
+		case SignalRelayOfflinePackageStage::PressMoveRight:
+		case SignalRelayOfflinePackageStage::PressSecond:
+		case SignalRelayOfflinePackageStage::ReleaseSecond:
+		case SignalRelayOfflinePackageStage::PressMoveUp:
+		case SignalRelayOfflinePackageStage::PressRelay:
+		case SignalRelayOfflinePackageStage::ReleaseRelay:
+		case SignalRelayOfflinePackageStage::PressRetry:
+		case SignalRelayOfflinePackageStage::ReleaseRetry:
+		case SignalRelayOfflinePackageStage::Complete:
+		case SignalRelayOfflinePackageStage::Failed:
+			break;
+		}
+	}
+
+	void FailSignalRelayOfflinePackageAcceptance(PulseForge::Application& Application, std::string_view Reason)
+	{
+		if (m_SignalRelayOfflinePackageFailed) return;
+		m_SignalRelayOfflinePackageFailed = true;
+		m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::Failed;
+		PF_ERROR("PULSEFORGE_SIGNAL_RELAY_OFFLINE_PACKAGE=FAIL; {}", Reason);
+		Application.RequestClose();
+	}
+#endif
+
 	void AdvanceRuntimeUIPackageAcceptanceChecks(PulseForge::Application& Application)
 	{
 		if (!m_RuntimeUIPackageAcceptance || m_RuntimeUIPackageAcceptanceComplete || m_RuntimeUIPackageAcceptanceFailed || !m_Session)
@@ -1877,6 +2188,7 @@ private:
 	bool m_CookedAcceptanceShutdownRequested = false;
 	bool m_RuntimeUIPackageAcceptance = false;
 	bool m_G29PackageAcceptance = false;
+	bool m_SignalRelayOfflinePackageAcceptance = false;
 	bool m_RuntimeUIPackageMenuRendered = false;
 	bool m_RuntimeUIPackageAcceptanceComplete = false;
 	bool m_RuntimeUIPackageAcceptanceFailed = false;
@@ -1906,6 +2218,11 @@ private:
 	double m_AudioMixingPackageElapsed = 0.0;
 	size_t m_AudioMixingPackageActionIndex = 0;
 #if defined(PF_COOKED_RUNTIME_ONLY)
+	bool m_SignalRelayOfflinePackageComplete = false;
+	bool m_SignalRelayOfflinePackageFailed = false;
+	bool m_SignalRelayOfflinePackageRendered = false;
+	SignalRelayOfflinePackageStage m_SignalRelayOfflinePackageStage = SignalRelayOfflinePackageStage::ObserveArena;
+	double m_SignalRelayOfflinePackageElapsed = 0.0;
 	bool m_SignalRelayPackageAcceptance = false;
 	bool m_SignalRelayPackageDriver = false;
 	bool m_SignalRelayPackageLateObserver = false;

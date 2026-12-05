@@ -697,6 +697,15 @@ if(BUILD_TESTING)
 					--source-project "${CMAKE_CURRENT_SOURCE_DIR}/Samples/G29ReferenceGame/G29ReferenceGame.pfproj")
 			set_tests_properties(PulseForge.G29ReferenceGame.ExportedPackageInteraction
 				PROPERTIES RUN_SERIAL TRUE TIMEOUT 360 CONFIGURATIONS Debug)
+			add_test(NAME PulseForge.SignalRelay.ExportedOfflinePackageInteraction
+				COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Tests/Platform/RuntimeUIPackageAcceptance.py"
+					--scenario signal-relay-offline
+					--export "$<TARGET_FILE:PulseForgeExport>"
+					--template-root "${PF_COOKED_PLAYER_TEMPLATE_ROOT}"
+					--template-descriptor "$<TARGET_FILE_DIR:PulseForgeCookedGame>/PulseForgePlayerTemplate.json"
+					--source-project "${CMAKE_CURRENT_SOURCE_DIR}/Samples/SignalRelay/SignalRelay.pfproj")
+			set_tests_properties(PulseForge.SignalRelay.ExportedOfflinePackageInteraction
+				PROPERTIES RUN_SERIAL TRUE TIMEOUT 360 CONFIGURATIONS Debug)
 			if(WIN32)
 				add_test(NAME PulseForge.G29ReferenceGame.DefaultOutputLongPathInteraction
 					COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Tests/Platform/RuntimeUIPackageAcceptance.py"
