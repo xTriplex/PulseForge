@@ -273,15 +273,18 @@ public:
 		if (const char* RelayAcceptance = std::getenv("PULSEFORGE_SIGNAL_RELAY_PACKAGE_ACCEPTANCE"))
 		{
 			const std::string_view Role(RelayAcceptance);
-			if (Role != "driver" && Role != "observer" && Role != "late-observer")
-				throw std::runtime_error("Signal Relay package acceptance role must be 'driver', 'observer', or 'late-observer'");
+			if (Role != "driver" && Role != "observer" && Role != "late-observer" &&
+				Role != "disconnect-observer" && Role != "reconnect-observer")
+				throw std::runtime_error("Signal Relay package acceptance role is invalid");
 			if (!m_Configuration.NetworkServer)
 				throw std::runtime_error("Signal Relay package acceptance requires a --connect server endpoint");
 			m_SignalRelayPackageAcceptance = true;
 			m_SignalRelayPackageDriver = Role == "driver";
 			m_SignalRelayPackageLateObserver = Role == "late-observer";
+			m_SignalRelayPackageDisconnectObserver = Role == "disconnect-observer";
+			m_SignalRelayPackageReconnectObserver = Role == "reconnect-observer";
 			PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_ROLE={}; input=synthetic-network-acceptance",
-				m_SignalRelayPackageDriver ? "driver" : (m_SignalRelayPackageLateObserver ? "late-observer" : "observer"));
+				Role);
 		}
 #endif
 #endif
@@ -888,7 +891,9 @@ private:
 			return { .Complete = true };
 		}
 		if (Snapshot.ConnectedPlayers < 2) return {};
-		if (m_SignalRelayPackageLateObserver && Snapshot.ConnectedPlayers < 3) return {};
+		if ((m_SignalRelayPackageLateObserver || m_SignalRelayPackageReconnectObserver) &&
+			Snapshot.ConnectedPlayers < 3)
+			return {};
 		if (!m_SignalRelayPackageConnected)
 		{
 			m_SignalRelayPackageConnected = true;
@@ -904,19 +909,46 @@ private:
 		if (!m_SignalRelayPackageDriver)
 		{
 			if (HasText("SCORE 050")) m_SignalRelayPackageObserverSaw050 = true;
-			if (m_SignalRelayPackageObserverSaw050 && HasText("SCORE 100")) m_SignalRelayPackageObserverSaw100 = true;
+			if (HasText("SCORE 100"))
+			{
+				if (!m_SignalRelayPackageReconnectObserver && m_SignalRelayPackageObserverSaw050)
+					m_SignalRelayPackageObserverSaw100 = true;
+			}
+			if (m_SignalRelayPackageDisconnectObserver && m_SignalRelayPackageObserverSaw100)
+			{
+				m_SignalRelayPackageComplete = true;
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_DISCONNECT=PASS; score=100; player_number={}",
+					Client.GetPlayerNumber());
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE=PASS; role=disconnect-observer; players={}; tick={}",
+					Snapshot.ConnectedPlayers, Snapshot.Tick);
+				return { .Complete = true };
+			}
+			if (m_SignalRelayPackageReconnectObserver && !m_SignalRelayPackageReconnectSaw100 &&
+				HasText("SCORE 100"))
+			{
+				m_SignalRelayPackageReconnectSaw100 = true;
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_RECONNECTED=PASS; players={}; player_number={}; score=100",
+					Snapshot.ConnectedPlayers, Client.GetPlayerNumber());
+			}
 			if (m_SignalRelayPackageObserverSaw100 && HasText("FINAL SCORE 200") &&
 				!m_SignalRelayPackageObserverSawFinal)
 			{
 				m_SignalRelayPackageObserverSawFinal = true;
 				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_SEQUENCE=PASS; observer saw 050, 100, 200");
 			}
+			if (m_SignalRelayPackageReconnectSaw100 && HasText("FINAL SCORE 200") &&
+				!m_SignalRelayPackageObserverSawFinal)
+			{
+				m_SignalRelayPackageObserverSawFinal = true;
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_RECONNECT_SCORE=PASS; reconnected observer saw 100, 200");
+			}
 			if (m_SignalRelayPackageObserverSawFinal && HasText("SCORE 000") && HasText("Restore both modules"))
 			{
 				m_SignalRelayPackageComplete = true;
 				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_RESET=PASS; observer saw server-authoritative round reset");
 				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE=PASS; role={}; players={}; reset=000; tick={}",
-					m_SignalRelayPackageLateObserver ? "late-observer" : "observer",
+					m_SignalRelayPackageLateObserver ? "late-observer" :
+						(m_SignalRelayPackageReconnectObserver ? "reconnect-observer" : "observer"),
 					Snapshot.ConnectedPlayers, Snapshot.Tick);
 				return { .Complete = true };
 			}
@@ -939,7 +971,7 @@ private:
 			else Result.Input.Interact = true;
 			break;
 		case SignalRelayPackageStage::AwaitLateJoin:
-			if (Snapshot.ConnectedPlayers >= 3)
+			if (Snapshot.ConnectedPlayers >= 3 && HasText("SCORE 050"))
 			{
 				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_LATE_JOIN=PASS; players={}; active_score=050",
 					Snapshot.ConnectedPlayers);
@@ -967,10 +999,24 @@ private:
 			if (HasText("SCORE 100"))
 			{
 				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_100=PASS; server-authoritative module interaction");
+				m_SignalRelayPackageStage = SignalRelayPackageStage::AwaitDisconnect;
+			}
+			else Result.Input.Interact = true;
+			break;
+		case SignalRelayPackageStage::AwaitDisconnect:
+			if (Snapshot.ConnectedPlayers == 2 && HasText("SCORE 100"))
+			{
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_DISCONNECT=PASS; players=2; active_score=100");
+				m_SignalRelayPackageStage = SignalRelayPackageStage::AwaitReconnect;
+			}
+			break;
+		case SignalRelayPackageStage::AwaitReconnect:
+			if (Snapshot.ConnectedPlayers >= 3 && HasText("SCORE 100"))
+			{
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_RECONNECT=PASS; players=3; active_score=100");
 				m_SignalRelayPackageTargetTick = Snapshot.Tick + 30;
 				m_SignalRelayPackageStage = SignalRelayPackageStage::MoveToRelay;
 			}
-			else Result.Input.Interact = true;
 			break;
 		case SignalRelayPackageStage::MoveToRelay:
 			if (Snapshot.Tick < m_SignalRelayPackageTargetTick) Result.Input.MoveY = -1.0f;
@@ -1162,6 +1208,8 @@ private:
 		InteractFirst,
 		AwaitFirst,
 		AwaitLateJoin,
+		AwaitDisconnect,
+		AwaitReconnect,
 		MoveToSecond,
 		ReleaseFirstMove,
 		InteractSecond,
@@ -1827,9 +1875,12 @@ private:
 	bool m_SignalRelayPackageAcceptance = false;
 	bool m_SignalRelayPackageDriver = false;
 	bool m_SignalRelayPackageLateObserver = false;
+	bool m_SignalRelayPackageDisconnectObserver = false;
+	bool m_SignalRelayPackageReconnectObserver = false;
 	bool m_SignalRelayPackageConnected = false;
 	bool m_SignalRelayPackageObserverSaw050 = false;
 	bool m_SignalRelayPackageObserverSaw100 = false;
+	bool m_SignalRelayPackageReconnectSaw100 = false;
 	bool m_SignalRelayPackageObserverSawFinal = false;
 	bool m_SignalRelayPackageComplete = false;
 	bool m_SignalRelayPackageAcceptanceFailed = false;

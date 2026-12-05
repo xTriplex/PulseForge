@@ -91,6 +91,15 @@ def _wait_for_client_marker(
     raise RuntimeError(f"packaged {role} Player did not reach marker {marker!r}:\n{output[-12000:]}")
 
 
+def _read_player_number(client: tuple[str, subprocess.Popen[bytes], Path]) -> int:
+    role, _, log_path = client
+    output = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+    match = re.search(r"PULSEFORGE_SIGNAL_RELAY_PACKAGE_CONNECTED=PASS; players=\d+; player_number=(\d+)", output)
+    if not match:
+        raise RuntimeError(f"packaged {role} Player did not report its assigned slot:\n{output[-12000:]}")
+    return int(match.group(1))
+
+
 def _wait_for_clients(clients: list[tuple[str, subprocess.Popen[bytes], Path]], timeout: int) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -109,14 +118,17 @@ def _wait_for_clients(clients: list[tuple[str, subprocess.Popen[bytes], Path]], 
         output = log_path.read_text(encoding="utf-8", errors="replace")
         if process.returncode != 0:
             raise RuntimeError(f"packaged {role} Player exited {process.returncode}:\n{output[-12000:]}")
-        expected_players = 3 if role == "late-observer" else 2
+        expected_players = 3 if role in ("late-observer", "reconnect-observer") else 2
         required = (
             f"PULSEFORGE_SIGNAL_RELAY_PACKAGE_CONNECTED=PASS; players={expected_players}",
             "PULSEFORGE_SIGNAL_RELAY_PACKAGE=PASS;",
-            "PULSEFORGE_SIGNAL_RELAY_PACKAGE_RESET=PASS",
             "PULSEFORGE_SIGNAL_RELAY_PACKAGE_SHUTDOWN=PASS",
             "Submitted ",
         )
+        if role != "disconnect-observer":
+            required += ("PULSEFORGE_SIGNAL_RELAY_PACKAGE_RESET=PASS",)
+        else:
+            required += ("PULSEFORGE_SIGNAL_RELAY_PACKAGE_DISCONNECT=PASS; score=100",)
         missing = [marker for marker in required if marker not in output]
         if role == "driver":
             missing.extend(marker for marker in (
@@ -124,10 +136,19 @@ def _wait_for_clients(clients: list[tuple[str, subprocess.Popen[bytes], Path]], 
                 "PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_100=PASS",
                 "PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_200=PASS",
                 "PULSEFORGE_SIGNAL_RELAY_PACKAGE_LATE_JOIN=PASS; players=3; active_score=050",
+                "PULSEFORGE_SIGNAL_RELAY_PACKAGE_DISCONNECT=PASS; players=2; active_score=100",
+                "PULSEFORGE_SIGNAL_RELAY_PACKAGE_RECONNECT=PASS; players=3; active_score=100",
             ) if marker not in output)
-        else:
+        elif role in ("observer", "late-observer"):
             if "PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_SEQUENCE=PASS" not in output:
                 missing.append("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_SEQUENCE=PASS")
+        elif role == "reconnect-observer":
+            for marker in (
+                "PULSEFORGE_SIGNAL_RELAY_PACKAGE_RECONNECTED=PASS; players=3;",
+                "PULSEFORGE_SIGNAL_RELAY_PACKAGE_RECONNECT_SCORE=PASS; reconnected observer saw 100, 200",
+            ):
+                if marker not in output:
+                    missing.append(marker)
         if missing:
             raise RuntimeError(f"packaged {role} Player omitted {missing}:\n{output[-12000:]}")
         print(f"SIGNAL_RELAY_PACKAGED_PLAYER={role.upper()}_PASS; exit={process.returncode}; log={log_path}")
@@ -220,7 +241,7 @@ def main() -> int:
             verify_linux_xvfb_display(display)
             desktop_environment["PULSEFORGE_PRIVATE_PLAYER_NULL_AUDIO"] = "1"
 
-            for index, role in enumerate(("driver", "observer")):
+            for index, role in enumerate(("driver", "disconnect-observer")):
                 environment = _build_environment("Linux", root / f"{role} Runtime", system_icd)
                 configure_linux_xvfb_environment(environment)
                 environment["DISPLAY"] = display
@@ -241,9 +262,39 @@ def main() -> int:
             process = _launch_client(players[1], contents[1], port, role, unrelated_cwd, log_path, environment)
             clients.append((role, process, log_path))
 
+            _wait_for_client_marker(clients[1], "PULSEFORGE_SIGNAL_RELAY_PACKAGE_DISCONNECT=PASS; score=100", 120)
+            try:
+                disconnect_exit = clients[1][1].wait(timeout=10)
+            except subprocess.TimeoutExpired as error:
+                output = clients[1][2].read_text(encoding="utf-8", errors="replace")
+                raise RuntimeError(f"disconnecting packaged Player did not exit cleanly:\n{output[-12000:]}") from error
+            if disconnect_exit != 0:
+                output = clients[1][2].read_text(encoding="utf-8", errors="replace")
+                raise RuntimeError(f"disconnecting packaged Player exited {disconnect_exit}:\n{output[-12000:]}")
+            _wait_for_client_marker(
+                clients[0], "PULSEFORGE_SIGNAL_RELAY_PACKAGE_DISCONNECT=PASS; players=2; active_score=100", 30)
+
+            role = "reconnect-observer"
+            environment = _build_environment("Linux", root / f"{role} Runtime", system_icd)
+            configure_linux_xvfb_environment(environment)
+            environment["DISPLAY"] = display
+            environment["PULSEFORGE_PRIVATE_PLAYER_NULL_AUDIO"] = "1"
+            environment["PULSEFORGE_SIGNAL_RELAY_PACKAGE_ACCEPTANCE"] = role
+            log_path = root / "packaged-reconnect-observer.log"
+            process = _launch_client(players[1], contents[1], port, role, unrelated_cwd, log_path, environment)
+            clients.append((role, process, log_path))
+            _wait_for_client_marker(
+                clients[-1], "PULSEFORGE_SIGNAL_RELAY_PACKAGE_RECONNECTED=PASS; players=3;", 60)
+
             print("SIGNAL_RELAY_NETWORK_SETUP=PASS; displayless authoritative server; two exported packages; "
-                  "three Player processes; late observer joins at score 050")
+                  "late join at score 050; one Player disconnects at score 100 and reconnects into its slot")
             _wait_for_clients(clients, args.timeout_seconds)
+            disconnected_slot = _read_player_number(clients[1])
+            reconnected_slot = _read_player_number(clients[-1])
+            if disconnected_slot != reconnected_slot:
+                raise RuntimeError(
+                    f"reconnected Player received slot {reconnected_slot}; disconnected Player owned slot {disconnected_slot}")
+            print(f"SIGNAL_RELAY_RECONNECT_SLOT_REUSE=PASS; slot={reconnected_slot}")
         finally:
             for _, process, _ in clients:
                 if process.poll() is None:
@@ -272,8 +323,8 @@ def main() -> int:
             raise RuntimeError(f"dedicated server did not stop cleanly; prefix={server_prefix!r}; log={server_output[-8000:]}")
         if [digest_tree(package) for package in packages] != package_hashes:
             raise RuntimeError("a read-only exported multiplayer package changed during the session")
-        print("SIGNAL_RELAY_PACKAGED_MULTIPLAYER=PASS; two independent exports and three Player clients; "
-              "late join at score 050; authoritative round score=200 then reset=000; "
+        print("SIGNAL_RELAY_PACKAGED_MULTIPLAYER=PASS; two independent exports; late join, disconnect, reconnect; "
+              "authoritative round score=200 then reset=000; "
               "clean server shutdown; packages unchanged")
     return 0
 
