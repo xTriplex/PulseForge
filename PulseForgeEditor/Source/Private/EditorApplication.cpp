@@ -2037,6 +2037,7 @@ namespace
 			{
 				PulseForgeEditor::EditorMcpWorkflowToolContext Context;
 				Context.RuntimeActive = m_SceneRuntime != nullptr;
+				Context.GameplayActions = &PulseForge::Application::Get().GetGameplayInput().GetActionMap();
 				Context.StartPlay = [this]() -> std::expected<void, std::string>
 				{
 					if (!StartRuntime()) return std::unexpected("The Editor could not start Play; see the current Editor diagnostic.");

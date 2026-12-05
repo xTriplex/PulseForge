@@ -76,7 +76,7 @@ function Start-McpSession($Session) {
 	$tools = Invoke-McpRequest $Session 'tools/list' @{}
 	$names = @($tools.tools | ForEach-Object { $_.name })
 	foreach ($name in @('project.create','assets.import_file','prefab.instantiate','scene.inspect','entity.property.set','scene.save','play.start','play.stop',
-			'play.send_action','build.profile.create','build.profile.configure','build.template.select','build.profile.save',
+			'play.actions.list','play.send_action','build.profile.create','build.profile.configure','build.template.select','build.profile.save',
 			'build.validate','build.export.start','build.export.status','ui.open','ui.inspect','ui.set_text','ui.save','ui.undo','ui.redo')) {
 		Assert-That ($names -contains $name) "The Editor MCP tool list is missing $name."
 	}
@@ -370,11 +370,16 @@ try {
 		Start-McpSession $gameplay
 		$gameplayProjectInfo = Invoke-McpTool $gameplay 'project.inspect' @{}
 		Assert-That ($gameplayProjectInfo.projectFile -eq 'GameplayInput.pfproj') 'Gameplay MCP session opened an unexpected project.'
+		$actionCatalog = Invoke-McpTool $gameplay 'play.actions.list' @{ offset = 0; limit = 128 }
+		$moveBinding = $actionCatalog.bindings | Where-Object {
+			$_.actionId -eq 'Move' -and $_.pulseable -eq $true -and $_.primaryControl -eq 'Key.D'
+		} | Select-Object -First 1
+		Assert-That ($null -ne $moveBinding -and $moveBinding.bindingId -eq 'move.right') 'MCP action discovery did not expose Gameplay Move on D.'
 		$gameplayStarted = Invoke-McpTool $gameplay 'play.start' @{}
 		Assert-That ($gameplayStarted.running -eq $true) 'GameplayInput Play did not start through MCP.'
 		$action = Invoke-McpTool $gameplay 'play.send_action' @{
-			actionId = 'Move'
-			bindingId = 'move.right'
+			actionId = $moveBinding.actionId
+			bindingId = $moveBinding.bindingId
 			frames = 120
 		}
 		Assert-That ($action.queued -eq $true -and $action.frames -eq 120) 'MCP did not queue the bounded gameplay action.'

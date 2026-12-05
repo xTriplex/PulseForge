@@ -18,6 +18,7 @@ namespace PulseForgeEditor
 		using Json = nlohmann::json;
 		constexpr size_t MaximumArguments = 64u * 1024u;
 		constexpr size_t MaximumActionFrames = 600;
+		constexpr size_t MaximumListedActionBindings = 128;
 		constexpr size_t MaximumProfileDynamicRoots = PulseForge::ExportBuildProfileSerializer::MaximumDynamicRoots;
 
 		[[nodiscard]] std::expected<Json, std::string> ParseArguments(std::string_view Text)
@@ -80,6 +81,68 @@ namespace PulseForgeEditor
 				{ "defaultOutputPath", Profile.DefaultOutputPath.generic_string() },
 				{ "window", Profile.Window ? Json({ { "width", Profile.Window->Width }, { "height", Profile.Window->Height } }) : Json(nullptr) }
 			};
+		}
+
+		[[nodiscard]] std::expected<size_t, std::string> ReadActionListPageValue(
+			const Json& Arguments, std::string_view Name, uint64_t Default, uint64_t Minimum, uint64_t Maximum)
+		{
+			if (!Arguments.contains(Name)) return static_cast<size_t>(Default);
+			const Json& Value = Arguments[Name];
+			if (!Value.is_number_integer())
+				return std::unexpected(std::string(Name) + " must be an integer.");
+
+			uint64_t Number = 0;
+			if (Value.is_number_unsigned()) Number = Value.get<uint64_t>();
+			else
+			{
+				const int64_t Signed = Value.get<int64_t>();
+				if (Signed < 0) return std::unexpected(std::string(Name) + " cannot be negative.");
+				Number = static_cast<uint64_t>(Signed);
+			}
+			if (Number < Minimum || Number > Maximum)
+				return std::unexpected(std::string(Name) + " is outside the supported range.");
+			return static_cast<size_t>(Number);
+		}
+
+		[[nodiscard]] std::string_view ActionTypeName(PulseForge::ActionValueType Type) noexcept
+		{
+			switch (Type)
+			{
+			case PulseForge::ActionValueType::Digital: return "Digital";
+			case PulseForge::ActionValueType::Axis1D: return "Axis1D";
+			case PulseForge::ActionValueType::Axis2D: return "Axis2D";
+			}
+			return "Unknown";
+		}
+
+		[[nodiscard]] std::string_view ActionContextName(PulseForge::InputContext Context) noexcept
+		{
+			switch (Context)
+			{
+			case PulseForge::InputContext::Gameplay: return "Gameplay";
+			case PulseForge::InputContext::EditorShortcuts: return "EditorShortcuts";
+			case PulseForge::InputContext::ViewportNavigation: return "ViewportNavigation";
+			case PulseForge::InputContext::TextEntry: return "TextEntry";
+			case PulseForge::InputContext::RuntimeUI: return "RuntimeUI";
+			}
+			return "Unknown";
+		}
+
+		[[nodiscard]] std::string_view BindingKindName(PulseForge::ActionBindingKind Kind) noexcept
+		{
+			switch (Kind)
+			{
+			case PulseForge::ActionBindingKind::Button: return "Button";
+			case PulseForge::ActionBindingKind::Axis: return "Axis";
+			case PulseForge::ActionBindingKind::Stick: return "Stick";
+			}
+			return "Unknown";
+		}
+
+		[[nodiscard]] Json ControlNameJson(PulseForge::InputControl Control)
+		{
+			const std::string_view Name = PulseForge::GetInputControlName(Control);
+			return Name.empty() ? Json(nullptr) : Json(std::string(Name));
 		}
 
 		[[nodiscard]] std::expected<uint32_t, std::string> ReadDimension(const Json& Value, std::string_view Name)
@@ -217,6 +280,8 @@ namespace PulseForgeEditor
 				R"({"type":"object","properties":{},"additionalProperties":false})" },
 			{ "play.inspect", "Inspect Play", "Read runtime state and diagnostics; optionally inspect one live entity by UUID.",
 				R"({"type":"object","properties":{"entityId":{"type":"string","minLength":36,"maxLength":36}},"additionalProperties":false})" },
+			{ "play.actions.list", "List gameplay actions", "Discover the selected project's actions and bindings, including which bindings play.send_action can pulse.",
+				R"({"type":"object","properties":{"offset":{"type":"integer","minimum":0,"maximum":16384},"limit":{"type":"integer","minimum":1,"maximum":128}},"additionalProperties":false})" },
 			{ "play.send_action", "Send named game action", "Pulse one mapped keyboard Button binding for a bounded number of Editor frames.",
 				R"({"type":"object","properties":{"actionId":{"type":"string"},"bindingId":{"type":"string"},"frames":{"type":"integer","minimum":1,"maximum":600}},"required":["actionId","bindingId","frames"],"additionalProperties":false})" },
 			{ "ui.open", "Open Runtime UI document", "Open a managed Runtime UI asset through the registered document editor.",
@@ -326,6 +391,68 @@ namespace PulseForgeEditor
 			try { (void)Json::parse(*Result); }
 			catch (const Json::exception&) { return std::unexpected("The Editor runtime inspection returned invalid JSON."); }
 			return *Result;
+		}
+		if (ToolName == "play.actions.list")
+		{
+			if (!Context.GameplayActions)
+				return std::unexpected("The selected project's Gameplay action map is unavailable.");
+			const PulseForge::GameplayActionMap& ActionMap = *Context.GameplayActions;
+			if (ActionMap.Actions.size() > PulseForge::GameplayInputService::MaximumActions)
+				return std::unexpected("The selected project's Gameplay action map exceeds the supported action limit.");
+
+			auto Offset = ReadActionListPageValue(Arguments, "offset", 0, 0, 16384);
+			auto Limit = ReadActionListPageValue(Arguments, "limit", 100, 1, MaximumListedActionBindings);
+			if (!Offset) return std::unexpected(Offset.error());
+			if (!Limit) return std::unexpected(Limit.error());
+
+			Json Bindings = Json::array();
+			size_t EntryIndex = 0;
+			for (const PulseForge::GameplayActionDefinition& Action : ActionMap.Actions)
+			{
+				if (Action.Bindings.size() > 64)
+					return std::unexpected("The selected project's action map contains an oversized binding list.");
+				const auto AppendBinding = [&](const PulseForge::ActionBinding* Binding)
+				{
+					const size_t CurrentIndex = EntryIndex++;
+					if (CurrentIndex < *Offset || CurrentIndex - *Offset >= *Limit) return;
+
+					Json Modifiers = Json::array();
+					bool Pulseable = false;
+					Json PulseabilityReason = "The action has no bindings.";
+					if (Binding)
+					{
+						const size_t ModifierCount = std::min<size_t>(Binding->ModifierCount, Binding->Modifiers.size());
+						for (size_t Index = 0; Index < ModifierCount; ++Index)
+							Modifiers.push_back(ControlNameJson(Binding->Modifiers[Index]));
+						auto PulseTarget = ResolveActionPulseTarget(ActionMap, Action.Id, Binding->Id);
+						Pulseable = PulseTarget.has_value();
+						PulseabilityReason = PulseTarget ? Json(nullptr) : Json(PulseTarget.error());
+					}
+					Bindings.push_back({
+						{ "actionId", Action.Id },
+						{ "context", ActionContextName(Action.Context) },
+						{ "actionType", ActionTypeName(Action.Type) },
+						{ "bindingId", Binding ? Json(Binding->Id) : Json(nullptr) },
+						{ "bindingKind", Binding ? Json(BindingKindName(Binding->Kind)) : Json(nullptr) },
+						{ "primaryControl", Binding ? ControlNameJson(Binding->Primary) : Json(nullptr) },
+						{ "secondaryControl", Binding && Binding->Kind != PulseForge::ActionBindingKind::Button ?
+							ControlNameJson(Binding->Secondary) : Json(nullptr) },
+						{ "modifiers", std::move(Modifiers) },
+						{ "pulseable", Pulseable },
+						{ "pulseabilityReason", std::move(PulseabilityReason) }
+					});
+				};
+
+				if (Action.Bindings.empty()) AppendBinding(nullptr);
+				else for (const PulseForge::ActionBinding& Binding : Action.Bindings) AppendBinding(&Binding);
+			}
+			return Encode({
+				{ "bindings", std::move(Bindings) },
+				{ "offset", *Offset },
+				{ "limit", *Limit },
+				{ "total", EntryIndex },
+				{ "hasMore", *Offset < EntryIndex && EntryIndex - *Offset > *Limit }
+			});
 		}
 		if (ToolName == "play.send_action")
 		{

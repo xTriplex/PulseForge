@@ -21,6 +21,7 @@ namespace PulseForgeEditor
 	struct EditorMcpWorkflowToolContext final
 	{
 		bool RuntimeActive = false;
+		const PulseForge::GameplayActionMap* GameplayActions = nullptr;
 		std::function<std::expected<void, std::string>()> StartPlay;
 		std::function<void()> StopPlay;
 		std::function<std::expected<std::string, std::string>(std::string_view EntityID)> InspectPlay;

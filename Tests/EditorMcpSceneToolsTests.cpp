@@ -786,6 +786,7 @@ namespace
 		EditorBuildProfileController Profiles;
 		EditorMcpWorkflowToolContext Context;
 		Context.BuildProfiles = &Profiles;
+		Context.GameplayActions = &PulseableActions;
 		Context.BuildProfileContext.SavedProjectFile = Root / "Project.pfproj";
 		Context.BuildProfileContext.ProjectStartupScene = *SceneID;
 		Context.BuildProfileContext.CurrentSceneAsset = *SceneID;
@@ -823,13 +824,40 @@ namespace
 		};
 		PF_CHECK(Tests, EditorMcpWorkflowTools::Owns("play.start"));
 		PF_CHECK(Tests, !EditorMcpWorkflowTools::Owns("scene.inspect"));
+		const auto Definitions = EditorMcpWorkflowTools::GetDefinitions();
+		PF_CHECK(Tests, std::any_of(Definitions.begin(), Definitions.end(),
+			[](const EditorMcpToolDefinition& Definition) { return Definition.Name == "play.actions.list"; }));
 		auto Started = Call("play.start");
 		PF_CHECK(Tests, Started && (*Started)["running"] == true && RuntimeActive);
 		Context.RuntimeActive = true;
-		auto Action = Call("play.send_action", { { "actionId", "Interact" }, { "bindingId", "primary" }, { "frames", 3 } });
+		auto ActionList = Call("play.actions.list", { { "offset", 0 }, { "limit", 2 } });
+		PF_CHECK(Tests, ActionList && (*ActionList)["total"] == 3 && (*ActionList)["bindings"].size() == 2 &&
+			(*ActionList)["bindings"][0]["pulseable"] == true &&
+			(*ActionList)["bindings"][0]["primaryControl"] == "Key.D");
+		auto ActionListTail = Call("play.actions.list", { { "offset", 2 }, { "limit", 2 } });
+		PF_CHECK(Tests, ActionListTail && (*ActionListTail)["bindings"].size() == 1 &&
+			(*ActionListTail)["hasMore"] == false);
+		PF_CHECK(Tests, !Call("play.actions.list", { { "offset", -1 } }));
+		auto Action = Call("play.send_action", { { "actionId", (*ActionList)["bindings"][0]["actionId"] },
+			{ "bindingId", (*ActionList)["bindings"][0]["bindingId"] }, { "frames", 3 } });
 		PF_CHECK(Tests, Action && (*Action)["queued"] == true);
-		PF_CHECK(Tests, SentAction == "Interact:primary:3");
+		PF_CHECK(Tests, SentAction == (*ActionList)["bindings"][0]["actionId"].get<std::string>() + ":" +
+			(*ActionList)["bindings"][0]["bindingId"].get<std::string>() + ":3");
 		PF_CHECK(Tests, !Call("play.send_action", { { "actionId", "Interact" }, { "bindingId", "primary" }, { "frames", 601 } }));
+		const auto* SavedActionMap = Context.GameplayActions;
+		Context.GameplayActions = nullptr;
+		PF_CHECK(Tests, !Call("play.actions.list"));
+		Context.GameplayActions = SavedActionMap;
+		Context.GameplayActions = &NonGameplay;
+		auto UnsupportedContext = Call("play.actions.list", { { "offset", 2 }, { "limit", 1 } });
+		PF_CHECK(Tests, UnsupportedContext && (*UnsupportedContext)["bindings"][0]["pulseable"] == false &&
+			(*UnsupportedContext)["bindings"][0]["pulseabilityReason"].get<std::string>().find("Gameplay context") != std::string::npos);
+		Context.GameplayActions = SavedActionMap;
+		Context.GameplayActions = &InvalidBinding;
+		auto UnsupportedBinding = Call("play.actions.list", { { "offset", 2 }, { "limit", 1 } });
+		PF_CHECK(Tests, UnsupportedBinding && (*UnsupportedBinding)["bindings"][0]["pulseable"] == false &&
+			(*UnsupportedBinding)["bindings"][0]["pulseabilityReason"].get<std::string>().find("keyboard Button") != std::string::npos);
+		Context.GameplayActions = SavedActionMap;
 		auto Inspected = Call("play.inspect");
 		PF_CHECK(Tests, Inspected && (*Inspected)["score"] == 0);
 		auto Stopped = Call("play.stop");
@@ -1154,6 +1182,7 @@ namespace
 		EditorBuildProfileController BuildProfiles;
 		EditorMcpWorkflowToolContext WorkflowContext;
 		WorkflowContext.BuildProfiles = &BuildProfiles;
+		WorkflowContext.GameplayActions = &GameplayInput.GetActionMap();
 		WorkflowContext.BuildProfileContext.SavedProjectFile = Fixture->ProjectValue.GetFilePath();
 		WorkflowContext.BuildProfileContext.ProjectStartupScene = Fixture->SceneAsset;
 		WorkflowContext.BuildProfileContext.CurrentSceneAsset = Fixture->SceneAsset;
@@ -1753,6 +1782,24 @@ namespace
 			{ "params", PlainParams({ { "name", "play.start" }, { "arguments", Json::object() } }) } });
 		PF_CHECK(Tests, StartPlay && (*StartPlay)["result"]["isError"] == false &&
 			(*StartPlay)["result"]["structuredContent"]["running"] == true);
+		auto ActionCatalog = Exchange({ { "jsonrpc", "2.0" }, { "id", 25 }, { "method", "tools/call" },
+			{ "params", PlainParams({ { "name", "play.actions.list" }, { "arguments", { { "offset", 0 }, { "limit", 128 } } } }) } });
+		PF_CHECK(Tests, ActionCatalog && (*ActionCatalog)["result"]["isError"] == false &&
+			(*ActionCatalog)["result"]["structuredContent"]["total"].get<size_t>() >= 2);
+		const auto FindDiscoveredBinding = [](const Json& Catalog, std::string_view ActionID, std::string_view BindingID)
+		{
+			if (!Catalog.contains("result") || !Catalog["result"].contains("structuredContent") ||
+				!Catalog["result"]["structuredContent"].contains("bindings")) return Json();
+			for (const Json& Binding : Catalog["result"]["structuredContent"]["bindings"])
+				if (Binding.value("actionId", std::string{}) == ActionID &&
+					Binding.value("bindingId", std::string{}) == BindingID && Binding.value("pulseable", false))
+					return Binding;
+			return Json();
+		};
+		const Json DiscoveredStep = FindDiscoveredBinding(*ActionCatalog, "mcp.step", "space");
+		const Json DiscoveredMove = FindDiscoveredBinding(*ActionCatalog, "mcp.move", "right");
+		PF_CHECK(Tests, !DiscoveredStep.is_null() && DiscoveredStep["primaryControl"] == "Key.Space");
+		PF_CHECK(Tests, !DiscoveredMove.is_null() && DiscoveredMove["primaryControl"] == "Key.D");
 		auto InspectActor = [&](int ID)
 		{
 			return Exchange({ { "jsonrpc", "2.0" }, { "id", ID }, { "method", "tools/call" },
@@ -1768,7 +1815,8 @@ namespace
 			(*PlayInitial)["result"]["structuredContent"]["scriptDiagnostics"] == 0);
 		auto PlayAction = Exchange({ { "jsonrpc", "2.0" }, { "id", 17 }, { "method", "tools/call" },
 			{ "params", PlainParams({ { "name", "play.send_action" }, { "arguments", {
-				{ "actionId", "mcp.step" }, { "bindingId", "space" }, { "frames", 1 } } } }) } });
+				{ "actionId", DiscoveredStep.value("actionId", std::string{}) },
+				{ "bindingId", DiscoveredStep.value("bindingId", std::string{}) }, { "frames", 1 } } } }) } });
 		PF_CHECK(Tests, PlayAction && (*PlayAction)["result"]["isError"] == false &&
 			(*PlayAction)["result"]["structuredContent"]["queued"] == true);
 		auto PlayAfterAction = InspectActor(18);
@@ -1784,7 +1832,8 @@ namespace
 		PF_CHECK(Tests, MissingRuntimeEntity && (*MissingRuntimeEntity)["result"]["isError"] == true);
 		auto MoveAction = Exchange({ { "jsonrpc", "2.0" }, { "id", 22 }, { "method", "tools/call" },
 			{ "params", PlainParams({ { "name", "play.send_action" }, { "arguments", {
-				{ "actionId", "mcp.move" }, { "bindingId", "right" }, { "frames", 3 } } } }) } });
+				{ "actionId", DiscoveredMove.value("actionId", std::string{}) },
+				{ "bindingId", DiscoveredMove.value("bindingId", std::string{}) }, { "frames", 3 } } } }) } });
 		PF_CHECK(Tests, MoveAction && (*MoveAction)["result"]["isError"] == false &&
 			(*MoveAction)["result"]["structuredContent"]["queued"] == true);
 		auto PlayAfterMove = InspectActor(23);
