@@ -62,7 +62,7 @@ void RunEditorRuntimeUIDocumentEditorTests(TestRunner& Tests);
 void RunEditorGraphDocumentEditorTests(TestRunner& Tests);
 void RunEditorMaterialProjectTests(TestRunner& Tests);
 void RunEditorMcpSceneToolsTests(TestRunner& Tests);
-int RunEditorMcpStdioTestChild(const char* ImportSourcePath, bool SignalRelayProject);
+int RunEditorMcpStdioTestChild(const char* ImportSourcePath, bool SignalRelayProject, bool FreshStarterProject);
 #if defined(_DEBUG) || defined(PF_DEBUG)
 void RunEditorDebugAcceptanceCoordinatorTests(TestRunner& Tests);
 #endif
@@ -73,8 +73,11 @@ int main(int ArgumentCount, char** Arguments)
 	SetUnhandledExceptionFilter(CaptureEditorTestCrash);
 	#endif
 	if ((ArgumentCount == 3 || ArgumentCount == 4) && std::string_view(Arguments[1]) == "--mcp-test-stdio-child")
-		return RunEditorMcpStdioTestChild(Arguments[2], ArgumentCount == 4 &&
-			std::string_view(Arguments[3]) == "--signal-relay");
+	{
+		const std::string_view Scenario = ArgumentCount == 4 ? Arguments[3] : std::string_view{};
+		if (ArgumentCount == 4 && Scenario != "--signal-relay" && Scenario != "--fresh-starter") return 30;
+		return RunEditorMcpStdioTestChild(Arguments[2], Scenario == "--signal-relay", Scenario == "--fresh-starter");
+	}
 	PulseForge::Log::Init();
 	TestRunner Tests;
 	PF_CHECK(Tests, spdlog::get("PULSEFORGE") != nullptr);

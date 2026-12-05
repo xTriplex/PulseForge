@@ -864,6 +864,23 @@ namespace
 		Controller.MarkSaved(&SceneValue);
 		PF_CHECK(Tests, !Controller.IsDirty());
 
+		TransformComponent ExternalEdit = FirstEdit;
+		ExternalEdit.Translation.x = 6.0f;
+		PF_CHECK(Tests, SetTransform(ExternalEdit));
+		Controller.UpdateDirty(&SceneValue);
+		PF_CHECK(Tests, Controller.IsDirty());
+		TransformComponent TrackedAfterExternalEdit = ExternalEdit;
+		TrackedAfterExternalEdit.Translation.y = 11.0f;
+		const auto TrackedEditAfterExternal = Controller.Run(
+			&SceneValue, Workspace, false, 0, [] { return 0u; }, "Edit after external scene change",
+			[&] { return SetTransform(TrackedAfterExternalEdit); }, Restore);
+		PF_CHECK(Tests, TrackedEditAfterExternal && Controller.IsDirty());
+		const auto UndoTrackedAfterExternal = Controller.Undo(&SceneValue, Workspace, false, Restore);
+		PF_CHECK(Tests, UndoTrackedAfterExternal && *UndoTrackedAfterExternal && Controller.IsDirty());
+		PF_CHECK(Tests, ReadTranslation() == std::optional<glm::vec3>{ ExternalEdit.Translation });
+		PF_CHECK(Tests, SetTransform(FirstEdit));
+		Controller.Reset(&SceneValue);
+
 		uint32_t ActiveItem = 41;
 		TransformComponent GroupedEdit = FirstEdit;
 		GroupedEdit.Translation.y = 8.0f;

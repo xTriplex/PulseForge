@@ -180,6 +180,43 @@ namespace PulseForgeEditor
 		m_Dirty = !Serialized || !m_SavedSceneSnapshot || *Serialized != *m_SavedSceneSnapshot;
 	}
 
+	void EditorSceneHistoryState::ReconcileRestoredSavepoint(const PulseForge::Scene* SceneValue)
+	{
+		if (m_Commands.IsDirty())
+		{
+			UpdateDirty(SceneValue);
+			return;
+		}
+		if (!SceneValue)
+		{
+			m_Dirty = false;
+			return;
+		}
+		if (!m_SavedSceneSnapshot)
+		{
+			m_Dirty = true;
+			return;
+		}
+		PulseForge::Scene SavedScene;
+		if (!PulseForge::SceneSerializer::Deserialize(*m_SavedSceneSnapshot, SavedScene))
+		{
+			m_Dirty = true;
+			return;
+		}
+		auto CanonicalSaved = PulseForge::SceneSerializer::Serialize(SavedScene);
+		auto Current = PulseForge::SceneSerializer::Serialize(*SceneValue);
+		if (!CanonicalSaved || !Current || *CanonicalSaved != *Current)
+		{
+			UpdateDirty(SceneValue);
+			return;
+		}
+		// Snapshot restoration applies the scene's component normalization. Accept that normalized
+		// representation only when it still matches the saved content, so unrelated external edits
+		// cannot be blessed merely because the history cursor returned to its savepoint.
+		m_SavedSceneSnapshot = std::move(*Current);
+		m_Dirty = false;
+	}
+
 	void EditorSceneHistoryState::MarkSaved(const PulseForge::Scene* SceneValue)
 	{
 		m_Commands.MarkSaved();

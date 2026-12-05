@@ -25,6 +25,7 @@ namespace PulseForgeEditor
 
 		void Reset(const PulseForge::Scene* SceneValue);
 		void UpdateDirty(const PulseForge::Scene* SceneValue);
+		void ReconcileRestoredSavepoint(const PulseForge::Scene* SceneValue);
 		void MarkSaved(const PulseForge::Scene* SceneValue);
 		void MarkDirty() noexcept { m_Dirty = true; }
 		[[nodiscard]] bool IsDirty() const noexcept { return m_Dirty; }

@@ -921,10 +921,118 @@ namespace
 		return std::optional<McpChildProject>(std::move(Result));
 	}
 
-	[[nodiscard]] int RunMcpStdioTestChild(std::string_view ImportSourcePathText, bool SignalRelayProject)
+	[[nodiscard]] int RunMcpFreshStarterStdioChild()
 	{
 		using namespace PulseForge;
 		using namespace PulseForgeEditor;
+		PulseForge::Log::Init(true);
+		auto Fixture = MakeMcpChildProject(false);
+		if (!Fixture) return 40;
+		std::optional<McpChildProject> RetiredFixture;
+		std::optional<std::filesystem::path> CreatedProjectFile;
+		std::optional<UUID> CreatedProjectID;
+		std::optional<AssetID> CreatedSceneID;
+		std::optional<UUID> EditedEntityID;
+		EditorSceneEditController History;
+		EditorSceneWorkspaceState Workspace;
+		History.Reset(Fixture->SceneValue.get());
+		History.MarkSaved(Fixture->SceneValue.get());
+		EditorMcpSceneToolContext Context{
+			.Project = &Fixture->ProjectValue,
+			.Scene = Fixture->SceneValue.get(),
+			.SceneAsset = Fixture->SceneAsset,
+			.History = &History,
+			.Workspace = &Workspace,
+			.RuntimeActive = false,
+			.RestoreState = [&](std::string_view State)
+			{
+				return History.Restore(State, *Fixture->SceneValue, Workspace);
+			},
+			.SaveScene = [&]() -> std::expected<void, std::string>
+			{
+				auto Saved = SceneAssetService::Save(Fixture->SceneAsset, Fixture->ProjectValue.GetRootPath(),
+					Fixture->ProjectValue.GetAssetRegistry(), *Fixture->SceneValue);
+				if (!Saved) return std::unexpected(Saved.error().Message);
+				History.MarkSaved(Fixture->SceneValue.get());
+				return {};
+			}
+		};
+		Context.CreateProject = [&](std::string_view RelativeProjectFile, std::string_view Template)
+			-> std::expected<void, std::string>
+		{
+			const std::filesystem::path Relative = std::filesystem::u8path(RelativeProjectFile.begin(), RelativeProjectFile.end());
+			const EditorProjectCreationTemplate CreationTemplate = Template == "starter3D"
+				? EditorProjectCreationTemplate::Starter3D : EditorProjectCreationTemplate::Empty;
+			auto Prepared = PrepareEditorProjectCreation(Fixture->ProjectValue.GetRootPath() / Relative, CreationTemplate);
+			if (!Prepared) return std::unexpected(Prepared.error().Message);
+			if (!Prepared->StartupScene || !Prepared->StartupSceneAsset)
+				return std::unexpected("The Starter3D creation service returned no startup scene.");
+			if (auto CommitError = CommitPreparedProjectSettings(*Prepared))
+				return std::unexpected(*CommitError);
+			if (auto Saved = SceneAssetService::Save(*Prepared->StartupSceneAsset, Prepared->Project.GetRootPath(),
+				Prepared->Project.GetAssetRegistry(), *Prepared->StartupScene); !Saved)
+				return std::unexpected(Saved.error().Message);
+			McpChildProject Created(std::move(Prepared->Project), std::move(Prepared->StartupScene),
+				*Prepared->StartupSceneAsset, Relative.parent_path().empty()
+					? Fixture->Root / Relative.stem() : Fixture->Root / Relative.parent_path());
+			RetiredFixture.emplace(std::move(*Fixture));
+			Fixture->Root.clear();
+			Fixture.reset();
+			Fixture.emplace(std::move(Created));
+			Context.Project = &Fixture->ProjectValue;
+			Context.Scene = Fixture->SceneValue.get();
+			Context.SceneAsset = Fixture->SceneAsset;
+			History.Reset(Fixture->SceneValue.get());
+			History.MarkSaved(Fixture->SceneValue.get());
+			Workspace.Reset();
+			CreatedProjectFile = Fixture->ProjectValue.GetFilePath();
+			CreatedProjectID = Fixture->ProjectValue.GetDescription().ID;
+			CreatedSceneID = Fixture->SceneAsset;
+			for (Entity Candidate : Fixture->SceneValue->GetEntities())
+			{
+				auto Tag = Candidate.GetTag();
+				if (Tag && Tag->Name == "Starter Cube")
+				{
+					EditedEntityID = Candidate.GetUUID();
+					break;
+				}
+			}
+			if (!EditedEntityID) return std::unexpected("The Starter3D scene has no stable Starter Cube identity.");
+			return {};
+		};
+
+		EditorMcpStdioServer Server;
+		if (!Server.Start(EditorMcpSceneTools::GetDefinitions(), [&](std::string_view Name, std::string_view Arguments)
+			{ return EditorMcpSceneTools::Handle(Context, Name, Arguments); })) return 41;
+		const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+		while (Server.IsRunning() && std::chrono::steady_clock::now() < Deadline)
+		{
+			auto Polled = Server.Poll();
+			if (!Polled) return 42;
+			if (!*Polled) break;
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		if (Server.IsRunning()) return 43;
+		if (!CreatedProjectFile || !CreatedProjectID || !CreatedSceneID || !EditedEntityID || History.IsDirty()) return 44;
+		auto ReopenedProject = Project::Open(*CreatedProjectFile);
+		if (!ReopenedProject || ReopenedProject->GetDescription().ID != *CreatedProjectID ||
+			ReopenedProject->GetDescription().StartScene != CreatedSceneID) return 45;
+		Scene ReopenedScene;
+		if (!SceneAssetService::Load(*CreatedSceneID, ReopenedProject->GetRootPath(),
+			ReopenedProject->GetAssetRegistry(), ReopenedScene)) return 46;
+		const auto ReopenedCube = ReopenedScene.FindEntity(*EditedEntityID);
+		if (!ReopenedCube) return 47;
+		const auto ReopenedTransform = ReopenedCube->GetTransform();
+		if (!ReopenedTransform || ReopenedTransform->Translation != glm::vec3(2.25f, 0.5f, -1.75f)) return 48;
+		return 0;
+	}
+
+	[[nodiscard]] int RunMcpStdioTestChild(
+		std::string_view ImportSourcePathText, bool SignalRelayProject, bool FreshStarterProject)
+	{
+		using namespace PulseForge;
+		using namespace PulseForgeEditor;
+		if (FreshStarterProject) return RunMcpFreshStarterStdioChild();
 		PulseForge::Log::Init(true);
 		auto Fixture = MakeMcpChildProject(SignalRelayProject);
 		if (!Fixture) return 20;
@@ -1185,7 +1293,7 @@ namespace
 		return 0;
 	}
 
-	void TestMcpStdioClientUsesRegisteredTransport(TestRunner& Tests, bool SignalRelayProject)
+	void TestMcpStdioClientUsesRegisteredTransport(TestRunner& Tests, bool SignalRelayProject, bool FreshStarterProject = false)
 	{
 		const auto Executable = PulseForge::Platform::GetExecutablePath();
 		PF_CHECK(Tests, Executable.has_value());
@@ -1232,6 +1340,7 @@ namespace
 		std::wstring Command = L"\"" + Executable->native() + L"\" --mcp-test-stdio-child \"" +
 			ImportSourcePathWide + L"\"";
 		if (SignalRelayProject) Command += L" --signal-relay";
+		if (FreshStarterProject) Command += L" --fresh-starter";
 		std::vector<wchar_t> MutableCommand(Command.begin(), Command.end());
 		MutableCommand.push_back(L'\0');
 		const BOOL Spawned = CreateProcessW(Executable->c_str(), MutableCommand.data(), nullptr, nullptr, TRUE,
@@ -1297,6 +1406,9 @@ namespace
 		if (SignalRelayProject)
 			execl(Executable->c_str(), Executable->c_str(), "--mcp-test-stdio-child",
 				ImportSourcePathText.c_str(), "--signal-relay", static_cast<char*>(nullptr));
+		else if (FreshStarterProject)
+			execl(Executable->c_str(), Executable->c_str(), "--mcp-test-stdio-child",
+				ImportSourcePathText.c_str(), "--fresh-starter", static_cast<char*>(nullptr));
 		else
 			execl(Executable->c_str(), Executable->c_str(), "--mcp-test-stdio-child",
 				ImportSourcePathText.c_str(), static_cast<char*>(nullptr));
@@ -1348,6 +1460,37 @@ namespace
 			return true;
 		};
 #endif
+		const auto FinishChild = [&]() -> std::optional<int>
+		{
+#if defined(_WIN32)
+			if (Handles.Input)
+			{
+				CloseHandle(Handles.Input);
+				Handles.Input = nullptr;
+			}
+			if (WaitForSingleObject(Handles.Process, 15000) != WAIT_OBJECT_0)
+			{
+				(void)TerminateProcess(Handles.Process, 255);
+				(void)WaitForSingleObject(Handles.Process, INFINITE);
+				return std::nullopt;
+			}
+			DWORD ExitCode = 255;
+			if (!GetExitCodeProcess(Handles.Process, &ExitCode)) return std::nullopt;
+			return static_cast<int>(ExitCode);
+#else
+			if (Handles.Input >= 0)
+			{
+				close(Handles.Input);
+				Handles.Input = -1;
+			}
+			int Status = 0;
+			pid_t WaitResult = -1;
+			do { WaitResult = waitpid(Handles.Process, &Status, 0); } while (WaitResult < 0 && errno == EINTR);
+			Handles.Process = -1;
+			if (WaitResult < 0 || !WIFEXITED(Status)) return std::nullopt;
+			return WEXITSTATUS(Status);
+#endif
+		};
 		const Json Initialize = { { "jsonrpc", "2.0" }, { "id", 1 }, { "method", "initialize" },
 			{ "params", { { "protocolVersion", "2025-11-25" }, { "capabilities", Json::object() },
 				{ "clientInfo", { { "name", "PulseForge standard MCP regression" }, { "version", "1" } } } } } };
@@ -1363,8 +1506,115 @@ namespace
 		auto Tools = Exchange({ { "jsonrpc", "2.0" }, { "id", 2 }, { "method", "tools/list" },
 			{ "params", PlainParams() } });
 		PF_CHECK(Tests, Tools && (*Tools)["result"]["tools"].size() >= 14);
-		PF_CHECK(Tests, Tools && std::any_of((*Tools)["result"]["tools"].begin(), (*Tools)["result"]["tools"].end(),
-			[](const Json& Tool) { return Tool.value("name", std::string{}) == "ui.set_text"; }));
+		PF_CHECK(Tests, Tools && (FreshStarterProject || std::any_of((*Tools)["result"]["tools"].begin(),
+			(*Tools)["result"]["tools"].end(),
+			[](const Json& Tool) { return Tool.value("name", std::string{}) == "ui.set_text"; })));
+		if (FreshStarterProject)
+		{
+			const auto CallTool = [&](int ID, std::string_view Name, Json Arguments = Json::object())
+			{
+				return Exchange({ { "jsonrpc", "2.0" }, { "id", ID }, { "method", "tools/call" },
+					{ "params", PlainParams({ { "name", Name }, { "arguments", std::move(Arguments) } }) } });
+			};
+			auto InitialProject = CallTool(3, "project.inspect");
+			PF_CHECK(Tests, InitialProject && (*InitialProject)["result"]["isError"] == false);
+			if (!InitialProject || (*InitialProject)["result"]["isError"] != false) return;
+			const Json InitialProjectInfo = (*InitialProject)["result"]["structuredContent"];
+			auto CreateProject = CallTool(4, "project.create", {
+				{ "projectId", InitialProjectInfo["projectId"] },
+				{ "projectFile", "AgentGame/AgentGame.pfproj" }, { "template", "starter3D" } });
+			PF_CHECK(Tests, CreateProject && (*CreateProject)["result"]["isError"] == false &&
+				(*CreateProject)["result"]["structuredContent"]["created"] == true);
+			if (!CreateProject || (*CreateProject)["result"]["isError"] != false) return;
+			auto ProjectAfterCreate = CallTool(5, "project.inspect");
+			PF_CHECK(Tests, ProjectAfterCreate && (*ProjectAfterCreate)["result"]["isError"] == false);
+			if (!ProjectAfterCreate || (*ProjectAfterCreate)["result"]["isError"] != false) return;
+			const Json NewProjectInfo = (*ProjectAfterCreate)["result"]["structuredContent"];
+			PF_CHECK(Tests, NewProjectInfo["projectId"] != InitialProjectInfo["projectId"] &&
+				NewProjectInfo["projectFile"] == "AgentGame.pfproj" &&
+				NewProjectInfo["startupSceneId"].is_string() &&
+				NewProjectInfo["sceneId"] == NewProjectInfo["startupSceneId"]);
+			auto SceneBeforeEdit = CallTool(6, "scene.inspect", { { "limit", 16 } });
+			PF_CHECK(Tests, SceneBeforeEdit && (*SceneBeforeEdit)["result"]["isError"] == false &&
+				(*SceneBeforeEdit)["result"]["structuredContent"]["entityCount"] == 4 &&
+				(*SceneBeforeEdit)["result"]["structuredContent"]["dirty"] == false &&
+				(*SceneBeforeEdit)["result"]["structuredContent"]["canUndo"] == false);
+			if (!SceneBeforeEdit || (*SceneBeforeEdit)["result"]["isError"] != false) return;
+			const Json SceneBeforeInfo = (*SceneBeforeEdit)["result"]["structuredContent"];
+			const auto Cube = std::find_if(SceneBeforeInfo["entities"].begin(), SceneBeforeInfo["entities"].end(),
+				[](const Json& Entity) { return Entity.value("name", std::string{}) == "Starter Cube"; });
+			PF_CHECK(Tests, Cube != SceneBeforeInfo["entities"].end());
+			if (Cube == SceneBeforeInfo["entities"].end()) return;
+			const std::string CubeID = Cube->value("entityId", std::string{});
+			const Json OriginalTranslation = (*Cube)["transform"]["translation"];
+			const auto MakeIdentity = [&](const Json& Revision)
+			{
+				return Json{ { "projectId", NewProjectInfo["projectId"] }, { "sceneId", NewProjectInfo["sceneId"] },
+					{ "entityId", CubeID }, { "expectedRevision", Revision } };
+			};
+			auto DiscoverProperties = CallTool(7, "entity.properties.inspect", MakeIdentity(SceneBeforeInfo["revision"]));
+			PF_CHECK(Tests, DiscoverProperties && (*DiscoverProperties)["result"]["isError"] == false);
+			bool DiscoveredTranslation = false;
+			if (DiscoverProperties)
+				for (const Json& Property : (*DiscoverProperties)["result"]["structuredContent"]["properties"])
+					DiscoveredTranslation = DiscoveredTranslation || (Property.value("componentId", std::string{}) == "transform" &&
+						Property.value("propertyId", std::string{}) == "translation" && Property.value("editable", false));
+			PF_CHECK(Tests, DiscoveredTranslation);
+			Json ChangeTranslationArguments = MakeIdentity(SceneBeforeInfo["revision"]);
+			ChangeTranslationArguments["componentId"] = "transform";
+			ChangeTranslationArguments["propertyId"] = "translation";
+			ChangeTranslationArguments["value"] = { 2.25, 0.5, -1.75 };
+			auto ChangeTranslation = CallTool(8, "entity.property.set", ChangeTranslationArguments);
+			PF_CHECK(Tests, ChangeTranslation && (*ChangeTranslation)["result"]["isError"] == false &&
+				(*ChangeTranslation)["result"]["structuredContent"]["dirty"] == true &&
+				(*ChangeTranslation)["result"]["structuredContent"]["canUndo"] == true);
+			if (!ChangeTranslation || (*ChangeTranslation)["result"]["isError"] != false) return;
+			const Json ChangedInfo = (*ChangeTranslation)["result"]["structuredContent"];
+			Json StaleTranslationArguments = ChangeTranslationArguments;
+			StaleTranslationArguments["value"] = { 99.0, 99.0, 99.0 };
+			auto StaleTranslation = CallTool(9, "entity.property.set", StaleTranslationArguments);
+			PF_CHECK(Tests, StaleTranslation && (*StaleTranslation)["result"]["isError"] == true);
+			auto SceneAfterStaleEdit = CallTool(10, "scene.inspect", { { "limit", 16 } });
+			PF_CHECK(Tests, SceneAfterStaleEdit && (*SceneAfterStaleEdit)["result"]["structuredContent"]["revision"] ==
+				ChangedInfo["revision"] && (*SceneAfterStaleEdit)["result"]["structuredContent"]["dirty"] == true);
+			Json UndoArguments = MakeIdentity(ChangedInfo["revision"]);
+			auto Undo = CallTool(11, "history.undo", UndoArguments);
+			if (!Undo || (*Undo)["result"]["isError"] != false ||
+				(*Undo)["result"]["structuredContent"]["changed"] != true ||
+				(*Undo)["result"]["structuredContent"]["dirty"] != false ||
+				(*Undo)["result"]["structuredContent"]["canRedo"] != true)
+				PF_INFO("MCP fresh Starter3D Undo response: {}", Undo ? Undo->dump() : "<no response>");
+			PF_CHECK(Tests, Undo && (*Undo)["result"]["isError"] == false &&
+				(*Undo)["result"]["structuredContent"]["changed"] == true &&
+				(*Undo)["result"]["structuredContent"]["dirty"] == false &&
+				(*Undo)["result"]["structuredContent"]["canRedo"] == true);
+			if (!Undo || (*Undo)["result"]["isError"] != false) return;
+			const Json UndoInfo = (*Undo)["result"]["structuredContent"];
+			auto SceneAfterUndo = CallTool(12, "scene.inspect", { { "limit", 16 } });
+			bool UndoRestoredOriginal = false;
+			if (SceneAfterUndo && (*SceneAfterUndo)["result"]["isError"] == false)
+			{
+				const Json& UndoEntities = (*SceneAfterUndo)["result"]["structuredContent"]["entities"];
+				const auto UndoCube = std::find_if(UndoEntities.begin(), UndoEntities.end(),
+					[&](const Json& Entity) { return Entity.value("entityId", std::string{}) == CubeID; });
+				UndoRestoredOriginal = UndoCube != UndoEntities.end() &&
+					(*UndoCube)["transform"]["translation"] == OriginalTranslation;
+			}
+			PF_CHECK(Tests, UndoRestoredOriginal);
+			auto Redo = CallTool(13, "history.redo", MakeIdentity(UndoInfo["revision"]));
+			PF_CHECK(Tests, Redo && (*Redo)["result"]["isError"] == false &&
+				(*Redo)["result"]["structuredContent"]["changed"] == true &&
+				(*Redo)["result"]["structuredContent"]["dirty"] == true);
+			if (!Redo || (*Redo)["result"]["isError"] != false) return;
+			const Json RedoInfo = (*Redo)["result"]["structuredContent"];
+			auto Save = CallTool(14, "scene.save", MakeIdentity(RedoInfo["revision"]));
+			PF_CHECK(Tests, Save && (*Save)["result"]["isError"] == false &&
+				(*Save)["result"]["structuredContent"]["saved"] == true &&
+				(*Save)["result"]["structuredContent"]["dirty"] == false);
+			const auto ChildExit = FinishChild();
+			PF_CHECK(Tests, ChildExit && *ChildExit == 0);
+			return;
+		}
 		if (Tools)
 		{
 			const auto CreateTool = std::find_if((*Tools)["result"]["tools"].begin(), (*Tools)["result"]["tools"].end(),
@@ -1759,9 +2009,10 @@ void RunEditorMcpSceneToolsTests(TestRunner& Tests)
 	TestMcpWorkflowDelegatesToEditorOwners(Tests);
 	TestMcpStdioClientUsesRegisteredTransport(Tests, false);
 	TestMcpStdioClientUsesRegisteredTransport(Tests, true);
+	TestMcpStdioClientUsesRegisteredTransport(Tests, false, true);
 }
 
-int RunEditorMcpStdioTestChild(const char* ImportSourcePath, bool SignalRelayProject)
+int RunEditorMcpStdioTestChild(const char* ImportSourcePath, bool SignalRelayProject, bool FreshStarterProject)
 {
-	return ImportSourcePath ? RunMcpStdioTestChild(ImportSourcePath, SignalRelayProject) : 30;
+	return ImportSourcePath ? RunMcpStdioTestChild(ImportSourcePath, SignalRelayProject, FreshStarterProject) : 30;
 }

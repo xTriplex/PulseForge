@@ -109,7 +109,8 @@ namespace PulseForgeEditor
 			{ return RestoreState ? RestoreState(State) : Restore(State, *SceneValue, Workspace); });
 		if (!Result) return std::unexpected(Result.error());
 		if (*Result) AdvanceRevision();
-		UpdateDirty(SceneValue);
+		if (*Result) m_History.ReconcileRestoredSavepoint(SceneValue);
+		else UpdateDirty(SceneValue);
 		return *Result;
 	}
 
@@ -122,7 +123,8 @@ namespace PulseForgeEditor
 			{ return RestoreState ? RestoreState(State) : Restore(State, *SceneValue, Workspace); });
 		if (!Result) return std::unexpected(Result.error());
 		if (*Result) AdvanceRevision();
-		UpdateDirty(SceneValue);
+		if (*Result) m_History.ReconcileRestoredSavepoint(SceneValue);
+		else UpdateDirty(SceneValue);
 		return *Result;
 	}
 } // namespace PulseForgeEditor
