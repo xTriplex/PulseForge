@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export Signal Relay and run two cooked Player clients against the headless host."""
+"""Export Signal Relay Players and exercise late join and round reset on the headless host."""
 
 from __future__ import annotations
 
@@ -74,6 +74,23 @@ def _launch_client(
     return process
 
 
+def _wait_for_client_marker(
+    client: tuple[str, subprocess.Popen[bytes], Path], marker: str, timeout: int
+) -> None:
+    role, process, log_path = client
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        output = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+        if marker in output:
+            print(f"SIGNAL_RELAY_CLIENT_MARKER=PASS; role={role}; marker={marker}")
+            return
+        if process.poll() is not None:
+            raise RuntimeError(f"packaged {role} Player exited before marker {marker!r}:\n{output[-12000:]}")
+        time.sleep(0.1)
+    output = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+    raise RuntimeError(f"packaged {role} Player did not reach marker {marker!r}:\n{output[-12000:]}")
+
+
 def _wait_for_clients(clients: list[tuple[str, subprocess.Popen[bytes], Path]], timeout: int) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -92,9 +109,11 @@ def _wait_for_clients(clients: list[tuple[str, subprocess.Popen[bytes], Path]], 
         output = log_path.read_text(encoding="utf-8", errors="replace")
         if process.returncode != 0:
             raise RuntimeError(f"packaged {role} Player exited {process.returncode}:\n{output[-12000:]}")
+        expected_players = 3 if role == "late-observer" else 2
         required = (
-            "PULSEFORGE_SIGNAL_RELAY_PACKAGE_CONNECTED=PASS; players=2",
+            f"PULSEFORGE_SIGNAL_RELAY_PACKAGE_CONNECTED=PASS; players={expected_players}",
             "PULSEFORGE_SIGNAL_RELAY_PACKAGE=PASS;",
+            "PULSEFORGE_SIGNAL_RELAY_PACKAGE_RESET=PASS",
             "PULSEFORGE_SIGNAL_RELAY_PACKAGE_SHUTDOWN=PASS",
             "Submitted ",
         )
@@ -104,6 +123,7 @@ def _wait_for_clients(clients: list[tuple[str, subprocess.Popen[bytes], Path]], 
                 "PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_050=PASS",
                 "PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_100=PASS",
                 "PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_200=PASS",
+                "PULSEFORGE_SIGNAL_RELAY_PACKAGE_LATE_JOIN=PASS; players=3; active_score=050",
             ) if marker not in output)
         else:
             if "PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_SEQUENCE=PASS" not in output:
@@ -210,7 +230,19 @@ def main() -> int:
                 process = _launch_client(players[index], contents[index], port, role, unrelated_cwd, log_path, environment)
                 clients.append((role, process, log_path))
 
-            print("SIGNAL_RELAY_NETWORK_SETUP=PASS; authoritative server has no display; two exported Players share owned Xvfb")
+            _wait_for_client_marker(clients[0], "PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_050=PASS", 60)
+            role = "late-observer"
+            environment = _build_environment("Linux", root / f"{role} Runtime", system_icd)
+            configure_linux_xvfb_environment(environment)
+            environment["DISPLAY"] = display
+            environment["PULSEFORGE_PRIVATE_PLAYER_NULL_AUDIO"] = "1"
+            environment["PULSEFORGE_SIGNAL_RELAY_PACKAGE_ACCEPTANCE"] = role
+            log_path = root / "packaged-late-observer.log"
+            process = _launch_client(players[1], contents[1], port, role, unrelated_cwd, log_path, environment)
+            clients.append((role, process, log_path))
+
+            print("SIGNAL_RELAY_NETWORK_SETUP=PASS; displayless authoritative server; two exported packages; "
+                  "three Player processes; late observer joins at score 050")
             _wait_for_clients(clients, args.timeout_seconds)
         finally:
             for _, process, _ in clients:
@@ -240,8 +272,9 @@ def main() -> int:
             raise RuntimeError(f"dedicated server did not stop cleanly; prefix={server_prefix!r}; log={server_output[-8000:]}")
         if [digest_tree(package) for package in packages] != package_hashes:
             raise RuntimeError("a read-only exported multiplayer package changed during the session")
-        print("SIGNAL_RELAY_PACKAGED_MULTIPLAYER=PASS; two independent exports and Player clients; "
-              "authoritative score=200; clean server shutdown; packages unchanged")
+        print("SIGNAL_RELAY_PACKAGED_MULTIPLAYER=PASS; two independent exports and three Player clients; "
+              "late join at score 050; authoritative round score=200 then reset=000; "
+              "clean server shutdown; packages unchanged")
     return 0
 
 
