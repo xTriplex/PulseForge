@@ -460,6 +460,17 @@ if(BUILD_TESTING)
 				$<TARGET_FILE:PulseForgeMcpProxyTestPeer>
 				"${CMAKE_CURRENT_BINARY_DIR}/Mcp Private Proxy Test")
 			set_tests_properties(PulseForge.EditorMcpPrivateProxy PROPERTIES TIMEOUT 30)
+			find_program(PULSEFORGE_PRIVATE_MCP_POWERSHELL NAMES pwsh.exe powershell.exe)
+			if(PULSEFORGE_PRIVATE_MCP_POWERSHELL)
+				add_test(NAME PulseForge.EditorMcpPrivateWorkflow COMMAND "${PULSEFORGE_PRIVATE_MCP_POWERSHELL}"
+					-NoProfile -ExecutionPolicy Bypass -File
+					"${CMAKE_CURRENT_SOURCE_DIR}/Tests/Platform/EditorMcpPrivateWorkflowAcceptance.ps1"
+					$<TARGET_FILE:PulseForgeMcpPrivateProxy>
+					$<TARGET_FILE:PulseForgeEditor>
+					"${CMAKE_CURRENT_SOURCE_DIR}/Samples/VisualValidation/EditorWorkflow/EditorWorkflow.pfproj"
+					"${CMAKE_CURRENT_BINARY_DIR}/Mcp Private Workflow Test")
+				set_tests_properties(PulseForge.EditorMcpPrivateWorkflow PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+			endif()
 		endif()
 		set(PULSEFORGE_EDITOR_INTEGRATION_LIBRARIES
 			PulseForgeCore PulseForgeWindow PulseForgeScene PulseForgeSceneSerialization PulseForgeRenderMath
