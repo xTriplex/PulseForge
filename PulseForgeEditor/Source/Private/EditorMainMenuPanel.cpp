@@ -2,6 +2,7 @@
 
 #include "Assets/AssetTypes.h"
 
+#include "Editor/EditorProjectOpening.h"
 #include "Editor/EditorStyle.h"
 
 #include <imgui.h>
@@ -11,6 +12,20 @@
 
 namespace PulseForgeEditor
 {
+	std::optional<EditorProjectCreationTemplate> GetEditorProjectCreationTemplateForMenuAction(
+		EditorMainMenuActionKind Kind) noexcept
+	{
+		switch (Kind)
+		{
+		case EditorMainMenuActionKind::NewProject:
+			return EditorProjectCreationTemplate::Starter3D;
+		case EditorMainMenuActionKind::NewEmptyProject:
+			return EditorProjectCreationTemplate::Empty;
+		default:
+			return std::nullopt;
+		}
+	}
+
 	namespace
 	{
 		std::string PathToUtf8(const std::filesystem::path& Path)

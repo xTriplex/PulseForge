@@ -5,10 +5,12 @@
 #include "Editor/EditorSceneWorkspaceState.h"
 
 #include "Assets/AssetID.h"
+#include "Assets/AssetOperations.h"
 #include "Assets/Project.h"
 #include "Scene/Scene.h"
 
 #include <expected>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
@@ -27,6 +29,13 @@ namespace PulseForgeEditor
 		bool RuntimeActive = false;
 		EditorSceneEditController::RestoreCallback RestoreState;
 		std::function<std::expected<void, std::string>()> SaveScene;
+		std::function<std::expected<void, std::string>(std::string_view ProjectRelativeFile)> OpenProject;
+		std::function<std::expected<void, std::string>(std::string_view ProjectRelativeFile, std::string_view Template)>
+			CreateProject;
+		std::function<std::expected<PulseForge::AssetRecord, PulseForge::AssetOperationError>(
+			const std::filesystem::path& SourcePath, const std::filesystem::path& ProjectRelativeDestination)> ImportAsset;
+		std::function<std::expected<void, std::string>(const PulseForge::Entity&, std::string_view, std::string_view)>
+			RecordPrefabPropertyOverride;
 	};
 
 	// Scene-editing tools deliberately receive the same Project, Scene, workspace and history objects used by EditorLayer.

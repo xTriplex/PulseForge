@@ -125,6 +125,7 @@
 #include "Editor/EditorStyle.h"
 #include "Editor/EditorWorkspaceView.h"
 #include "Editor/EditorViewportMouseCapture.h"
+#include "Scene/PropertyMetadata.h"
 #include "Editor/Detail/EditorInputMappingPanel.h"
 #include "Editor/EditorViewportScrollInput.h"
 #include "Editor/ViewportMath.h"
@@ -1493,6 +1494,7 @@ namespace
 				if (!m_Project) throw std::runtime_error("Editor MCP requires the explicitly selected project to remain open.");
 				m_McpBoundProjectID = m_Project->GetDescription().ID;
 				m_McpBoundProjectPath = m_Project->GetFilePath();
+				m_McpProjectBoundaryRoot = m_Project->GetRootPath();
 				auto Tools = PulseForgeEditor::EditorMcpSceneTools::GetDefinitions();
 				auto WorkflowTools = PulseForgeEditor::EditorMcpWorkflowTools::GetDefinitions();
 				Tools.insert(Tools.end(), std::make_move_iterator(WorkflowTools.begin()), std::make_move_iterator(WorkflowTools.end()));
@@ -1986,6 +1988,43 @@ namespace
 		}
 
 	private:
+		[[nodiscard]] std::expected<std::filesystem::path, std::string> ResolveMcpProjectFile(
+			std::string_view RelativeProjectFile) const
+		{
+			if (!m_McpProjectBoundaryRoot) return std::unexpected("The MCP workspace boundary is unavailable.");
+			if (RelativeProjectFile.empty() || RelativeProjectFile.size() > 4096)
+				return std::unexpected("The project path is empty or exceeds the 4096-byte limit.");
+			if (RelativeProjectFile.find('\0') != std::string_view::npos ||
+				RelativeProjectFile.find(':') != std::string_view::npos)
+				return std::unexpected("The project path cannot contain NUL or drive/stream separators.");
+			const std::filesystem::path Relative = std::filesystem::u8path(RelativeProjectFile);
+			if (Relative.is_absolute() || Relative.has_root_name() || Relative.has_root_directory())
+				return std::unexpected("The project path must be relative to the MCP workspace root.");
+			for (const auto& Part : Relative)
+				if (Part == "..") return std::unexpected("The project path cannot escape the MCP workspace root.");
+			if (!PulseForge::HasAssetTypeExtension(Relative, PulseForge::AssetFileType::Project))
+				return std::unexpected("The project path must name a .pfproj file.");
+			std::error_code Error;
+			const std::filesystem::path Root = std::filesystem::weakly_canonical(*m_McpProjectBoundaryRoot, Error);
+			if (Error) return std::unexpected("Could not resolve the MCP workspace boundary.");
+			const std::filesystem::path Candidate = std::filesystem::weakly_canonical(Root / Relative, Error);
+			if (Error) return std::unexpected("Could not resolve the requested project path beneath the MCP workspace.");
+			const std::filesystem::path Within = Candidate.lexically_relative(Root);
+			if (Within.empty() || Within.is_absolute() || *Within.begin() == "..")
+				return std::unexpected("The requested project path resolves outside the MCP workspace boundary.");
+			return Candidate;
+		}
+
+		[[nodiscard]] std::expected<void, std::string> CanSwitchMcpProject() const
+		{
+			if (m_SceneRuntime) return std::unexpected("Stop Play before switching the MCP-selected project.");
+			if (m_SceneEditController.IsActive() || m_SceneEditController.IsDirty() || !GetDirtyAssetDocuments().empty())
+				return std::unexpected("Save or discard all dirty Editor documents before switching projects through MCP.");
+			if (m_DocumentCloseRequest.HasPendingRequest())
+				return std::unexpected("A document close request is pending; resolve it before switching projects through MCP.");
+			return {};
+		}
+
 		[[nodiscard]] std::expected<std::string, std::string> HandleMcpTool(
 			std::string_view ToolName, std::string_view Arguments)
 		{
@@ -2008,7 +2047,7 @@ namespace
 					CancelMcpActionPulse();
 					StopRuntime();
 				};
-				Context.InspectPlay = [this] { return InspectMcpPlayState(); };
+				Context.InspectPlay = [this](std::string_view EntityID) { return InspectMcpPlayState(EntityID); };
 				Context.SendAction = [this](std::string_view ActionID, std::string_view BindingID, size_t Frames)
 					{ return QueueMcpNamedAction(ActionID, BindingID, Frames); };
 				Context.HandleUI = [this](std::string_view Name, std::string_view Args)
@@ -2045,10 +2084,116 @@ namespace
 			Context.RuntimeActive = m_SceneRuntime != nullptr;
 			Context.RestoreState = [this](std::string_view State) { return RestoreSceneState(State); };
 			Context.SaveScene = [this] { return SaveSceneThroughService(); };
+			Context.OpenProject = [this](std::string_view RelativeProjectFile) -> std::expected<void, std::string>
+			{
+				if (auto CanSwitch = CanSwitchMcpProject(); !CanSwitch) return CanSwitch;
+				auto Candidate = ResolveMcpProjectFile(RelativeProjectFile);
+				if (!Candidate) return std::unexpected(Candidate.error());
+				std::error_code Error;
+				if (!std::filesystem::is_regular_file(*Candidate, Error) || Error)
+					return std::unexpected("The requested .pfproj file does not exist as a regular file.");
+				auto Opened = OpenProjectAt(*Candidate);
+				if (!Opened) return std::unexpected(Opened.error());
+				if (!m_Project) return std::unexpected("The Editor project owner was unavailable after opening the project.");
+				m_McpBoundProjectID = m_Project->GetDescription().ID;
+				m_McpBoundProjectPath = m_Project->GetFilePath();
+				return {};
+			};
+			Context.CreateProject = [this](std::string_view RelativeProjectFile,
+				std::string_view TemplateName) -> std::expected<void, std::string>
+			{
+				if (auto CanSwitch = CanSwitchMcpProject(); !CanSwitch) return CanSwitch;
+				auto Candidate = ResolveMcpProjectFile(RelativeProjectFile);
+				if (!Candidate) return std::unexpected(Candidate.error());
+				const auto Template = TemplateName == "starter3D"
+					? PulseForgeEditor::EditorProjectCreationTemplate::Starter3D
+					: PulseForgeEditor::EditorProjectCreationTemplate::Empty;
+				auto Created = PulseForgeEditor::PrepareEditorProjectCreation(*Candidate, Template);
+				if (!Created) return std::unexpected(Created.error().Message);
+				const std::string ProjectName = Created->Project.GetDescription().Name;
+				if (!ClearCurrentProjectDocumentState())
+					return std::unexpected("The current project could not be closed cleanly; the new project was prepared but not activated.");
+				if (auto Warning = PulseForgeEditor::CommitPreparedProjectSettings(*Created))
+					Created->StartupSceneWarning = std::move(*Warning);
+				const std::string StartupWarning = std::move(Created->StartupSceneWarning);
+				const std::string StartupError = std::move(Created->StartupSceneError);
+				if (!ActivatePreparedProject(std::move(*Created), true))
+					return std::unexpected("The current scene edit could not be completed before activating the created project.");
+				if (!m_Project) return std::unexpected("The Editor project owner was unavailable after project creation.");
+				m_McpBoundProjectID = m_Project->GetDescription().ID;
+				m_McpBoundProjectPath = m_Project->GetFilePath();
+				if (!StartupError.empty()) SetError(StartupError);
+				else if (!StartupWarning.empty()) SetWarning(StartupWarning);
+				else SetStatus("Created MCP project " + ProjectName + ".");
+				return {};
+			};
+			Context.ImportAsset = [this](const std::filesystem::path& SourcePath,
+				const std::filesystem::path& ProjectRelativeDestination)
+				-> std::expected<PulseForge::AssetRecord, PulseForge::AssetOperationError>
+			{
+				using PulseForge::AssetOperationError;
+				using PulseForge::AssetOperationErrorCode;
+				if (!m_Project)
+					return std::unexpected(AssetOperationError{ AssetOperationErrorCode::InvalidProject, {},
+						"Create or open a project before importing assets." });
+				if (m_SceneEditController.IsActive() || m_SceneEditController.IsDirty() ||
+					!GetDirtyAssetDocuments().empty())
+					return std::unexpected(AssetOperationError{ AssetOperationErrorCode::InvalidProject, {},
+						"Save or discard pending scene and asset-document edits before importing through MCP." });
+
+				const auto Destination = GetProjectRelativePath(m_Project->GetRootPath() / ProjectRelativeDestination,
+					"MCP asset import");
+				if (!Destination)
+					return std::unexpected(AssetOperationError{ AssetOperationErrorCode::InvalidPath,
+						m_Project->GetRootPath() / ProjectRelativeDestination,
+						"The asset destination must resolve to a file within the selected project." });
+
+				auto Imported = PulseForge::AssetOperations::ImportFile(m_Project->GetAssetRegistry(),
+					m_Project->GetRootPath(), SourcePath, *Destination);
+				if (!Imported)
+				{
+					std::string Message = "MCP asset import failed: " + Imported.error().Message;
+					if (!Imported.error().Path.empty()) Message += " Path: " + PathToUtf8(Imported.error().Path) + ".";
+					if (Imported.error().RecoveryPath)
+						Message += " Recovery data: " + PathToUtf8(*Imported.error().RecoveryPath) + ".";
+					if (Imported.error().CommittedAsset)
+						Message += " The asset was committed with UUID " + Imported.error().CommittedAsset->ID.ToString() +
+							"; do not retry the import.";
+					const auto RegistryRefresh = m_Project->GetAssetRegistry().Rebuild(m_Project->GetRootPath());
+					if (RegistryRefresh) UpdateAssetList(true);
+					else
+					{
+						Message += " Registry recovery also reported:";
+						for (const PulseForge::AssetRegistryIssue& Issue : RegistryRefresh.error().Issues)
+							Message += " " + Issue.Message;
+					}
+					SetError(Message);
+					return std::unexpected(std::move(Imported.error()));
+				}
+
+				UpdateAssetList(true);
+				m_ContentBrowser.SelectAsset(Imported->ID);
+				SetStatus("Imported " + PathToUtf8(Imported->ProjectRelativePath) + " (UUID " +
+					Imported->ID.ToString() + ").");
+				return Imported;
+			};
+			Context.RecordPrefabPropertyOverride = [this](const PulseForge::Entity& Target,
+				std::string_view ComponentID, std::string_view PropertyID) -> std::expected<void, std::string>
+			{
+				if (!m_PrefabInstanceController)
+					return std::unexpected("The Editor's Prefab instance owner is unavailable.");
+				if (ComponentID == PulseForge::PropertyComponentIds::Tag && PropertyID == PulseForge::PropertyIds::Name)
+				{
+					auto Tag = Target.GetTag();
+					if (!Tag) return std::unexpected(Tag.error().Message);
+					return m_PrefabInstanceController->RecordRenameOverride(Target, Tag->Name);
+				}
+				return m_PrefabInstanceController->RecordPropertyOverride(Target, ComponentID, PropertyID);
+			};
 			return PulseForgeEditor::EditorMcpSceneTools::Handle(Context, ToolName, Arguments);
 		}
 
-		[[nodiscard]] std::expected<std::string, std::string> InspectMcpPlayState() const
+		[[nodiscard]] std::expected<std::string, std::string> InspectMcpPlayState(std::string_view EntityID) const
 		{
 			if (!m_SceneRuntime || !m_RuntimeScene) return std::unexpected("Play is not active.");
 			auto& GameplayInput = PulseForge::Application::Get().GetGameplayInput();
@@ -2073,11 +2218,34 @@ namespace
 					{ "code", static_cast<uint8_t>(Blueprint[Index].Code) },
 					{ "message", Blueprint[Index].Message.substr(0, 512) } });
 			const auto RuntimeUICommands = m_SceneRuntime->GetRuntimeUIDrawCommands();
-			return EditorJson({ { "running", m_SceneRuntime->IsRunning() }, { "paused", m_SceneRuntime->IsPaused() },
-				{ "entityCount", m_RuntimeScene->GetEntityCount() }, { "inputFrame", GameplayInput.GetSnapshot().Frame },
+			const size_t RuntimeEntityCount = m_RuntimeScene->GetEntityCount();
+			EditorJson Result = { { "running", m_SceneRuntime->IsRunning() }, { "paused", m_SceneRuntime->IsPaused() },
+				{ "entityCount", RuntimeEntityCount },
+				{ "inputFrame", GameplayInput.GetSnapshot().Frame },
 				{ "actions", std::move(Actions) }, { "runtimeUiCommandCount", RuntimeUICommands.size() },
 				{ "scriptDiagnosticCount", Script.size() }, { "scriptDiagnostics", std::move(ScriptDiagnostics) },
-				{ "blueprintDiagnosticCount", Blueprint.size() }, { "blueprintDiagnostics", std::move(BlueprintDiagnostics) } }).dump();
+				{ "blueprintDiagnosticCount", Blueprint.size() }, { "blueprintDiagnostics", std::move(BlueprintDiagnostics) } };
+			if (!EntityID.empty())
+			{
+				auto Identifier = PulseForge::UUID::Parse(std::string(EntityID));
+				if (!Identifier) return std::unexpected("entityId is not a valid runtime entity UUID.");
+				const auto Entity = m_RuntimeScene->FindEntity(*Identifier);
+				if (!Entity) return std::unexpected("The runtime entity is not present in the active Play session.");
+				auto Transform = Entity->GetTransform();
+				if (!Transform) return std::unexpected("The runtime entity has unreadable transform state.");
+				const auto& Translation = Transform->Translation;
+				const auto& Rotation = Transform->Rotation;
+				const auto& Scale = Transform->Scale;
+				if (!std::isfinite(Translation.x) || !std::isfinite(Translation.y) || !std::isfinite(Translation.z) ||
+					!std::isfinite(Rotation.w) || !std::isfinite(Rotation.x) || !std::isfinite(Rotation.y) || !std::isfinite(Rotation.z) ||
+					!std::isfinite(Scale.x) || !std::isfinite(Scale.y) || !std::isfinite(Scale.z))
+					return std::unexpected("The runtime entity transform contains a non-finite value.");
+				Result["entity"] = { { "entityId", Entity->GetUUID().ToString() },
+					{ "translation", { Transform->Translation.x, Transform->Translation.y, Transform->Translation.z } },
+					{ "rotation", { Transform->Rotation.w, Transform->Rotation.x, Transform->Rotation.y, Transform->Rotation.z } },
+					{ "scale", { Transform->Scale.x, Transform->Scale.y, Transform->Scale.z } } };
+			}
+			return Result.dump();
 		}
 
 		[[nodiscard]] std::expected<std::string, std::string> HandleMcpRuntimeUITool(
@@ -6739,10 +6907,9 @@ namespace
 			switch (Action.Kind)
 			{
 			case EditorMainMenuActionKind::NewProject:
-			CreateProject(PulseForgeEditor::EditorProjectCreationTemplate::Starter3D);
-			break;
-		case EditorMainMenuActionKind::NewEmptyProject:
-			CreateProject(PulseForgeEditor::EditorProjectCreationTemplate::Empty);
+			case EditorMainMenuActionKind::NewEmptyProject:
+				if (const auto Template = PulseForgeEditor::GetEditorProjectCreationTemplateForMenuAction(Action.Kind))
+					CreateProject(*Template);
 				break;
 			case EditorMainMenuActionKind::OpenProject:
 				OpenProject();
@@ -10786,6 +10953,7 @@ namespace
 		PulseForgeEditor::EditorMcpStdioServer m_McpStdioServer;
 		std::optional<PulseForge::UUID> m_McpBoundProjectID;
 		std::optional<std::filesystem::path> m_McpBoundProjectPath;
+		std::optional<std::filesystem::path> m_McpProjectBoundaryRoot;
 		std::optional<McpActionPulse> m_McpActionPulse;
 		PulseForgeEditor::EditorMaterialPreviewService m_MaterialPreviews;
 		bool m_AssetPreviewProjectPending = false;

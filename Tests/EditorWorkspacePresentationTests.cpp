@@ -2,6 +2,7 @@
 
 #include "Editor/EditorMainMenuPanel.h"
 #include "Editor/EditorDockingPolicy.h"
+#include "Editor/EditorProjectOpening.h"
 #include "Editor/EditorWorkspacePresentation.h"
 
 #include <imgui_internal.h>
@@ -798,6 +799,97 @@ void RunEditorWorkspacePresentationTests(TestRunner& Tests)
 		PF_CHECK(Tests, Backend.CreatedPlatformWindows.empty());
 		PF_CHECK(Tests, Backend.CreatedPresentationTargets.empty());
 	}
+
+	const auto TestMainMenuCreatesAndReopensStarterProject = [&]()
+	{
+		FakeViewportBackend Backend;
+		ScopedWorkspaceImGuiContext Context(Backend);
+		EditorMainMenuPanel Panel;
+		EditorStyle Style;
+		EditorMainMenuState State;
+		ImGuiIO& IO = ImGui::GetIO();
+		IO.BackendFlags |= ImGuiBackendFlags_HasMouseHoveredViewport;
+
+		const auto DrawFrame = [&]()
+		{
+			IO.AddMouseViewportEvent(ImGui::GetMainViewport()->ID);
+			ImGui::NewFrame();
+			const EditorMainMenuDrawResult Result = Panel.Draw(State, Style);
+			ImGui::Render();
+			ImGui::UpdatePlatformWindows();
+			return Result;
+		};
+		(void)DrawFrame();
+		IO.AddMousePosEvent(22.0f, 10.0f);
+		IO.AddMouseButtonEvent(0, true);
+		(void)DrawFrame();
+		IO.AddMouseButtonEvent(0, false);
+		(void)DrawFrame();
+
+		ImGuiWindow* FilePopup = nullptr;
+		for (ImGuiWindow* Window : ImGui::GetCurrentContext()->Windows)
+		{
+			if ((Window->Flags & ImGuiWindowFlags_Popup) != 0 && Window->WasActive && Window->Active)
+			{
+				FilePopup = Window;
+				break;
+			}
+		}
+		PF_CHECK(Tests, FilePopup != nullptr);
+		if (!FilePopup) return;
+
+		const ImVec2 NewProjectPosition(
+			FilePopup->Pos.x + FilePopup->Size.x * 0.5f,
+			FilePopup->Pos.y + ImGui::GetStyle().WindowPadding.y + ImGui::GetFrameHeight() * 0.5f);
+		IO.AddMousePosEvent(NewProjectPosition.x, NewProjectPosition.y);
+		(void)DrawFrame();
+		IO.AddMouseButtonEvent(0, true);
+		EditorMainMenuDrawResult NewProjectDraw = DrawFrame();
+		IO.AddMouseButtonEvent(0, false);
+		const EditorMainMenuDrawResult ReleasedDraw = DrawFrame();
+		if (ReleasedDraw.Action) NewProjectDraw = ReleasedDraw;
+		PF_CHECK(Tests, NewProjectDraw.Action.has_value());
+		if (!NewProjectDraw.Action) return;
+		PF_CHECK(Tests, NewProjectDraw.Action->Kind == EditorMainMenuActionKind::NewProject);
+		const auto Template = GetEditorProjectCreationTemplateForMenuAction(NewProjectDraw.Action->Kind);
+		PF_CHECK(Tests, Template == EditorProjectCreationTemplate::Starter3D);
+		PF_CHECK(Tests, GetEditorProjectCreationTemplateForMenuAction(EditorMainMenuActionKind::NewEmptyProject) ==
+					EditorProjectCreationTemplate::Empty);
+
+		const auto Identifier = PulseForge::UUID::Generate();
+		PF_CHECK(Tests, Identifier.has_value());
+		if (!Identifier || !Template) return;
+		std::error_code FileError;
+		const std::filesystem::path TemporaryDirectoryAlias = std::filesystem::temp_directory_path(FileError);
+		PF_CHECK(Tests, !FileError);
+		if (FileError) return;
+		const std::filesystem::path TemporaryDirectory = std::filesystem::canonical(TemporaryDirectoryAlias, FileError);
+		PF_CHECK(Tests, !FileError);
+		if (FileError) return;
+		const std::filesystem::path Root = TemporaryDirectory / ("PulseForge Menu Starter " + Identifier->ToString());
+		PF_CHECK(Tests, !FileError);
+		if (FileError) return;
+		struct ProjectCleanup final
+		{
+			std::filesystem::path Root;
+			~ProjectCleanup() { std::error_code Error; std::filesystem::remove_all(Root, Error); }
+		} Cleanup{ Root };
+
+		const std::filesystem::path ProjectFile = Root / "New Project.pfproj";
+		auto Prepared = PrepareEditorProjectCreation(ProjectFile, *Template);
+		PF_CHECK(Tests, Prepared.has_value());
+		PF_CHECK(Tests, Prepared && Prepared->StartupSceneAsset.has_value());
+		PF_CHECK(Tests, Prepared && Prepared->StartupScene && Prepared->StartupScene->GetEntityCount() == 4);
+		if (!Prepared || !Prepared->StartupSceneAsset) return;
+		const PulseForge::AssetID StartupScene = *Prepared->StartupSceneAsset;
+		PF_CHECK(Tests, !CommitPreparedProjectSettings(*Prepared).has_value());
+		auto Reopened = PrepareEditorProjectOpen(ProjectFile);
+		if (!Reopened) std::cerr << "Menu starter reopen failed: " << Reopened.error().Message << '\n';
+		PF_CHECK(Tests, Reopened.has_value());
+		PF_CHECK(Tests, Reopened && Reopened->StartupSceneAsset == StartupScene);
+		PF_CHECK(Tests, Reopened && Reopened->StartupScene && Reopened->StartupScene->GetEntityCount() == 4);
+	};
+	TestMainMenuCreatesAndReopensStarterProject();
 
 	EditorDocumentManager Documents;
 	EditorDocumentEditorRegistry Editors;

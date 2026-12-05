@@ -23,7 +23,7 @@ namespace PulseForgeEditor
 		bool RuntimeActive = false;
 		std::function<std::expected<void, std::string>()> StartPlay;
 		std::function<void()> StopPlay;
-		std::function<std::expected<std::string, std::string>()> InspectPlay;
+		std::function<std::expected<std::string, std::string>(std::string_view EntityID)> InspectPlay;
 		std::function<std::expected<std::string, std::string>(
 			std::string_view ActionID, std::string_view BindingID, size_t Frames)> SendAction;
 		std::function<std::expected<std::string, std::string>(std::string_view ToolName, std::string_view ArgumentsJson)> HandleUI;

@@ -215,8 +215,8 @@ namespace PulseForgeEditor
 				R"({"type":"object","properties":{},"additionalProperties":false})" },
 			{ "play.stop", "Stop Play", "Stop the active Editor Play session through its owning lifecycle.",
 				R"({"type":"object","properties":{},"additionalProperties":false})" },
-			{ "play.inspect", "Inspect Play", "Read bounded runtime state, action values and Lua/Blueprint diagnostics.",
-				R"({"type":"object","properties":{},"additionalProperties":false})" },
+			{ "play.inspect", "Inspect Play", "Read runtime state and diagnostics; optionally inspect one live entity by UUID.",
+				R"({"type":"object","properties":{"entityId":{"type":"string","minLength":36,"maxLength":36}},"additionalProperties":false})" },
 			{ "play.send_action", "Send named game action", "Pulse one mapped keyboard Button binding for a bounded number of Editor frames.",
 				R"({"type":"object","properties":{"actionId":{"type":"string"},"bindingId":{"type":"string"},"frames":{"type":"integer","minimum":1,"maximum":600}},"required":["actionId","bindingId","frames"],"additionalProperties":false})" },
 			{ "ui.open", "Open Runtime UI document", "Open a managed Runtime UI asset through the registered document editor.",
@@ -314,7 +314,14 @@ namespace PulseForgeEditor
 		if (ToolName == "play.inspect")
 		{
 			if (!Context.InspectPlay) return std::unexpected("The Editor runtime inspection service is unavailable.");
-			auto Result = Context.InspectPlay();
+			std::string_view EntityID;
+			if (Arguments.contains("entityId"))
+			{
+				if (!Arguments["entityId"].is_string() || Arguments["entityId"].get_ref<const std::string&>().size() != 36)
+					return std::unexpected("entityId must be a 36-character runtime entity UUID.");
+				EntityID = Arguments["entityId"].get_ref<const std::string&>();
+			}
+			auto Result = Context.InspectPlay(EntityID);
 			if (!Result) return std::unexpected(Result.error());
 			try { (void)Json::parse(*Result); }
 			catch (const Json::exception&) { return std::unexpected("The Editor runtime inspection returned invalid JSON."); }

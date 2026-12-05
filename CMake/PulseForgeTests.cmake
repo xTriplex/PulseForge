@@ -485,6 +485,11 @@ if(BUILD_TESTING)
 			Tests/EditorHistoryTests.cpp
 			$<$<CONFIG:Debug>:Tests/EditorDebugAcceptanceCoordinatorTests.cpp>
 		)
+		if(TARGET PulseForgeCookedPlayerTemplate AND TARGET PulseForgeCookedGame)
+			add_dependencies(PulseForgeEditorTests PulseForgeCookedPlayerTemplate)
+			target_compile_definitions(PulseForgeEditorTests PRIVATE
+				"PF_EDITOR_MCP_PLAYER_TEMPLATE_DESCRIPTOR=\"$<TARGET_FILE_DIR:PulseForgeCookedGame>/PulseForgePlayerTemplate.json\"")
+		endif()
 		target_include_directories(PulseForgeEditorTests PRIVATE
 			Tests
 			PulseForgeEditor/Source/Public

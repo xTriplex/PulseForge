@@ -15,6 +15,7 @@
 namespace PulseForgeEditor
 {
 	class EditorStyle;
+	enum class EditorProjectCreationTemplate : uint8_t;
 
 	enum class EditorMainMenuActionKind : uint8_t
 	{
@@ -65,6 +66,9 @@ namespace PulseForgeEditor
 	{
 		return { .Kind = Kind, .CommandTarget = CommandTarget };
 	}
+
+	[[nodiscard]] std::optional<EditorProjectCreationTemplate> GetEditorProjectCreationTemplateForMenuAction(
+		EditorMainMenuActionKind Kind) noexcept;
 
 	struct EditorMainMenuState final
 	{

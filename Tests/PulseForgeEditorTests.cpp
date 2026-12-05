@@ -62,7 +62,7 @@ void RunEditorRuntimeUIDocumentEditorTests(TestRunner& Tests);
 void RunEditorGraphDocumentEditorTests(TestRunner& Tests);
 void RunEditorMaterialProjectTests(TestRunner& Tests);
 void RunEditorMcpSceneToolsTests(TestRunner& Tests);
-int RunEditorMcpStdioTestChild();
+int RunEditorMcpStdioTestChild(const char* ImportSourcePath);
 #if defined(_DEBUG) || defined(PF_DEBUG)
 void RunEditorDebugAcceptanceCoordinatorTests(TestRunner& Tests);
 #endif
@@ -72,8 +72,8 @@ int main(int ArgumentCount, char** Arguments)
 	#if defined(_WIN32)
 	SetUnhandledExceptionFilter(CaptureEditorTestCrash);
 	#endif
-	if (ArgumentCount == 2 && std::string_view(Arguments[1]) == "--mcp-test-stdio-child")
-		return RunEditorMcpStdioTestChild();
+	if (ArgumentCount == 3 && std::string_view(Arguments[1]) == "--mcp-test-stdio-child")
+		return RunEditorMcpStdioTestChild(Arguments[2]);
 	PulseForge::Log::Init();
 	TestRunner Tests;
 	PF_CHECK(Tests, spdlog::get("PULSEFORGE") != nullptr);

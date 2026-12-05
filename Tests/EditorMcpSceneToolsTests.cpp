@@ -1,6 +1,8 @@
 #include "TestEditorSupport.h"
 
 #include "Assets/AssetMetadata.h"
+#include "Assets/AssetOperations.h"
+#include "Assets/PrefabAssetService.h"
 #include "Assets/SceneAssetService.h"
 #include "Audio/AudioSession.h"
 #include "Core/PlatformServices.h"
@@ -13,15 +15,20 @@
 #include "Editor/EditorStyle.h"
 #include "Input/GameplayInput.h"
 #include "Runtime/SceneRuntime.h"
+#include "Scene/Components/PointLightComponent.h"
 #include "Scene/Components/ScriptComponent.h"
+#include "Scene/PropertyMetadata.h"
 #include "UI/RuntimeUI.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <array>
 #include <chrono>
+#include <cstdlib>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -44,7 +51,6 @@
 namespace
 {
 	using Json = nlohmann::json;
-
 	struct McpRuntimeUIAsset final
 	{
 		PulseForge::AssetID Asset;
@@ -128,6 +134,49 @@ namespace
 		std::unique_ptr<Scene> SceneValue = std::move(Prepared->StartupScene);
 		const AssetID SceneAsset = *Prepared->StartupSceneAsset;
 		PF_CHECK(Tests, SceneAssetService::Save(SceneAsset, ProjectValue.GetRootPath(), ProjectValue.GetAssetRegistry(), *SceneValue));
+		const std::filesystem::path ScriptPath = ProjectValue.GetRootPath() / "Assets/MCP Linked Property.lua";
+		std::error_code ScriptDirectoryError;
+		std::filesystem::create_directories(ScriptPath.parent_path(), ScriptDirectoryError);
+		PF_CHECK(Tests, !ScriptDirectoryError);
+		if (ScriptDirectoryError) return;
+		{
+			std::ofstream Script(ScriptPath, std::ios::binary | std::ios::trunc);
+			constexpr std::string_view Source = "function OnUpdate() end\n";
+			PF_CHECK(Tests, static_cast<bool>(Script));
+			if (!Script) return;
+			Script.write(Source.data(), static_cast<std::streamsize>(Source.size()));
+			Script.flush();
+			PF_CHECK(Tests, static_cast<bool>(Script));
+			if (!Script) return;
+		}
+		auto ScriptMetadata = AssetMetadataSerializer::CreateForNewAsset(ScriptPath);
+		PF_CHECK(Tests, ScriptMetadata.has_value());
+		if (!ScriptMetadata) return;
+		PF_CHECK(Tests, ProjectValue.GetAssetRegistry().Rebuild(ProjectValue.GetRootPath()));
+
+		Scene PrefabSource;
+		auto PrefabSourceRoot = PrefabSource.CreateEntity("MCP linked lamp");
+		auto PrefabSourceChild = PrefabSource.CreateEntity("MCP linked lamp child");
+		PF_CHECK(Tests, PrefabSourceRoot && PrefabSourceChild);
+		if (!PrefabSourceRoot || !PrefabSourceChild) return;
+		PointLightComponent SourceLight;
+		SourceLight.Intensity = 5.25f;
+		PF_CHECK(Tests, PrefabSourceRoot->SetPointLight(SourceLight));
+		ScriptComponent SourceScript{ .ScriptAsset = ScriptMetadata->ID };
+		PF_CHECK(Tests, PrefabSourceRoot->SetScript(SourceScript));
+		PF_CHECK(Tests, AddScriptFloatProperty(*PrefabSourceRoot, "exposure", 2.5f));
+		PF_CHECK(Tests, PrefabSourceChild->SetParent(*PrefabSourceRoot));
+		const UUID SourceRootID = PrefabSourceRoot->GetUUID();
+		const UUID SourceChildID = PrefabSourceChild->GetUUID();
+		const std::filesystem::path PrefabPath = ProjectValue.GetRootPath() / "Assets/Prefabs/MCP Linked Lamp.prefab";
+		std::error_code PrefabDirectoryError;
+		std::filesystem::create_directories(PrefabPath.parent_path(), PrefabDirectoryError);
+		PF_CHECK(Tests, !PrefabDirectoryError);
+		if (PrefabDirectoryError) return;
+		auto PrefabAsset = PrefabAssetService::Create(ProjectValue.GetAssetRegistry(), ProjectValue.GetRootPath(),
+			"Assets/Prefabs/MCP Linked Lamp.prefab", PrefabSource, *PrefabSourceRoot);
+		PF_CHECK(Tests, PrefabAsset.has_value());
+		if (!PrefabAsset) return;
 
 		EditorSceneEditController History;
 		EditorSceneWorkspaceState Workspace;
@@ -135,6 +184,12 @@ namespace
 		History.MarkSaved(SceneValue.get());
 		const EditorSceneEditController::RestoreCallback Restore = [&](std::string_view State)
 			{ return History.Restore(State, *SceneValue, Workspace); };
+		bool RejectPrefabOverride = false;
+		bool OpenProjectRequested = false;
+		std::string OpenProjectPath;
+		bool CreateProjectRequested = false;
+		std::string CreateProjectPath;
+		std::string CreateProjectTemplate;
 		EditorMcpSceneToolContext Context{
 			.Project = &ProjectValue,
 			.Scene = SceneValue.get(),
@@ -148,6 +203,33 @@ namespace
 				auto Saved = SceneAssetService::Save(SceneAsset, ProjectValue.GetRootPath(), ProjectValue.GetAssetRegistry(), *SceneValue);
 				if (!Saved) return std::unexpected(Saved.error().Message);
 				History.MarkSaved(SceneValue.get());
+				return {};
+			},
+			.OpenProject = [&](std::string_view RelativeProjectFile) -> std::expected<void, std::string>
+			{
+				OpenProjectRequested = true;
+				OpenProjectPath = RelativeProjectFile;
+				return {};
+			},
+			.CreateProject = [&](std::string_view RelativeProjectFile, std::string_view Template) -> std::expected<void, std::string>
+			{
+				CreateProjectRequested = true;
+				CreateProjectPath = RelativeProjectFile;
+				CreateProjectTemplate = Template;
+				return {};
+			},
+			.RecordPrefabPropertyOverride = [&](const Entity& Target, std::string_view ComponentId,
+				std::string_view PropertyId) -> std::expected<void, std::string>
+			{
+				if (RejectPrefabOverride) return std::unexpected("Injected linked override rejection.");
+				auto LinkedRoot = PrefabInstanceReconciler::FindLinkedRoot(*SceneValue, Target);
+				if (!LinkedRoot) return std::unexpected(LinkedRoot.error().Message);
+				if (!LinkedRoot->has_value()) return std::unexpected("The requested override target is not in a linked Prefab.");
+				auto Value = ReadProperty(Target, ComponentId, PropertyId);
+				if (!Value) return std::unexpected(Value.error().Message);
+				auto Recorded = PrefabInstanceReconciler::RecordPropertyOverride(**LinkedRoot, Target,
+					std::string(ComponentId), std::string(PropertyId), std::move(*Value));
+				if (!Recorded) return std::unexpected(Recorded.error().Message);
 				return {};
 			}
 		};
@@ -178,12 +260,55 @@ namespace
 		const Json ToolList = Exchange({ { "jsonrpc", "2.0" }, { "id", 2 }, { "method", "tools/list" },
 			{ "params", { { "_meta", RequestMetadata } } } });
 		PF_CHECK(Tests, ToolList["result"]["tools"].size() == Tools.size());
+		PF_CHECK(Tests, std::any_of(ToolList["result"]["tools"].begin(), ToolList["result"]["tools"].end(),
+			[](const Json& Tool) { return Tool.value("name", std::string{}) == "prefab.instantiate"; }));
+		PF_CHECK(Tests, std::any_of(ToolList["result"]["tools"].begin(), ToolList["result"]["tools"].end(),
+			[](const Json& Tool) { return Tool.value("name", std::string{}) == "entity.properties.inspect"; }));
+		PF_CHECK(Tests, std::any_of(ToolList["result"]["tools"].begin(), ToolList["result"]["tools"].end(),
+			[](const Json& Tool) { return Tool.value("name", std::string{}) == "entity.property.set"; }));
 
 		const auto Call = [&](int ID, std::string_view Name, Json Arguments)
 		{
 			return Exchange({ { "jsonrpc", "2.0" }, { "id", ID }, { "method", "tools/call" },
 				{ "params", { { "_meta", RequestMetadata }, { "name", Name }, { "arguments", std::move(Arguments) } } } });
 		};
+		Json OpenProjectArguments = { { "projectId", ProjectValue.GetDescription().ID.ToString() },
+			{ "projectFile", "Nested/Child.pfproj" } };
+		const Json OpenProjectResponse = Call(31, "project.open", OpenProjectArguments);
+		PF_CHECK(Tests, OpenProjectResponse["result"]["isError"] == false &&
+			OpenProjectResponse["result"]["structuredContent"]["opened"] == true && OpenProjectRequested &&
+			OpenProjectPath == "Nested/Child.pfproj");
+		Json StaleOpenProjectArguments = OpenProjectArguments;
+		StaleOpenProjectArguments["projectId"] = UUID{}.ToString();
+		const Json StaleOpenProjectResponse = Call(32, "project.open", StaleOpenProjectArguments);
+		PF_CHECK(Tests, StaleOpenProjectResponse["result"]["isError"] == true &&
+			OpenProjectPath == "Nested/Child.pfproj");
+		Json EscapingOpenProjectArguments = OpenProjectArguments;
+		EscapingOpenProjectArguments["projectFile"] = "../Outside.pfproj";
+		const Json EscapingOpenProjectResponse = Call(33, "project.open", EscapingOpenProjectArguments);
+		PF_CHECK(Tests, EscapingOpenProjectResponse["result"]["isError"] == true &&
+			OpenProjectPath == "Nested/Child.pfproj");
+		Json StreamOpenProjectArguments = OpenProjectArguments;
+		StreamOpenProjectArguments["projectFile"] = "Nested:stream.pfproj";
+		const Json StreamOpenProjectResponse = Call(36, "project.open", StreamOpenProjectArguments);
+		PF_CHECK(Tests, StreamOpenProjectResponse["result"]["isError"] == true &&
+			OpenProjectPath == "Nested/Child.pfproj");
+		Json NulOpenProjectArguments = OpenProjectArguments;
+		NulOpenProjectArguments["projectFile"] = std::string("Nested/") + '\0' + "Child.pfproj";
+		const Json NulOpenProjectResponse = Call(37, "project.open", NulOpenProjectArguments);
+		PF_CHECK(Tests, NulOpenProjectResponse["result"]["isError"] == true &&
+			OpenProjectPath == "Nested/Child.pfproj");
+		Json CreateProjectArguments = { { "projectId", ProjectValue.GetDescription().ID.ToString() },
+			{ "projectFile", "AgentGame/AgentGame.pfproj" }, { "template", "starter3D" } };
+		const Json CreateProjectResponse = Call(34, "project.create", CreateProjectArguments);
+		PF_CHECK(Tests, CreateProjectResponse["result"]["isError"] == false &&
+			CreateProjectResponse["result"]["structuredContent"]["created"] == true && CreateProjectRequested &&
+			CreateProjectPath == "AgentGame/AgentGame.pfproj" && CreateProjectTemplate == "starter3D");
+		Json InvalidCreateTemplateArguments = CreateProjectArguments;
+		InvalidCreateTemplateArguments["template"] = "custom";
+		const Json InvalidCreateTemplateResponse = Call(35, "project.create", InvalidCreateTemplateArguments);
+		PF_CHECK(Tests, InvalidCreateTemplateResponse["result"]["isError"] == true &&
+			CreateProjectPath == "AgentGame/AgentGame.pfproj");
 		const Json ProjectInfoResponse = Call(3, "project.inspect", Json::object());
 		const Json ProjectInfo = ProjectInfoResponse["result"]["structuredContent"];
 		PF_CHECK(Tests, ProjectInfo["projectId"] == ProjectValue.GetDescription().ID.ToString());
@@ -286,12 +411,265 @@ namespace
 			PF_CHECK(Tests, RedoneTag && RedoneTag->Name == "Relay station control");
 		}
 
+		Json PrefabArguments = MakeIdentity();
+		PrefabArguments["prefabAssetId"] = PrefabAsset->ID.ToString();
+		const Json PrefabResponse = Call(20, "prefab.instantiate", PrefabArguments);
+		PF_CHECK(Tests, PrefabResponse["result"]["isError"] == false);
+		const Json PrefabCreated = PrefabResponse["result"]["structuredContent"];
+		PF_CHECK(Tests, PrefabCreated["created"] == true);
+		PF_CHECK(Tests, PrefabCreated["prefabAssetId"] == PrefabAsset->ID.ToString());
+		PF_CHECK(Tests, PrefabCreated["sourceEntityCount"] == 2 && PrefabCreated["sourceEntities"].size() == 2);
+		PF_CHECK(Tests, PrefabCreated["truncated"] == false);
+		auto LinkedRootID = UUID::Parse(PrefabCreated["rootEntityId"].get<std::string>());
+		PF_CHECK(Tests, LinkedRootID && *LinkedRootID != SourceRootID);
+		PF_CHECK(Tests, Workspace.Selection().GetPrimary() == LinkedRootID);
+		PF_CHECK(Tests, History.GetRevision() == PrefabArguments["expectedRevision"].get<uint64_t>() + 1);
+		if (!LinkedRootID) return;
+		const Json MappingRecords = PrefabCreated["sourceEntities"];
+		auto RootMapping = std::find_if(MappingRecords.begin(), MappingRecords.end(), [&](const Json& Mapping)
+			{ return Mapping.value("sourceEntityId", std::string{}) == SourceRootID.ToString(); });
+		auto ChildMapping = std::find_if(MappingRecords.begin(), MappingRecords.end(), [&](const Json& Mapping)
+			{ return Mapping.value("sourceEntityId", std::string{}) == SourceChildID.ToString(); });
+		PF_CHECK(Tests, RootMapping != MappingRecords.end() && ChildMapping != MappingRecords.end());
+		PF_CHECK(Tests, RootMapping != MappingRecords.end() && RootMapping->value("entityId", std::string{}) == LinkedRootID->ToString());
+		if (RootMapping == MappingRecords.end() || ChildMapping == MappingRecords.end()) return;
+		auto LinkedChildID = UUID::Parse(ChildMapping->value("entityId", std::string{}));
+		PF_CHECK(Tests, LinkedChildID && *LinkedChildID != SourceChildID);
+		auto LinkedRootEntity = SceneValue->FindEntity(*LinkedRootID);
+		PF_CHECK(Tests, LinkedRootEntity.has_value());
+		if (!LinkedRootEntity) return;
+		auto LinkedInstance = LinkedRootEntity->GetPrefabInstance();
+		PF_CHECK(Tests, LinkedInstance && LinkedInstance->has_value());
+		if (!LinkedInstance || !LinkedInstance->has_value()) return;
+		PF_CHECK(Tests, (**LinkedInstance).InstanceID.ToString() == PrefabCreated["instanceId"].get<std::string>());
+		PF_CHECK(Tests, (**LinkedInstance).SourceEntities.size() == 2 && (**LinkedInstance).Overrides.empty());
+		auto LinkedLight = LinkedRootEntity->GetPointLight();
+		PF_CHECK(Tests, LinkedLight && LinkedLight->has_value() && (**LinkedLight).Intensity == 5.25f);
+		const auto FindPrefabOverride = [](const auto& Instance, std::string_view ComponentId, std::string_view PropertyId)
+		{
+			return std::find_if(Instance.Overrides.begin(), Instance.Overrides.end(), [&](const auto& Override)
+			{
+				return Override.ComponentID == ComponentId && Override.PropertyID == PropertyId;
+			});
+		};
+
+		Json PropertyInspectArguments = MakeIdentity();
+		PropertyInspectArguments["entityId"] = LinkedRootID->ToString();
+		const Json PropertyInspectResponse = Call(21, "entity.properties.inspect", PropertyInspectArguments);
+		PF_CHECK(Tests, PropertyInspectResponse["result"]["isError"] == false);
+		const Json PropertySnapshot = PropertyInspectResponse["result"]["structuredContent"];
+		const auto FindIntensity = [](const Json& Properties)
+		{
+			return std::find_if(Properties.begin(), Properties.end(), [](const Json& Property)
+			{
+				return Property.value("componentId", std::string{}) == "pointLight" &&
+					Property.value("propertyId", std::string{}) == "intensity";
+			});
+		};
+		auto IntensityDescriptor = FindIntensity(PropertySnapshot["properties"]);
+		PF_CHECK(Tests, IntensityDescriptor != PropertySnapshot["properties"].end());
+		if (IntensityDescriptor == PropertySnapshot["properties"].end()) return;
+		PF_CHECK(Tests, IntensityDescriptor->value("type", std::string{}) == "float" &&
+			IntensityDescriptor->value("editable", false) && (*IntensityDescriptor)["value"] == 5.25f &&
+			(*IntensityDescriptor)["minimum"] == 0.0f && (*IntensityDescriptor)["maximum"] == 1000000.0f);
+		const auto FindExposure = [](const Json& Properties)
+		{
+			return std::find_if(Properties.begin(), Properties.end(), [](const Json& Property)
+			{
+				return Property.value("componentId", std::string{}) == "script.float" &&
+					Property.value("propertyId", std::string{}) == "exposure";
+			});
+		};
+		auto ExposureDescriptor = FindExposure(PropertySnapshot["properties"]);
+		PF_CHECK(Tests, ExposureDescriptor != PropertySnapshot["properties"].end());
+		if (ExposureDescriptor == PropertySnapshot["properties"].end()) return;
+		PF_CHECK(Tests, ExposureDescriptor->value("type", std::string{}) == "float" &&
+			ExposureDescriptor->value("editable", false) && (*ExposureDescriptor)["value"] == 2.5f &&
+			(*ExposureDescriptor)["minimum"] == -1000000000.0f && (*ExposureDescriptor)["maximum"] == 1000000000.0f);
+
+		Json DynamicPropertyArguments = MakeIdentity();
+		DynamicPropertyArguments["entityId"] = LinkedRootID->ToString();
+		DynamicPropertyArguments["componentId"] = "script.float";
+		DynamicPropertyArguments["propertyId"] = "exposure";
+		DynamicPropertyArguments["value"] = 4.75;
+		const uint64_t BeforeDynamicRevision = History.GetRevision();
+		const Json DynamicPropertyResponse = Call(22, "entity.property.set", DynamicPropertyArguments);
+		PF_CHECK(Tests, DynamicPropertyResponse["result"]["isError"] == false &&
+			DynamicPropertyResponse["result"]["structuredContent"]["changed"] == true);
+		PF_CHECK(Tests, History.GetRevision() == BeforeDynamicRevision + 1 && History.IsDirty());
+		LinkedRootEntity = SceneValue->FindEntity(*LinkedRootID);
+		PF_CHECK(Tests, LinkedRootEntity.has_value());
+		if (!LinkedRootEntity) return;
+		auto LinkedScript = LinkedRootEntity->GetScript();
+		PF_CHECK(Tests, LinkedScript && LinkedScript->has_value() && (**LinkedScript).FindFloatProperty("exposure") == 4.75f);
+		LinkedInstance = LinkedRootEntity->GetPrefabInstance();
+		PF_CHECK(Tests, LinkedInstance && LinkedInstance->has_value() && (**LinkedInstance).Overrides.size() == 1);
+		if (!LinkedInstance || !LinkedInstance->has_value()) return;
+		auto ExposureOverride = FindPrefabOverride(**LinkedInstance, "script.float", "exposure");
+		PF_CHECK(Tests, ExposureOverride != (**LinkedInstance).Overrides.end() &&
+			std::get_if<float>(&ExposureOverride->Value) && *std::get_if<float>(&ExposureOverride->Value) == 4.75f);
+
+		Json DynamicOverflowArguments = DynamicPropertyArguments;
+		DynamicOverflowArguments["expectedRevision"] = History.GetRevision();
+		DynamicOverflowArguments["value"] = 1000000001.0;
+		const uint64_t BeforeDynamicOverflowRevision = History.GetRevision();
+		const Json DynamicOverflowResponse = Call(23, "entity.property.set", DynamicOverflowArguments);
+		PF_CHECK(Tests, DynamicOverflowResponse["result"]["isError"] == true &&
+			History.GetRevision() == BeforeDynamicOverflowRevision && History.CanUndo() && !History.CanRedo());
+		LinkedRootEntity = SceneValue->FindEntity(*LinkedRootID);
+		PF_CHECK(Tests, LinkedRootEntity.has_value());
+		if (!LinkedRootEntity) return;
+		LinkedScript = LinkedRootEntity->GetScript();
+		PF_CHECK(Tests, LinkedScript && LinkedScript->has_value() && (**LinkedScript).FindFloatProperty("exposure") == 4.75f);
+		LinkedInstance = LinkedRootEntity->GetPrefabInstance();
+		PF_CHECK(Tests, LinkedInstance && LinkedInstance->has_value() && (**LinkedInstance).Overrides.size() == 1);
+
+		Json UndoDynamicArguments = MakeIdentity();
+		const Json UndoDynamicResponse = Call(24, "history.undo", UndoDynamicArguments);
+		PF_CHECK(Tests, UndoDynamicResponse["result"]["isError"] == false &&
+			UndoDynamicResponse["result"]["structuredContent"]["changed"] == true && History.CanRedo());
+		LinkedRootEntity = SceneValue->FindEntity(*LinkedRootID);
+		if (!LinkedRootEntity) { PF_CHECK(Tests, false); return; }
+		LinkedScript = LinkedRootEntity->GetScript();
+		PF_CHECK(Tests, LinkedScript && LinkedScript->has_value() && (**LinkedScript).FindFloatProperty("exposure") == 2.5f);
+		LinkedInstance = LinkedRootEntity->GetPrefabInstance();
+		PF_CHECK(Tests, LinkedInstance && LinkedInstance->has_value() && (**LinkedInstance).Overrides.empty());
+		Json RedoDynamicArguments = MakeIdentity();
+		const Json RedoDynamicResponse = Call(25, "history.redo", RedoDynamicArguments);
+		PF_CHECK(Tests, RedoDynamicResponse["result"]["isError"] == false &&
+			RedoDynamicResponse["result"]["structuredContent"]["changed"] == true && !History.CanRedo());
+		LinkedRootEntity = SceneValue->FindEntity(*LinkedRootID);
+		if (!LinkedRootEntity) { PF_CHECK(Tests, false); return; }
+		LinkedScript = LinkedRootEntity->GetScript();
+		PF_CHECK(Tests, LinkedScript && LinkedScript->has_value() && (**LinkedScript).FindFloatProperty("exposure") == 4.75f);
+		LinkedInstance = LinkedRootEntity->GetPrefabInstance();
+		PF_CHECK(Tests, LinkedInstance && LinkedInstance->has_value() && (**LinkedInstance).Overrides.size() == 1);
+
+		Json PropertyEditArguments = MakeIdentity();
+		PropertyEditArguments["entityId"] = LinkedRootID->ToString();
+		PropertyEditArguments["componentId"] = "pointLight";
+		PropertyEditArguments["propertyId"] = "intensity";
+		PropertyEditArguments["value"] = 9.5;
+		const uint64_t BeforePropertyRevision = History.GetRevision();
+		const Json PropertyEditResponse = Call(22, "entity.property.set", PropertyEditArguments);
+		PF_CHECK(Tests, PropertyEditResponse["result"]["isError"] == false);
+		PF_CHECK(Tests, PropertyEditResponse["result"]["structuredContent"]["changed"] == true);
+		PF_CHECK(Tests, History.GetRevision() == BeforePropertyRevision + 1 && History.IsDirty());
+		LinkedRootEntity = SceneValue->FindEntity(*LinkedRootID);
+		PF_CHECK(Tests, LinkedRootEntity.has_value());
+		if (!LinkedRootEntity) return;
+		LinkedLight = LinkedRootEntity->GetPointLight();
+		PF_CHECK(Tests, LinkedLight && LinkedLight->has_value() && (**LinkedLight).Intensity == 9.5f);
+		if (!LinkedRootEntity || !LinkedLight || !LinkedLight->has_value()) return;
+		LinkedInstance = LinkedRootEntity->GetPrefabInstance();
+		PF_CHECK(Tests, LinkedInstance && LinkedInstance->has_value() && (**LinkedInstance).Overrides.size() == 2);
+		if (LinkedInstance && LinkedInstance->has_value())
+		{
+			auto Override = FindPrefabOverride(**LinkedInstance, "pointLight", "intensity");
+			PF_CHECK(Tests, Override != (**LinkedInstance).Overrides.end() &&
+				std::get_if<float>(&Override->Value) && *std::get_if<float>(&Override->Value) == 9.5f);
+		}
+
+		Json StalePropertyArguments = PropertyEditArguments;
+		StalePropertyArguments["expectedRevision"] = BeforePropertyRevision;
+		StalePropertyArguments["value"] = 7.5;
+		const Json StalePropertyResponse = Call(23, "entity.property.set", StalePropertyArguments);
+		PF_CHECK(Tests, StalePropertyResponse["result"]["isError"] == true);
+		PF_CHECK(Tests, History.GetRevision() == BeforePropertyRevision + 1);
+		LinkedRootEntity = SceneValue->FindEntity(*LinkedRootID);
+		LinkedLight = LinkedRootEntity->GetPointLight();
+		PF_CHECK(Tests, LinkedLight && LinkedLight->has_value() && (**LinkedLight).Intensity == 9.5f);
+
+		Json UndoPropertyArguments = MakeIdentity();
+		const Json UndoPropertyResponse = Call(24, "history.undo", UndoPropertyArguments);
+		PF_CHECK(Tests, UndoPropertyResponse["result"]["isError"] == false &&
+			UndoPropertyResponse["result"]["structuredContent"]["changed"] == true);
+		PF_CHECK(Tests, History.CanRedo());
+		LinkedRootEntity = SceneValue->FindEntity(*LinkedRootID);
+		LinkedLight = LinkedRootEntity->GetPointLight();
+		PF_CHECK(Tests, LinkedLight && LinkedLight->has_value() && (**LinkedLight).Intensity == 5.25f);
+		LinkedInstance = LinkedRootEntity->GetPrefabInstance();
+		PF_CHECK(Tests, LinkedInstance && LinkedInstance->has_value() && (**LinkedInstance).Overrides.size() == 1);
+		if (LinkedInstance && LinkedInstance->has_value())
+			PF_CHECK(Tests, FindPrefabOverride(**LinkedInstance, "script.float", "exposure") != (**LinkedInstance).Overrides.end());
+
+		Json InvalidPropertyArguments = MakeIdentity();
+		InvalidPropertyArguments["entityId"] = LinkedRootID->ToString();
+		InvalidPropertyArguments["componentId"] = "pointLight";
+		InvalidPropertyArguments["propertyId"] = "intensity";
+		InvalidPropertyArguments["value"] = -1.0;
+		const Json InvalidPropertyResponse = Call(25, "entity.property.set", InvalidPropertyArguments);
+		PF_CHECK(Tests, InvalidPropertyResponse["result"]["isError"] == true);
+		PF_CHECK(Tests, History.CanRedo());
+		LinkedRootEntity = SceneValue->FindEntity(*LinkedRootID);
+		LinkedLight = LinkedRootEntity->GetPointLight();
+		PF_CHECK(Tests, LinkedLight && LinkedLight->has_value() && (**LinkedLight).Intensity == 5.25f);
+
+		RejectPrefabOverride = true;
+		Json RejectedOverrideArguments = MakeIdentity();
+		RejectedOverrideArguments["entityId"] = LinkedRootID->ToString();
+		RejectedOverrideArguments["componentId"] = "pointLight";
+		RejectedOverrideArguments["propertyId"] = "intensity";
+		RejectedOverrideArguments["value"] = 7.25;
+		const Json RejectedOverrideResponse = Call(26, "entity.property.set", RejectedOverrideArguments);
+		PF_CHECK(Tests, RejectedOverrideResponse["result"]["isError"] == true);
+		PF_CHECK(Tests, History.GetRevision() == BeforePropertyRevision + 4);
+		PF_CHECK(Tests, History.CanRedo());
+		LinkedRootEntity = SceneValue->FindEntity(*LinkedRootID);
+		LinkedLight = LinkedRootEntity->GetPointLight();
+		PF_CHECK(Tests, LinkedLight && LinkedLight->has_value() && (**LinkedLight).Intensity == 5.25f);
+		LinkedInstance = LinkedRootEntity->GetPrefabInstance();
+		PF_CHECK(Tests, LinkedInstance && LinkedInstance->has_value() && (**LinkedInstance).Overrides.size() == 1);
+		RejectPrefabOverride = false;
+
+		Json RedoPropertyArguments = MakeIdentity();
+		const Json RedoPropertyResponse = Call(27, "history.redo", RedoPropertyArguments);
+		PF_CHECK(Tests, RedoPropertyResponse["result"]["isError"] == false &&
+			RedoPropertyResponse["result"]["structuredContent"]["changed"] == true);
+		PF_CHECK(Tests, !History.CanRedo());
+		LinkedRootEntity = SceneValue->FindEntity(*LinkedRootID);
+		LinkedLight = LinkedRootEntity->GetPointLight();
+		PF_CHECK(Tests, LinkedLight && LinkedLight->has_value() && (**LinkedLight).Intensity == 9.5f);
+		LinkedInstance = LinkedRootEntity->GetPrefabInstance();
+		PF_CHECK(Tests, LinkedInstance && LinkedInstance->has_value() && (**LinkedInstance).Overrides.size() == 2);
+
+		Json SavePrefabSceneArguments = MakeIdentity();
+		const Json SavePrefabSceneResponse = Call(28, "scene.save", SavePrefabSceneArguments);
+		PF_CHECK(Tests, SavePrefabSceneResponse["result"]["isError"] == false && !History.IsDirty());
+		Json UndoSavedPropertyArguments = MakeIdentity();
+		const Json UndoSavedPropertyResponse = Call(29, "history.undo", UndoSavedPropertyArguments);
+		PF_CHECK(Tests, UndoSavedPropertyResponse["result"]["structuredContent"]["changed"] == true && History.IsDirty());
+		Json RedoSavedPropertyArguments = MakeIdentity();
+		const Json RedoSavedPropertyResponse = Call(30, "history.redo", RedoSavedPropertyArguments);
+		PF_CHECK(Tests, RedoSavedPropertyResponse["result"]["structuredContent"]["changed"] == true && !History.IsDirty());
+		Scene PrefabSceneReloaded;
+		PF_CHECK(Tests, SceneAssetService::Load(SceneAsset, ProjectValue.GetRootPath(), ProjectValue.GetAssetRegistry(), PrefabSceneReloaded));
+		auto ReloadedPrefabRoot = PrefabSceneReloaded.FindEntity(*LinkedRootID);
+		PF_CHECK(Tests, ReloadedPrefabRoot.has_value());
+		if (ReloadedPrefabRoot)
+		{
+			auto ReloadedLight = ReloadedPrefabRoot->GetPointLight();
+			auto ReloadedInstance = ReloadedPrefabRoot->GetPrefabInstance();
+			PF_CHECK(Tests, ReloadedLight && ReloadedLight->has_value() && (**ReloadedLight).Intensity == 9.5f);
+			PF_CHECK(Tests, ReloadedInstance && ReloadedInstance->has_value() &&
+				(**ReloadedInstance).InstanceID.ToString() == PrefabCreated["instanceId"].get<std::string>() &&
+				(**ReloadedInstance).SourceEntities.size() == 2 && (**ReloadedInstance).Overrides.size() == 2);
+			if (ReloadedInstance && ReloadedInstance->has_value())
+			{
+				auto ReloadedScript = ReloadedPrefabRoot->GetScript();
+				PF_CHECK(Tests, ReloadedScript && ReloadedScript->has_value() &&
+					(**ReloadedScript).FindFloatProperty("exposure") == 4.75f);
+				auto ReloadedChild = PrefabSceneReloaded.FindEntity(*LinkedChildID);
+				PF_CHECK(Tests, ReloadedChild.has_value());
+			}
+		}
+
 		Context.RuntimeActive = true;
 		Json RuntimeBlockedArguments = MakeIdentity();
 		RuntimeBlockedArguments["name"] = "Must not edit during Play";
 		const Json RuntimeBlocked = Call(12, "scene.create_entity", RuntimeBlockedArguments);
 		PF_CHECK(Tests, RuntimeBlocked["result"]["isError"] == true);
-		PF_CHECK(Tests, SceneValue->GetEntityCount() == 1);
+		PF_CHECK(Tests, SceneValue->GetEntityCount() == 3);
 	}
 
 	void TestMcpWorkflowDelegatesToEditorOwners(TestRunner& Tests)
@@ -358,7 +736,7 @@ namespace
 			return {};
 		};
 		Context.StopPlay = [&] { RuntimeActive = false; };
-		Context.InspectPlay = [&]() -> std::expected<std::string, std::string>
+		Context.InspectPlay = [&](std::string_view) -> std::expected<std::string, std::string>
 			{ return std::string(R"({"running":true,"score":0})"); };
 		Context.SendAction = [&](std::string_view Action, std::string_view Binding, size_t Frames)
 			-> std::expected<std::string, std::string>
@@ -445,7 +823,11 @@ namespace
 		auto Identifier = UUID::Generate();
 		if (!Identifier) return std::nullopt;
 		std::error_code Error;
-		const auto TempRoot = std::filesystem::temp_directory_path(Error);
+		const auto SystemTempRoot = std::filesystem::temp_directory_path(Error);
+		if (Error) return std::nullopt;
+		// The export service intentionally rejects paths that traverse links. macOS commonly exposes
+		// its temporary directory through /var, so keep this disposable fixture on its resolved path.
+		const auto TempRoot = std::filesystem::canonical(SystemTempRoot, Error);
 		if (Error) return std::nullopt;
 		const auto ProjectFile = TempRoot / ("PulseForge MCP stdio " + Identifier->ToString()) / "Project.pfproj";
 		auto Prepared = PrepareEditorProjectCreation(ProjectFile);
@@ -458,13 +840,29 @@ namespace
 		return std::optional<McpChildProject>(std::move(Result));
 	}
 
-	[[nodiscard]] int RunMcpStdioTestChild()
+	[[nodiscard]] int RunMcpStdioTestChild(std::string_view ImportSourcePathText)
 	{
 		using namespace PulseForge;
 		using namespace PulseForgeEditor;
 		PulseForge::Log::Init(true);
 		auto Fixture = MakeMcpChildProject();
 		if (!Fixture) return 20;
+		const std::filesystem::path ExportUserData = Fixture->Root.parent_path() /
+			(Fixture->Root.filename().string() + " User Data");
+		std::error_code ExportUserDataError;
+		std::filesystem::create_directories(ExportUserData, ExportUserDataError);
+		if (ExportUserDataError) return 21;
+#if defined(_WIN32)
+		if (!SetEnvironmentVariableW(L"PULSEFORGE_USER_DATA_DIR", ExportUserData.c_str())) return 22;
+#else
+		const std::string ExportUserDataText = ExportUserData.string();
+		if (setenv("PULSEFORGE_USER_DATA_DIR", ExportUserDataText.c_str(), 1) != 0) return 22;
+#endif
+		struct ExportUserDataCleanup final
+		{
+			std::filesystem::path Path;
+			~ExportUserDataCleanup() { std::error_code Error; std::filesystem::remove_all(Path, Error); }
+		} CleanupExportUserData{ ExportUserData };
 		auto UIAsset = CreateMcpRuntimeUIAsset(Fixture->ProjectValue);
 		if (!UIAsset) return 24;
 		const std::filesystem::path PlayScriptPath = Fixture->ProjectValue.GetRootPath() / "Assets/MCP Play Action.lua";
@@ -536,15 +934,44 @@ namespace
 				return {};
 			}
 		};
+		Context.ImportAsset = [&](const std::filesystem::path& SourcePath,
+			const std::filesystem::path& DestinationPath)
+			-> std::expected<AssetRecord, AssetOperationError>
+		{
+			auto Imported = AssetOperations::ImportFile(Fixture->ProjectValue.GetAssetRegistry(),
+				Fixture->ProjectValue.GetRootPath(), SourcePath, DestinationPath);
+			if (!Imported) return std::unexpected(std::move(Imported.error()));
+			const auto ImportedPath = Fixture->ProjectValue.GetRootPath() / Imported->ProjectRelativePath;
+			std::ifstream ImportedFile(ImportedPath, std::ios::binary);
+			const std::string ImportedContents((std::istreambuf_iterator<char>(ImportedFile)), std::istreambuf_iterator<char>());
+			auto ImportedMetadata = AssetMetadataSerializer::LoadFromFile(AssetMetadataSerializer::GetSidecarPath(ImportedPath));
+			const auto Registered = Fixture->ProjectValue.GetAssetRegistry().Find(Imported->ID);
+			if (!ImportedFile.is_open() || ImportedContents != "MCP stdio asset import regression payload" ||
+				!ImportedMetadata || ImportedMetadata->ID != Imported->ID || !Registered ||
+				Registered->ProjectRelativePath != Imported->ProjectRelativePath)
+				return std::unexpected(AssetOperationError{ AssetOperationErrorCode::FilesystemFailure, ImportedPath,
+					"The MCP import regression could not verify copied bytes, metadata identity and refreshed registry." });
+			return Imported;
+		};
 		std::unique_ptr<AudioSession> PlayAudioSession;
 		std::unique_ptr<Scene> PlayScene;
 		std::unique_ptr<SceneRuntime> PlayRuntime;
+		std::optional<UUID> PlayActorID;
 		EditorBuildProfileController BuildProfiles;
 		EditorMcpWorkflowToolContext WorkflowContext;
 		WorkflowContext.BuildProfiles = &BuildProfiles;
 		WorkflowContext.BuildProfileContext.SavedProjectFile = Fixture->ProjectValue.GetFilePath();
 		WorkflowContext.BuildProfileContext.ProjectStartupScene = Fixture->SceneAsset;
 		WorkflowContext.BuildProfileContext.CurrentSceneAsset = Fixture->SceneAsset;
+		WorkflowContext.ResolveProfilePath = [&](std::string_view RelativePath) -> std::expected<std::filesystem::path, std::string>
+		{
+			const std::filesystem::path Relative = std::filesystem::u8path(RelativePath.begin(), RelativePath.end());
+			if (Relative.empty() || Relative.is_absolute() || Relative.has_root_name() || Relative.has_root_directory())
+				return std::unexpected("The profile path must be relative to the MCP fixture project.");
+			for (const auto& Part : Relative)
+				if (Part == "..") return std::unexpected("The profile path cannot escape the MCP fixture project.");
+			return Fixture->ProjectValue.GetRootPath() / Relative;
+		};
 		WorkflowContext.HandleUI = [&](std::string_view Name, std::string_view Arguments)
 			{ return EditorMcpRuntimeUITools::Handle(UIContext, Name, Arguments); };
 		WorkflowContext.StartPlay = [&]() -> std::expected<void, std::string>
@@ -556,9 +983,20 @@ namespace
 			auto Audio = AudioSession::CreateForProject(Fixture->ProjectValue, std::move(AudioDescription));
 			if (!Audio) return std::unexpected(Audio.error().Message);
 			auto CandidateScene = std::make_unique<Scene>();
-			auto Actor = CandidateScene->CreateEntity("MCP Play Actor");
-			if (!Actor) return std::unexpected(Actor.error().Message);
-			if (auto Attached = Actor->SetScript(ScriptComponent{ PlayScriptMetadata->ID }); !Attached)
+			auto Loaded = SceneAssetService::Load(Fixture->SceneAsset, Fixture->ProjectValue.GetRootPath(),
+				Fixture->ProjectValue.GetAssetRegistry(), *CandidateScene);
+			if (!Loaded) return std::unexpected(Loaded.error().Message);
+			auto Entities = CandidateScene->GetEntities();
+			const auto AuthoredActor = std::find_if(Entities.begin(), Entities.end(), [](Entity Candidate)
+			{
+				auto Tag = Candidate.GetTag();
+				return Tag && Tag->Name == "MCP runtime actor";
+			});
+			if (AuthoredActor == Entities.end())
+				return std::unexpected("The saved scene does not contain the entity authored through MCP.");
+			const UUID ActorIdentifier = AuthoredActor->GetUUID();
+			PlayActorID = ActorIdentifier;
+			if (auto Attached = AuthoredActor->SetScript(ScriptComponent{ PlayScriptMetadata->ID }); !Attached)
 				return std::unexpected(Attached.error().Message);
 			SceneRuntimeServices RuntimeServices{ .GameplayInput = &GameplayInput, .AudioSessionState = Audio->get() };
 			auto CandidateRuntime = std::make_unique<SceneRuntime>(Fixture->ProjectValue, SceneRuntimeDesc{}, RuntimeServices);
@@ -574,23 +1012,30 @@ namespace
 			if (PlayRuntime) PlayRuntime->Stop();
 			PlayRuntime.reset();
 			PlayScene.reset();
+			PlayActorID.reset();
 			PlayAudioSession.reset();
 			GameplayInput.Reset();
 		};
-		WorkflowContext.InspectPlay = [&]() -> std::expected<std::string, std::string>
+		WorkflowContext.InspectPlay = [&](std::string_view EntityID) -> std::expected<std::string, std::string>
 		{
 			Json Result = { { "running", PlayRuntime != nullptr } };
 			if (PlayScene)
 			{
 				const auto Entities = PlayScene->GetEntities();
 				Result["entityCount"] = Entities.size();
-				if (!Entities.empty())
+				if (!EntityID.empty())
 				{
-					auto Tag = Entities.front().GetTag();
-					auto Transform = Entities.front().GetTransform();
+					if (!PlayActorID || EntityID != PlayActorID->ToString())
+						return std::unexpected("The requested runtime entity is not present in the MCP Play fixture.");
+					auto Entity = PlayScene->FindEntity(*PlayActorID);
+					if (!Entity) return std::unexpected("The authored MCP runtime entity is unavailable.");
+					auto Tag = Entity->GetTag();
+					auto Transform = Entity->GetTransform();
 					if (!Tag || !Transform) return std::unexpected("MCP Play fixture entity state is unavailable.");
-					Result["entityName"] = Tag->Name;
-					Result["translation"] = { Transform->Translation.x, Transform->Translation.y, Transform->Translation.z };
+					Result["entity"] = { { "entityId", Entity->GetUUID().ToString() }, { "name", Tag->Name },
+						{ "translation", { Transform->Translation.x, Transform->Translation.y, Transform->Translation.z } },
+						{ "rotation", { Transform->Rotation.w, Transform->Rotation.x, Transform->Rotation.y, Transform->Rotation.z } },
+						{ "scale", { Transform->Scale.x, Transform->Scale.y, Transform->Scale.z } } };
 				}
 				Result["scriptDiagnostics"] = PlayRuntime->GetScriptDiagnostics().size();
 			}
@@ -628,7 +1073,7 @@ namespace
 				if (EditorMcpWorkflowTools::Owns(Name)) return EditorMcpWorkflowTools::Handle(WorkflowContext, Name, Arguments);
 				return EditorMcpSceneTools::Handle(Context, Name, Arguments);
 			})) return 21;
-		const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+		const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(105);
 		while (Server.IsRunning() && std::chrono::steady_clock::now() < Deadline)
 		{
 			auto Polled = Server.Poll();
@@ -645,6 +1090,27 @@ namespace
 		const auto Executable = PulseForge::Platform::GetExecutablePath();
 		PF_CHECK(Tests, Executable.has_value());
 		if (!Executable) return;
+		auto ImportSourceIdentifier = PulseForge::UUID::Generate();
+		PF_CHECK(Tests, ImportSourceIdentifier.has_value());
+		if (!ImportSourceIdentifier) return;
+		const std::filesystem::path ImportSourcePath = std::filesystem::temp_directory_path() /
+			("PulseForgeMcpImport_" + ImportSourceIdentifier->ToString() + ".bin");
+		constexpr std::string_view ImportContents = "MCP stdio asset import regression payload";
+		{
+			std::ofstream Source(ImportSourcePath, std::ios::binary | std::ios::trunc);
+			PF_CHECK(Tests, Source.is_open());
+			if (!Source) return;
+			Source.write(ImportContents.data(), static_cast<std::streamsize>(ImportContents.size()));
+			Source.flush();
+			PF_CHECK(Tests, static_cast<bool>(Source));
+			if (!Source) return;
+		}
+		struct ImportSourceCleanup final
+		{
+			std::filesystem::path Path;
+			~ImportSourceCleanup() { std::error_code Error; std::filesystem::remove(Path, Error); }
+		} ImportSourceFile{ ImportSourcePath };
+		const std::string ImportSourcePathText = ImportSourcePath.generic_string();
 		std::string InputBuffer;
 #if defined(_WIN32)
 		SECURITY_ATTRIBUTES Security{ sizeof(Security), nullptr, TRUE };
@@ -662,7 +1128,9 @@ namespace
 		Startup.hStdOutput = ChildOutputWrite;
 		Startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
 		PROCESS_INFORMATION Process{};
-		std::wstring Command = L"\"" + Executable->native() + L"\" --mcp-test-stdio-child";
+		const std::wstring ImportSourcePathWide = ImportSourcePath.native();
+		std::wstring Command = L"\"" + Executable->native() + L"\" --mcp-test-stdio-child \"" +
+			ImportSourcePathWide + L"\"";
 		std::vector<wchar_t> MutableCommand(Command.begin(), Command.end());
 		MutableCommand.push_back(L'\0');
 		const BOOL Spawned = CreateProcessW(Executable->c_str(), MutableCommand.data(), nullptr, nullptr, TRUE,
@@ -725,7 +1193,8 @@ namespace
 			(void)dup2(ChildInput[0], STDIN_FILENO);
 			(void)dup2(ChildOutput[1], STDOUT_FILENO);
 			close(ChildInput[0]); close(ChildInput[1]); close(ChildOutput[0]); close(ChildOutput[1]);
-			execl(Executable->c_str(), Executable->c_str(), "--mcp-test-stdio-child", static_cast<char*>(nullptr));
+			execl(Executable->c_str(), Executable->c_str(), "--mcp-test-stdio-child",
+				ImportSourcePathText.c_str(), static_cast<char*>(nullptr));
 			::_exit(127);
 		}
 		close(ChildInput[0]); close(ChildOutput[1]);
@@ -811,6 +1280,44 @@ namespace
 		PF_CHECK(Tests, Project && (*Project)["result"]["isError"] == false);
 		if (!Project) return;
 		const Json ProjectInfo = (*Project)["result"]["structuredContent"];
+		auto Imported = Exchange({ { "jsonrpc", "2.0" }, { "id", 14 }, { "method", "tools/call" },
+			{ "params", PlainParams({ { "name", "assets.import_file" }, { "arguments", {
+				{ "projectId", ProjectInfo["projectId"] }, { "sourcePath", ImportSourcePathText },
+				{ "destinationPath", "Assets/MCP Imported.bin" } } } }) } });
+		const bool ImportSucceeded = Imported && Imported->contains("result") &&
+			(*Imported)["result"].contains("isError") && (*Imported)["result"]["isError"] == false;
+		PF_CHECK(Tests, ImportSucceeded);
+		if (!ImportSucceeded)
+		{
+			if (Imported) PF_INFO("MCP import regression response: {}", Imported->dump());
+			return;
+		}
+		const Json ImportedAsset = (*Imported)["result"]["structuredContent"];
+		PF_CHECK(Tests, ImportedAsset["assetId"].is_string());
+		PF_CHECK(Tests, ImportedAsset["projectRelativePath"] == "Assets/MCP Imported.bin");
+		auto AssetList = Exchange({ { "jsonrpc", "2.0" }, { "id", 15 }, { "method", "tools/call" },
+			{ "params", PlainParams({ { "name", "assets.list" }, { "arguments", Json::object() } }) } });
+		PF_CHECK(Tests, AssetList && (*AssetList)["result"]["isError"] == false);
+		bool ImportedAssetListed = false;
+		if (AssetList)
+			for (const Json& Asset : (*AssetList)["result"]["structuredContent"]["assets"])
+				ImportedAssetListed = ImportedAssetListed || Asset.value("assetId", std::string{}) ==
+					ImportedAsset.value("assetId", std::string{});
+		PF_CHECK(Tests, ImportedAssetListed);
+		auto TraversalImport = Exchange({ { "jsonrpc", "2.0" }, { "id", 16 }, { "method", "tools/call" },
+			{ "params", PlainParams({ { "name", "assets.import_file" }, { "arguments", {
+				{ "projectId", ProjectInfo["projectId"] }, { "sourcePath", ImportSourcePathText },
+				{ "destinationPath", "Assets/../MCP Escape.bin" } } } }) } });
+		PF_CHECK(Tests, TraversalImport && (*TraversalImport)["result"]["isError"] == true);
+		auto DuplicateImport = Exchange({ { "jsonrpc", "2.0" }, { "id", 17 }, { "method", "tools/call" },
+			{ "params", PlainParams({ { "name", "assets.import_file" }, { "arguments", {
+				{ "projectId", ProjectInfo["projectId"] }, { "sourcePath", ImportSourcePathText },
+				{ "destinationPath", "Assets/MCP Imported.bin" } } } }) } });
+		PF_CHECK(Tests, DuplicateImport && (*DuplicateImport)["result"]["isError"] == true);
+		auto AssetsAfterRejectedImports = Exchange({ { "jsonrpc", "2.0" }, { "id", 18 }, { "method", "tools/call" },
+			{ "params", PlainParams({ { "name", "assets.list" }, { "arguments", Json::object() } }) } });
+		PF_CHECK(Tests, AssetsAfterRejectedImports && (*AssetsAfterRejectedImports)["result"]["structuredContent"]["total"] ==
+			(*AssetList)["result"]["structuredContent"]["total"]);
 		auto Scene = Exchange({ { "jsonrpc", "2.0" }, { "id", 4 }, { "method", "tools/call" },
 			{ "params", PlainParams({ { "name", "scene.inspect" }, { "arguments", Json::object() } }) } });
 		PF_CHECK(Tests, Scene && (*Scene)["result"]["structuredContent"]["dirty"] == false);
@@ -820,9 +1327,12 @@ namespace
 		auto Created = Exchange({ { "jsonrpc", "2.0" }, { "id", 5 }, { "method", "tools/call" },
 			{ "params", PlainParams({ { "name", "scene.create_entity" }, { "arguments", {
 				{ "projectId", ProjectInfo["projectId"] }, { "sceneId", SceneInfo["sceneId"] },
-				{ "expectedRevision", SceneInfo["revision"] }, { "name", "MCP stdio entity" } } } }) } });
+				{ "expectedRevision", SceneInfo["revision"] }, { "name", "MCP runtime actor" } } } }) } });
 		PF_CHECK(Tests, Created && (*Created)["result"]["isError"] == false);
 		if (Created) PF_CHECK(Tests, (*Created)["result"]["structuredContent"]["created"] == true);
+		if (!Created || (*Created)["result"]["isError"] != false) return;
+		const Json CreatedState = (*Created)["result"]["structuredContent"];
+		const std::string CreatedEntityID = CreatedState["entityId"].get<std::string>();
 		const Json StaleRequest = { { "jsonrpc", "2.0" }, { "id", 6 }, { "method", "tools/call" },
 			{ "params", PlainParams({ { "name", "scene.create_entity" }, { "arguments", {
 				{ "projectId", ProjectInfo["projectId"] }, { "sceneId", SceneInfo["sceneId"] },
@@ -840,6 +1350,36 @@ namespace
 			(*SceneAfterStale)["result"]["structuredContent"]["entityCount"] == SceneInfo["entityCount"].get<size_t>() + 1);
 		PF_CHECK(Tests, SceneAfterStale && (*SceneAfterStale)["result"]["structuredContent"]["canUndo"] == true &&
 			(*SceneAfterStale)["result"]["structuredContent"]["canRedo"] == false);
+		auto SetActorTransform = Exchange({ { "jsonrpc", "2.0" }, { "id", 25 }, { "method", "tools/call" },
+			{ "params", PlainParams({ { "name", "entity.set_transform" }, { "arguments", {
+				{ "projectId", ProjectInfo["projectId"] }, { "sceneId", SceneInfo["sceneId"] },
+				{ "expectedRevision", CreatedState["revision"] }, { "entityId", CreatedEntityID },
+				{ "translation", { 2.0, 0.0, 1.0 } }, { "rotation", { 1.0, 0.0, 0.0, 0.0 } },
+				{ "scale", { 1.0, 1.0, 1.0 } } } } }) } });
+		PF_CHECK(Tests, SetActorTransform && (*SetActorTransform)["result"]["isError"] == false &&
+			(*SetActorTransform)["result"]["structuredContent"]["changed"] == true);
+		if (!SetActorTransform || (*SetActorTransform)["result"]["isError"] != false) return;
+		const Json TransformedState = (*SetActorTransform)["result"]["structuredContent"];
+		auto SaveScene = Exchange({ { "jsonrpc", "2.0" }, { "id", 26 }, { "method", "tools/call" },
+			{ "params", PlainParams({ { "name", "scene.save" }, { "arguments", {
+				{ "projectId", ProjectInfo["projectId"] }, { "sceneId", SceneInfo["sceneId"] },
+					{ "expectedRevision", TransformedState["revision"] } } } } ) } });
+		PF_CHECK(Tests, SaveScene && (*SaveScene)["result"]["isError"] == false &&
+			(*SaveScene)["result"]["structuredContent"]["dirty"] == false);
+		auto SceneAfterSave = Exchange({ { "jsonrpc", "2.0" }, { "id", 33 }, { "method", "tools/call" },
+			{ "params", PlainParams({ { "name", "scene.inspect" }, { "arguments", Json::object() } }) } });
+		PF_CHECK(Tests, SceneAfterSave && (*SceneAfterSave)["result"]["isError"] == false &&
+			(*SceneAfterSave)["result"]["structuredContent"]["dirty"] == false);
+		if (SceneAfterSave)
+		{
+			const Json& Entities = (*SceneAfterSave)["result"]["structuredContent"]["entities"];
+			const auto SavedActor = std::find_if(Entities.begin(), Entities.end(), [&](const Json& Entity)
+				{ return Entity.value("entityId", std::string{}) == CreatedEntityID; });
+			PF_CHECK(Tests, SavedActor != Entities.end());
+			if (SavedActor != Entities.end())
+				PF_CHECK(Tests, (*SavedActor)["name"] == "MCP runtime actor" &&
+					(*SavedActor)["transform"]["translation"] == Json::array({ 2.0, 0.0, 1.0 }));
+		}
 		auto Assets = Exchange({ { "jsonrpc", "2.0" }, { "id", 7 }, { "method", "tools/call" },
 			{ "params", PlainParams({ { "name", "assets.list" }, { "arguments", { { "limit", 256 } } } }) } });
 		PF_CHECK(Tests, Assets && (*Assets)["result"]["isError"] == false);
@@ -858,31 +1398,44 @@ namespace
 			{ "params", PlainParams({ { "name", "play.start" }, { "arguments", Json::object() } }) } });
 		PF_CHECK(Tests, StartPlay && (*StartPlay)["result"]["isError"] == false &&
 			(*StartPlay)["result"]["structuredContent"]["running"] == true);
+		auto InspectActor = [&](int ID)
+		{
+			return Exchange({ { "jsonrpc", "2.0" }, { "id", ID }, { "method", "tools/call" },
+				{ "params", PlainParams({ { "name", "play.inspect" },
+					{ "arguments", { { "entityId", CreatedEntityID } } } }) } });
+		};
 		auto PlayInitial = Exchange({ { "jsonrpc", "2.0" }, { "id", 16 }, { "method", "tools/call" },
-			{ "params", PlainParams({ { "name", "play.inspect" }, { "arguments", Json::object() } }) } });
-		PF_CHECK(Tests, PlayInitial && (*PlayInitial)["result"]["structuredContent"]["entityName"] == "MCP Play Actor" &&
-			(*PlayInitial)["result"]["structuredContent"]["translation"][0] == 0.0 &&
+			{ "params", PlainParams({ { "name", "play.inspect" }, { "arguments", { { "entityId", CreatedEntityID } } } }) } });
+		PF_CHECK(Tests, PlayInitial && (*PlayInitial)["result"]["structuredContent"]["entityCount"] >= 1 &&
+			(*PlayInitial)["result"]["structuredContent"]["entity"]["entityId"] == CreatedEntityID &&
+			(*PlayInitial)["result"]["structuredContent"]["entity"]["name"] == "MCP runtime actor" &&
+			(*PlayInitial)["result"]["structuredContent"]["entity"]["translation"] == Json::array({ 2.0, 0.0, 1.0 }) &&
 			(*PlayInitial)["result"]["structuredContent"]["scriptDiagnostics"] == 0);
 		auto PlayAction = Exchange({ { "jsonrpc", "2.0" }, { "id", 17 }, { "method", "tools/call" },
 			{ "params", PlainParams({ { "name", "play.send_action" }, { "arguments", {
 				{ "actionId", "mcp.step" }, { "bindingId", "space" }, { "frames", 1 } } } }) } });
 		PF_CHECK(Tests, PlayAction && (*PlayAction)["result"]["isError"] == false &&
 			(*PlayAction)["result"]["structuredContent"]["queued"] == true);
-		auto PlayAfterAction = Exchange({ { "jsonrpc", "2.0" }, { "id", 18 }, { "method", "tools/call" },
-			{ "params", PlainParams({ { "name", "play.inspect" }, { "arguments", Json::object() } }) } });
+		auto PlayAfterAction = InspectActor(18);
 		PF_CHECK(Tests, PlayAfterAction && (*PlayAfterAction)["result"]["structuredContent"]["running"] == true &&
-			(*PlayAfterAction)["result"]["structuredContent"]["translation"][0] == 1.0 &&
+			(*PlayAfterAction)["result"]["structuredContent"]["entity"]["entityId"].get<std::string>() ==
+				CreatedEntityID &&
+			(*PlayAfterAction)["result"]["structuredContent"]["entity"]["translation"][0] == 3.0 &&
+			(*PlayAfterAction)["result"]["structuredContent"]["entity"]["translation"][2] == 1.0 &&
 			(*PlayAfterAction)["result"]["structuredContent"]["scriptDiagnostics"] == 0);
+		auto MissingRuntimeEntity = Exchange({ { "jsonrpc", "2.0" }, { "id", 24 }, { "method", "tools/call" },
+			{ "params", PlainParams({ { "name", "play.inspect" },
+				{ "arguments", { { "entityId", "a7100000-0000-4000-8000-000000000098" } } } }) } });
+		PF_CHECK(Tests, MissingRuntimeEntity && (*MissingRuntimeEntity)["result"]["isError"] == true);
 		auto MoveAction = Exchange({ { "jsonrpc", "2.0" }, { "id", 22 }, { "method", "tools/call" },
 			{ "params", PlainParams({ { "name", "play.send_action" }, { "arguments", {
 				{ "actionId", "mcp.move" }, { "bindingId", "right" }, { "frames", 3 } } } }) } });
 		PF_CHECK(Tests, MoveAction && (*MoveAction)["result"]["isError"] == false &&
 			(*MoveAction)["result"]["structuredContent"]["queued"] == true);
-		auto PlayAfterMove = Exchange({ { "jsonrpc", "2.0" }, { "id", 23 }, { "method", "tools/call" },
-			{ "params", PlainParams({ { "name", "play.inspect" }, { "arguments", Json::object() } }) } });
+		auto PlayAfterMove = InspectActor(23);
 		PF_CHECK(Tests, PlayAfterMove && (*PlayAfterMove)["result"]["structuredContent"]["running"] == true &&
-			(*PlayAfterMove)["result"]["structuredContent"]["translation"][0] == 4.0 &&
-			(*PlayAfterMove)["result"]["structuredContent"]["translation"][2] == 0.0 &&
+			(*PlayAfterMove)["result"]["structuredContent"]["entity"]["translation"][0] == 6.0 &&
+			(*PlayAfterMove)["result"]["structuredContent"]["entity"]["translation"][2] == 1.0 &&
 			(*PlayAfterMove)["result"]["structuredContent"]["scriptDiagnostics"] == 0);
 		auto StopPlay = Exchange({ { "jsonrpc", "2.0" }, { "id", 19 }, { "method", "tools/call" },
 			{ "params", PlainParams({ { "name", "play.stop" }, { "arguments", Json::object() } }) } });
@@ -932,6 +1485,92 @@ namespace
 				{ "assetId", UIAssetID }, { "expectedRevision", UIRedone["revision"] } } } }) } });
 		PF_CHECK(Tests, UISave && (*UISave)["result"]["isError"] == false);
 		PF_CHECK(Tests, UISave && (*UISave)["result"]["structuredContent"]["dirty"] == false);
+		const auto ChildExecutable = PulseForge::Platform::GetExecutablePath();
+		PF_CHECK(Tests, ChildExecutable.has_value());
+		if (!ChildExecutable) return;
+#if defined(PF_EDITOR_MCP_PLAYER_TEMPLATE_DESCRIPTOR)
+		const std::filesystem::path TemplateDescriptorPath(PF_EDITOR_MCP_PLAYER_TEMPLATE_DESCRIPTOR);
+#else
+		const auto TemplateDescriptorPath = ChildExecutable->parent_path() / "PulseForgePlayerTemplate.json";
+#endif
+		auto TemplateDescriptor = PulseForge::LoadExportTemplateDescriptor(TemplateDescriptorPath);
+		PF_CHECK(Tests, TemplateDescriptor.has_value());
+		if (!TemplateDescriptor)
+		{
+			PF_INFO("MCP workflow export requires the configured Player template beside the test executable: {}",
+				TemplateDescriptorPath.generic_string());
+			return;
+		}
+		auto CreateBuildProfile = Exchange({ { "jsonrpc", "2.0" }, { "id", 27 }, { "method", "tools/call" },
+			{ "params", PlainParams({ { "name", "build.profile.create" }, { "arguments", Json::object() } }) } });
+		PF_CHECK(Tests, CreateBuildProfile && (*CreateBuildProfile)["result"]["isError"] == false &&
+			(*CreateBuildProfile)["result"]["structuredContent"]["profile"].is_object());
+		if (!CreateBuildProfile || (*CreateBuildProfile)["result"]["isError"] != false) return;
+		const char* TargetPlatform = TemplateDescriptor->TargetPlatform == PulseForge::ExportTargetPlatform::Windows ? "windows" :
+			TemplateDescriptor->TargetPlatform == PulseForge::ExportTargetPlatform::Linux ? "linux" : "macos";
+		const char* Architecture = TemplateDescriptor->TargetArchitecture == PulseForge::ExportTargetArchitecture::X64 ? "x64" : "arm64";
+		const std::string Configuration(PulseForge::GetCookedBuildConfigurationName(TemplateDescriptor->Configuration));
+		auto ConfigureBuildProfile = Exchange({ { "jsonrpc", "2.0" }, { "id", 28 }, { "method", "tools/call" },
+			{ "params", PlainParams({ { "name", "build.profile.configure" }, { "arguments", {
+				{ "displayName", "MCP stdio workflow" }, { "targetPlatform", TargetPlatform },
+				{ "architecture", Architecture }, { "configuration", Configuration },
+				{ "startupSceneId", ProjectInfo["startupSceneId"] }, { "dynamicRootIds", Json::array() },
+				{ "defaultOutputPath", "Build/Exports/MCP stdio workflow" } } } }) } });
+		PF_CHECK(Tests, ConfigureBuildProfile && (*ConfigureBuildProfile)["result"]["isError"] == false);
+		if (!ConfigureBuildProfile || (*ConfigureBuildProfile)["result"]["isError"] != false) return;
+		const Json SaveProfileArguments = { { "projectRelativePath", "MCP workflow.pfbuildprofile" } };
+		const Json SaveProfileParams = { { "name", "build.profile.save" }, { "arguments", SaveProfileArguments } };
+		auto SaveBuildProfile = Exchange({ { "jsonrpc", "2.0" }, { "id", 29 }, { "method", "tools/call" },
+			{ "params", PlainParams(SaveProfileParams) } });
+		PF_CHECK(Tests, SaveBuildProfile && (*SaveBuildProfile)["result"]["isError"] == false);
+		if (!SaveBuildProfile || (*SaveBuildProfile)["result"]["isError"] != false) return;
+		const Json SavedProfile = (*SaveBuildProfile)["result"]["structuredContent"];
+		if (!SavedProfile["profile"].is_object() ||
+			SavedProfile["profilePath"].get<std::string>().find("MCP workflow.pfbuildprofile") == std::string::npos)
+			PF_INFO("MCP saved-profile response: {}", SavedProfile.dump());
+		PF_CHECK(Tests, SavedProfile["profile"].is_object() &&
+			SavedProfile["profilePath"].get<std::string>().find("MCP workflow.pfbuildprofile") != std::string::npos);
+		PF_CHECK(Tests, std::filesystem::is_regular_file(std::filesystem::u8path(
+			SavedProfile["profilePath"].get<std::string>())));
+		auto SelectTemplate = Exchange({ { "jsonrpc", "2.0" }, { "id", 30 }, { "method", "tools/call" },
+			{ "params", PlainParams({ { "name", "build.template.select" }, { "arguments", {
+				{ "descriptorPath", TemplateDescriptorPath.generic_string() } } } }) } });
+		PF_CHECK(Tests, SelectTemplate && (*SelectTemplate)["result"]["isError"] == false);
+		auto ValidateBuild = Exchange({ { "jsonrpc", "2.0" }, { "id", 31 }, { "method", "tools/call" },
+			{ "params", PlainParams({ { "name", "build.validate" }, { "arguments", Json::object() } }) } });
+		PF_CHECK(Tests, ValidateBuild && (*ValidateBuild)["result"]["isError"] == false &&
+			(*ValidateBuild)["result"]["structuredContent"]["valid"] == true &&
+			(*ValidateBuild)["result"]["structuredContent"]["savedContentReady"] == true);
+		auto StartExport = Exchange({ { "jsonrpc", "2.0" }, { "id", 32 }, { "method", "tools/call" },
+			{ "params", PlainParams({ { "name", "build.export.start" }, { "arguments", Json::object() } }) } });
+		PF_CHECK(Tests, StartExport && (*StartExport)["result"]["isError"] == false);
+		if (!StartExport || (*StartExport)["result"]["isError"] != false) return;
+		Json ExportState = (*StartExport)["result"]["structuredContent"]["export"];
+		const auto ExportDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(75);
+		int ExportStatusID = 33;
+		while (ExportState.value("running", false) && std::chrono::steady_clock::now() < ExportDeadline)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(25));
+			auto ExportStatus = Exchange({ { "jsonrpc", "2.0" }, { "id", ExportStatusID++ }, { "method", "tools/call" },
+				{ "params", PlainParams({ { "name", "build.export.status" }, { "arguments", Json::object() } }) } });
+			PF_CHECK(Tests, ExportStatus && (*ExportStatus)["result"]["isError"] == false);
+			if (!ExportStatus || (*ExportStatus)["result"]["isError"] != false) return;
+			ExportState = (*ExportStatus)["result"]["structuredContent"]["export"];
+		}
+		PF_CHECK(Tests, ExportState["running"] == false);
+		if (ExportState["phase"] != "complete" || !ExportState["error"].is_null())
+			PF_INFO("MCP export status response: {}", ExportState.dump());
+		PF_CHECK(Tests, ExportState["phase"] == "complete" && ExportState["error"].is_null());
+		PF_CHECK(Tests, ExportState["publishedOutput"].is_string());
+		if (ExportState["publishedOutput"].is_string())
+		{
+			const std::filesystem::path PublishedOutput = std::filesystem::u8path(
+				ExportState["publishedOutput"].get<std::string>());
+			const std::filesystem::path Entrypoint = PublishedOutput / std::filesystem::u8path(TemplateDescriptor->Entrypoint);
+			std::error_code ExportFileError;
+			PF_CHECK(Tests, std::filesystem::is_regular_file(Entrypoint, ExportFileError) &&
+				!ExportFileError && std::filesystem::file_size(Entrypoint, ExportFileError) > 0 && !ExportFileError);
+		}
 	}
 }
 
@@ -942,7 +1581,7 @@ void RunEditorMcpSceneToolsTests(TestRunner& Tests)
 	TestMcpStdioClientUsesRegisteredTransport(Tests);
 }
 
-int RunEditorMcpStdioTestChild()
+int RunEditorMcpStdioTestChild(const char* ImportSourcePath)
 {
-	return RunMcpStdioTestChild();
+	return ImportSourcePath ? RunMcpStdioTestChild(ImportSourcePath) : 30;
 }

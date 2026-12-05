@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "pulseforge-editor": {
+      "type": "stdio",
+      "command": "${PULSEFORGE_EDITOR_EXE:-C:\\Dev\\PulseForge\\Build\\CMakePresets\\WindowsEditor\\Debug\\PulseForgeEditor.exe}",
+      "args": [
+        "--project",
+        "${PULSEFORGE_PROJECT_FILE:-C:\\Dev\\PulseForge\\Samples\\G29ReferenceGame\\G29ReferenceGame.pfproj}",
+        "--mcp-stdio"
+      ]
+    }
+  }
+}
