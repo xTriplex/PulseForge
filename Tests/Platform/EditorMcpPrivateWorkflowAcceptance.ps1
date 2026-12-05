@@ -75,7 +75,7 @@ function Start-McpSession($Session) {
 	Assert-That ($discovery.resultType -eq 'complete') 'MCP discovery did not complete.'
 	$tools = Invoke-McpRequest $Session 'tools/list' @{}
 	$names = @($tools.tools | ForEach-Object { $_.name })
-	foreach ($name in @('project.create','scene.inspect','entity.property.set','scene.save','play.start','play.stop',
+	foreach ($name in @('project.create','assets.import_file','prefab.instantiate','scene.inspect','entity.property.set','scene.save','play.start','play.stop',
 			'play.send_action','build.profile.create','build.profile.configure','build.template.select','build.profile.save',
 			'build.validate','build.export.start','build.export.status','ui.open','ui.inspect','ui.set_text','ui.save','ui.undo','ui.redo')) {
 		Assert-That ($names -contains $name) "The Editor MCP tool list is missing $name."
@@ -111,9 +111,23 @@ Assert-That (Test-Path -LiteralPath $SourceProject -PathType Leaf) 'Source fixtu
 Assert-That (Test-Path -LiteralPath $GameplayInputProject -PathType Leaf) 'Gameplay input fixture project is unavailable.'
 Assert-That (Test-Path -LiteralPath $RuntimeUIProject -PathType Leaf) 'Runtime UI fixture project is unavailable.'
 
-# This is an actual Editor integration test. Do not turn a missing platform Vulkan runtime into an MCP failure:
-# report an explicit CTest skip before starting a process that cannot initialize its required renderer.
-if ($env:OS -eq 'Windows_NT') {
+function Get-PeMachine([string]$Path) {
+	$stream = [System.IO.File]::OpenRead($Path)
+	try {
+		$reader = [System.IO.BinaryReader]::new($stream)
+		try {
+			if ($reader.ReadUInt16() -ne 0x5A4D) { throw "Not a PE image: $Path" }
+			$stream.Position = 0x3C
+			$peOffset = $reader.ReadInt32()
+			if ($peOffset -lt 0x40 -or $peOffset -gt ($stream.Length - 6)) { throw "Invalid PE header offset: $Path" }
+			$stream.Position = $peOffset
+			if ($reader.ReadUInt32() -ne 0x00004550) { throw "Invalid PE signature: $Path" }
+			return $reader.ReadUInt16()
+		} finally { $reader.Dispose() }
+	} finally { $stream.Dispose() }
+}
+
+function Initialize-McpVulkanRuntime([string]$RunRoot) {
 	if (-not ('PulseForgeVulkanRuntimeProbe' -as [type])) {
 		Add-Type -TypeDefinition @'
 using System;
@@ -128,17 +142,80 @@ public static class PulseForgeVulkanRuntimeProbe
 '@
 	}
 	$vulkanLoader = [PulseForgeVulkanRuntimeProbe]::LoadLibrary('vulkan-1.dll')
+	if ($vulkanLoader -ne [IntPtr]::Zero) {
+		[void][PulseForgeVulkanRuntimeProbe]::FreeLibrary($vulkanLoader)
+		[Console]::WriteLine('PULSEFORGE_EDITOR_MCP_VULKAN_RUNTIME=PASS; provider=system')
+		return $true
+	}
+
+	$loaderError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+	if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
+		[Console]::WriteLine("PULSEFORGE_EDITOR_MCP_WORKFLOW=SKIPPED; x64 SwiftShader unavailable for process architecture $env:PROCESSOR_ARCHITECTURE (Win32 error $loaderError).")
+		return $false
+	}
+	$chromeRoots = @(
+		(Join-Path $env:ProgramFiles 'Google/Chrome/Application'),
+		(Join-Path ${env:ProgramFiles(x86)} 'Google/Chrome/Application')
+	)
+	$chromeRoot = $chromeRoots | Where-Object {
+		Test-Path -LiteralPath (Join-Path $_ 'chrome.exe') -PathType Leaf
+	} | Select-Object -First 1
+	if (-not $chromeRoot) {
+		[Console]::WriteLine("PULSEFORGE_EDITOR_MCP_WORKFLOW=SKIPPED; no installed Chrome SwiftShader runtime (Win32 error $loaderError).")
+		return $false
+	}
+	$swiftShaderCandidates = @((Join-Path $chromeRoot 'vk_swiftshader.dll'))
+	$chromeVersions = Get-ChildItem -LiteralPath $chromeRoot -Directory |
+		Where-Object { $_.Name -match '^\d+(\.\d+){2,}$' } |
+		Sort-Object { [version]$_.Name } -Descending
+	foreach ($versionDirectory in $chromeVersions) {
+		$swiftShaderCandidates += Join-Path $versionDirectory.FullName 'vk_swiftshader.dll'
+	}
+	$swiftShaderSource = $swiftShaderCandidates | Where-Object {
+		Test-Path -LiteralPath $_ -PathType Leaf
+	} | Select-Object -First 1
+	if (-not $swiftShaderSource) {
+		[Console]::WriteLine("PULSEFORGE_EDITOR_MCP_WORKFLOW=SKIPPED; Chrome has no SwiftShader runtime (Win32 error $loaderError).")
+		return $false
+	}
+	if ((Get-PeMachine -Path $swiftShaderSource) -ne 0x8664) {
+		throw "Chrome SwiftShader is not an x64 PE image: $swiftShaderSource"
+	}
+
+	$runtimeDirectory = Join-Path $RunRoot 'SwiftShader Vulkan Runtime'
+	New-Item -ItemType Directory -Path $runtimeDirectory | Out-Null
+	$runtimeLibrary = Join-Path $runtimeDirectory 'vulkan-1.dll'
+	Copy-Item -LiteralPath $swiftShaderSource -Destination $runtimeLibrary
+	$sourceHash = (Get-FileHash -LiteralPath $swiftShaderSource -Algorithm SHA256).Hash.ToLowerInvariant()
+	$copyHash = (Get-FileHash -LiteralPath $runtimeLibrary -Algorithm SHA256).Hash.ToLowerInvariant()
+	if ($sourceHash -ne $copyHash -or (Get-Item -LiteralPath $runtimeLibrary).Length -lt 1MB) {
+		throw 'The isolated SwiftShader Vulkan runtime copy failed its integrity or size check.'
+	}
+	$env:PATH = $runtimeDirectory + [System.IO.Path]::PathSeparator + $env:PATH
+	$vulkanLoader = [PulseForgeVulkanRuntimeProbe]::LoadLibrary($runtimeLibrary)
 	if ($vulkanLoader -eq [IntPtr]::Zero) {
-		$loaderError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-		[Console]::WriteLine("PULSEFORGE_EDITOR_MCP_WORKFLOW=SKIPPED; Vulkan runtime loader unavailable (Win32 error $loaderError).")
-		exit 77
+		$runtimeError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+		throw "Chrome SwiftShader Vulkan runtime failed to load (Win32 error $runtimeError): $runtimeLibrary"
 	}
 	[void][PulseForgeVulkanRuntimeProbe]::FreeLibrary($vulkanLoader)
+	[Console]::WriteLine("PULSEFORGE_EDITOR_MCP_VULKAN_RUNTIME=PASS; provider=Chrome SwiftShader; sha256=$sourceHash; runtime=isolated")
+	return $true
 }
 
 New-Item -ItemType Directory -Force -Path $TestRoot | Out-Null
 $runRoot = Join-Path $TestRoot ('run-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $runRoot | Out-Null
+if ($env:OS -eq 'Windows_NT') {
+	try {
+		if (-not (Initialize-McpVulkanRuntime $runRoot)) {
+			Remove-Item -LiteralPath $runRoot -Recurse -Force
+			exit 77
+		}
+	} catch {
+		if (Test-Path -LiteralPath $runRoot) { Remove-Item -LiteralPath $runRoot -Recurse -Force }
+		throw
+	}
+}
 
 try {
 	$initialRoot = Join-Path $runRoot 'Selected Project'
@@ -166,6 +243,20 @@ try {
 	$userData = Join-Path $runRoot 'User Data'
 	$settings = Join-Path $runRoot 'Editor Settings'
 	New-Item -ItemType Directory -Path $userData,$settings | Out-Null
+	# The source fixture may be nested under Samples/VisualValidation; find the common Samples root.
+	$sampleDirectory = Split-Path -Parent $SourceProject
+	$prefabSource = $null
+	while ($sampleDirectory) {
+		$candidatePrefab = Join-Path $sampleDirectory 'SignalRelay\Assets\Prefabs\RelayModule.prefab'
+		if (Test-Path -LiteralPath $candidatePrefab -PathType Leaf) {
+			$prefabSource = $candidatePrefab
+			break
+		}
+		$parentDirectory = Split-Path -Parent $sampleDirectory
+		if ($parentDirectory -eq $sampleDirectory) { break }
+		$sampleDirectory = $parentDirectory
+	}
+	Assert-That (-not [string]::IsNullOrWhiteSpace($prefabSource)) 'SignalRelay Prefab fixture is unavailable beneath the source sample.'
 
 	$first = New-McpSession $initialProject $initialRoot $userData $settings
 	try {
@@ -179,6 +270,13 @@ try {
 		Assert-That ($create.created -eq $true) 'Editor did not create a Starter3D project through MCP.'
 		$project = Invoke-McpTool $first 'project.inspect' @{}
 		Assert-That ($project.projectFile -eq 'Agent Workflow.pfproj') 'Editor did not activate the new project.'
+		$importedPrefab = Invoke-McpTool $first 'assets.import_file' @{
+			projectId = $project.projectId
+			sourcePath = $prefabSource
+			destinationPath = 'Assets/RelayModule.prefab'
+		}
+		Assert-That (-not [string]::IsNullOrWhiteSpace($importedPrefab.assetId) -and
+			$importedPrefab.projectRelativePath -eq 'Assets/RelayModule.prefab') 'MCP did not register the imported Prefab in the disposable project.'
 
 		$before = Invoke-McpTool $first 'scene.inspect' @{ limit = 32 }
 		$cube = $before.entities | Where-Object { $_.name -eq 'Starter Cube' } | Select-Object -First 1
@@ -222,6 +320,26 @@ try {
 		Assert-That ($playState.running -eq $true) 'Play inspection did not observe the active session.'
 		$stopped = Invoke-McpTool $first 'play.stop' @{}
 		Assert-That ($stopped.running -eq $false) 'Editor Play did not stop from MCP.'
+		$beforePrefab = Invoke-McpTool $first 'scene.inspect' @{ limit = 32 }
+		$instantiated = Invoke-McpTool $first 'prefab.instantiate' @{
+			projectId = $project.projectId
+			sceneId = $beforePrefab.sceneId
+			expectedRevision = $beforePrefab.revision
+			prefabAssetId = $importedPrefab.assetId
+		}
+		Assert-That ($instantiated.created -eq $true -and $instantiated.prefabAssetId -eq $importedPrefab.assetId -and
+			$instantiated.sourceEntityCount -ge 1 -and -not [string]::IsNullOrWhiteSpace($instantiated.instanceId) -and
+			-not [string]::IsNullOrWhiteSpace($instantiated.rootEntityId)) 'MCP did not create a linked Prefab instance.'
+		$sceneWithPrefab = Invoke-McpTool $first 'scene.inspect' @{ limit = 32 }
+		$prefabRoot = $sceneWithPrefab.entities | Where-Object { $_.entityId -eq $instantiated.rootEntityId } | Select-Object -First 1
+		Assert-That ($null -ne $prefabRoot -and $sceneWithPrefab.revision -eq $instantiated.revision -and
+			$sceneWithPrefab.dirty -eq $true) 'Instantiated Prefab root was not present in the edited scene history.'
+		$prefabSaved = Invoke-McpTool $first 'scene.save' @{
+			projectId = $project.projectId
+			sceneId = $beforePrefab.sceneId
+			expectedRevision = $instantiated.revision
+		}
+		Assert-That ($prefabSaved.dirty -eq $false) 'MCP did not save the linked Prefab instance.'
 	}
 	finally { Stop-McpSession $first }
 
@@ -232,11 +350,19 @@ try {
 		$projectAfterOpen = Invoke-McpTool $reopened 'project.inspect' @{}
 		$sceneAfterOpen = Invoke-McpTool $reopened 'scene.inspect' @{ limit = 32 }
 		$cubeAfterOpen = $sceneAfterOpen.entities | Where-Object { $_.name -eq 'Starter Cube' } | Select-Object -First 1
+		$prefabRootAfterOpen = $sceneAfterOpen.entities | Where-Object { $_.entityId -eq $instantiated.rootEntityId } | Select-Object -First 1
 		Assert-That ($null -ne $cubeAfterOpen -and $cubeAfterOpen.entityId -eq $identity.entityId) 'Entity identity changed after reopening.'
 		Assert-That (($cubeAfterOpen.transform.translation -join ',') -eq '2.25,0.5,-1.75' -and $sceneAfterOpen.dirty -eq $false) 'Saved edit did not survive a fresh Editor process.'
+		Assert-That ($null -ne $prefabRootAfterOpen) 'Linked Prefab root did not survive a fresh Editor process.'
 		Assert-That ($projectAfterOpen.projectId -eq $project.projectId) 'Project identity changed after reopening.'
 	}
 	finally { Stop-McpSession $reopened }
+	$persistedScenePath = Join-Path (Split-Path -Parent $createdProjectFile) 'Assets\Main.scene'
+	$persistedScene = Get-Content -LiteralPath $persistedScenePath -Raw | ConvertFrom-Json
+	$persistedPrefabRoot = $persistedScene.entities | Where-Object { $_.uuid -eq $instantiated.rootEntityId } | Select-Object -First 1
+	Assert-That ($null -ne $persistedPrefabRoot -and $persistedPrefabRoot.prefabInstance.asset -eq $importedPrefab.assetId -and
+		$persistedPrefabRoot.prefabInstance.instance -eq $instantiated.instanceId -and
+		$persistedPrefabRoot.prefabInstance.sourceEntities.Count -eq $instantiated.sourceEntityCount) 'Saved scene did not preserve the linked Prefab asset and instance identity.'
 
 	$gameplayProject = Join-Path $gameplayRoot (Split-Path -Leaf $GameplayInputProject)
 	$gameplay = New-McpSession $gameplayProject $gameplayRoot $userData $settings
@@ -342,7 +468,7 @@ try {
 	}
 	finally { Stop-McpSession $runtimeUIReopened }
 
-	Write-Output 'Private Editor MCP workflow passed: scene and Runtime UI authoring, stale revision rejection, Undo/Redo, fresh-process reopen, named gameplay action and Build Profiles package export.'
+	Write-Output 'Private Editor MCP workflow passed: scene and Prefab authoring, stale revision rejection, fresh-process reopen, named gameplay action, Runtime UI Undo/Redo and Build Profiles package export.'
 }
 finally {
 	if (Test-Path -LiteralPath $runRoot) {

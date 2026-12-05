@@ -26,6 +26,57 @@ from RuntimeUIPackageAcceptance import (
 from StandalonePackageDesktopSmoke import _build_environment, _make_read_only
 
 
+def _verify_headless_server_runtime(server_executable: Path) -> int:
+    """Reject a dedicated-server binary that pulls in presentation or device backends."""
+    ldd = shutil.which("ldd")
+    if not ldd:
+        raise RuntimeError("Linux dedicated-server acceptance requires ldd to inspect the runtime library closure")
+    try:
+        result = subprocess.run([ldd, str(server_executable.resolve(strict=True))], check=False, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"could not inspect dedicated-server shared-library dependencies: {error}") from error
+    if result.returncode != 0:
+        raise RuntimeError(f"ldd failed for the dedicated server ({result.returncode}):\n{result.stdout}")
+    if "not found" in result.stdout:
+        raise RuntimeError(f"dedicated server has an unresolved shared-library dependency:\n{result.stdout}")
+
+    forbidden = re.compile(
+        r"^lib(vulkan|GL|OpenGL|GLX|EGL|GLESv|gbm|drm|X11|Xext|Xrender|Xrandr|Xcursor|Xi|Xfixes|"
+        r"Xinerama|Xss|Xxf86vm|xcb|wayland-client|wayland-egl|xkbcommon|decor|asound|pulse|pipewire|"
+        r"jack|portaudio|sndio|openal|soundio|ao)[^ \t]*\.so",
+        re.IGNORECASE,
+    )
+    dependencies = []
+    for line in result.stdout.splitlines():
+        name = line.strip().split(maxsplit=1)[0] if line.strip() else ""
+        if not name.startswith("lib") or ".so" not in name:
+            continue
+        dependencies.append(name)
+        if forbidden.match(name):
+            raise RuntimeError(
+                f"dedicated server depends on forbidden presentation, GPU or physical-audio library {name}:\n"
+                f"{result.stdout}")
+    print(f"SIGNAL_RELAY_SERVER_LINK_CLOSURE=PASS; shared_libraries={len(dependencies)}; forbidden=none")
+    return len(dependencies)
+
+
+def _build_headless_server_environment(work_root: Path) -> dict[str, str]:
+    environment = _build_environment("Linux", work_root)
+    for name in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XAUTHORITY", "XDG_SESSION_TYPE"):
+        environment.pop(name, None)
+    forbidden = (
+        "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XAUTHORITY", "XDG_SESSION_TYPE", "VK_ICD_FILENAMES",
+        "VK_DRIVER_FILES", "VK_LAYER_PATH", "ALSA_CONFIG_PATH", "PULSE_SERVER",
+        "PULSEFORGE_PRIVATE_PLAYER_NULL_AUDIO", "SDL_AUDIODRIVER", "ALSOFT_DRIVERS",
+    )
+    present = sorted(name for name in forbidden if name in environment)
+    if present:
+        raise RuntimeError(f"dedicated-server environment contains display, GPU or audio overrides: {present}")
+    print("SIGNAL_RELAY_SERVER_ENVIRONMENT=PASS; display=absent; Vulkan=absent; audio_overrides=absent")
+    return environment
+
+
 def _read_server_ready(process: subprocess.Popen[bytes], log_path: Path, timeout: float) -> tuple[int, str]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -250,8 +301,8 @@ def main() -> int:
         xvfb = None
         clients: list[tuple[str, subprocess.Popen[bytes], Path]] = []
         try:
-            server_environment = _build_environment("Linux", root / "Server User Data", system_icd)
-            configure_linux_xvfb_environment(server_environment)
+            _verify_headless_server_runtime(args.server)
+            server_environment = _build_headless_server_environment(root / "Server User Data")
             with server_log.open("wb") as server_stream:
                 server = subprocess.Popen([str(args.server.resolve()), "--content-root", str(contents[0]), "--port", "0"],
                                           cwd=unrelated_cwd, env=server_environment, stdout=server_stream,
