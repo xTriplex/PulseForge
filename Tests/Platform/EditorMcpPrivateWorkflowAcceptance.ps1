@@ -2,6 +2,8 @@ param(
 	[Parameter(Mandatory = $true)][string]$ProxyPath,
 	[Parameter(Mandatory = $true)][string]$EditorPath,
 	[Parameter(Mandatory = $true)][string]$SourceProject,
+	[Parameter(Mandatory = $true)][string]$GameplayInputProject,
+	[Parameter(Mandatory = $true)][string]$RuntimeUIProject,
 	[Parameter(Mandatory = $true)][string]$TestRoot
 )
 
@@ -73,7 +75,9 @@ function Start-McpSession($Session) {
 	Assert-That ($discovery.resultType -eq 'complete') 'MCP discovery did not complete.'
 	$tools = Invoke-McpRequest $Session 'tools/list' @{}
 	$names = @($tools.tools | ForEach-Object { $_.name })
-	foreach ($name in @('project.create','scene.inspect','entity.property.set','scene.save','play.start','play.stop')) {
+	foreach ($name in @('project.create','scene.inspect','entity.property.set','scene.save','play.start','play.stop',
+			'play.send_action','build.profile.create','build.profile.configure','build.template.select','build.profile.save',
+			'build.validate','build.export.start','build.export.status','ui.open','ui.inspect','ui.set_text','ui.save','ui.undo','ui.redo')) {
 		Assert-That ($names -contains $name) "The Editor MCP tool list is missing $name."
 	}
 }
@@ -98,10 +102,14 @@ function Stop-McpSession($Session) {
 $ProxyPath = (Resolve-Path -LiteralPath $ProxyPath).Path
 $EditorPath = (Resolve-Path -LiteralPath $EditorPath).Path
 $SourceProject = (Resolve-Path -LiteralPath $SourceProject).Path
+$GameplayInputProject = (Resolve-Path -LiteralPath $GameplayInputProject).Path
+$RuntimeUIProject = (Resolve-Path -LiteralPath $RuntimeUIProject).Path
 $TestRoot = [System.IO.Path]::GetFullPath($TestRoot)
 Assert-That (Test-Path -LiteralPath $ProxyPath -PathType Leaf) 'Proxy executable is unavailable.'
 Assert-That (Test-Path -LiteralPath $EditorPath -PathType Leaf) 'Editor executable is unavailable.'
 Assert-That (Test-Path -LiteralPath $SourceProject -PathType Leaf) 'Source fixture project is unavailable.'
+Assert-That (Test-Path -LiteralPath $GameplayInputProject -PathType Leaf) 'Gameplay input fixture project is unavailable.'
+Assert-That (Test-Path -LiteralPath $RuntimeUIProject -PathType Leaf) 'Runtime UI fixture project is unavailable.'
 
 # This is an actual Editor integration test. Do not turn a missing platform Vulkan runtime into an MCP failure:
 # report an explicit CTest skip before starting a process that cannot initialize its required renderer.
@@ -139,6 +147,20 @@ try {
 		$_.Name -ne '.pulseforge' -and $_.Name -ne '__pycache__'
 	} | ForEach-Object {
 		Copy-Item -LiteralPath $_.FullName -Destination $initialRoot -Recurse -Force
+	}
+	$gameplayRoot = Join-Path $initialRoot 'GameplayInput'
+	New-Item -ItemType Directory -Path $gameplayRoot | Out-Null
+	Get-ChildItem -LiteralPath (Split-Path -Parent $GameplayInputProject) -Force | Where-Object {
+		$_.Name -ne '.pulseforge' -and $_.Name -ne '__pycache__'
+	} | ForEach-Object {
+		Copy-Item -LiteralPath $_.FullName -Destination $gameplayRoot -Recurse -Force
+	}
+	$runtimeUIRoot = Join-Path $initialRoot 'RuntimeUI'
+	New-Item -ItemType Directory -Path $runtimeUIRoot | Out-Null
+	Get-ChildItem -LiteralPath (Split-Path -Parent $RuntimeUIProject) -Force | Where-Object {
+		$_.Name -ne '.pulseforge' -and $_.Name -ne '__pycache__'
+	} | ForEach-Object {
+		Copy-Item -LiteralPath $_.FullName -Destination $runtimeUIRoot -Recurse -Force
 	}
 	$initialProject = Join-Path $initialRoot (Split-Path -Leaf $SourceProject)
 	$userData = Join-Path $runRoot 'User Data'
@@ -216,7 +238,111 @@ try {
 	}
 	finally { Stop-McpSession $reopened }
 
-	Write-Output 'Private Editor MCP workflow passed: discovery, project creation, property discovery/edit, stale revision rejection, save, Play/Stop, and fresh-process reopen.'
+	$gameplayProject = Join-Path $gameplayRoot (Split-Path -Leaf $GameplayInputProject)
+	$gameplay = New-McpSession $gameplayProject $gameplayRoot $userData $settings
+	try {
+		Start-McpSession $gameplay
+		$gameplayProjectInfo = Invoke-McpTool $gameplay 'project.inspect' @{}
+		Assert-That ($gameplayProjectInfo.projectFile -eq 'GameplayInput.pfproj') 'Gameplay MCP session opened an unexpected project.'
+		$gameplayStarted = Invoke-McpTool $gameplay 'play.start' @{}
+		Assert-That ($gameplayStarted.running -eq $true) 'GameplayInput Play did not start through MCP.'
+		$action = Invoke-McpTool $gameplay 'play.send_action' @{
+			actionId = 'Move'
+			bindingId = 'move.right'
+			frames = 120
+		}
+		Assert-That ($action.queued -eq $true -and $action.frames -eq 120) 'MCP did not queue the bounded gameplay action.'
+		$gameplayState = $null
+		$actionDeadline = [DateTime]::UtcNow.AddSeconds(20)
+		while ([DateTime]::UtcNow -lt $actionDeadline) {
+			Start-Sleep -Milliseconds 100
+			$gameplayState = Invoke-McpTool $gameplay 'play.inspect' @{ entityId = 'a9822000-0000-4000-8000-000000000002' }
+			if ($gameplayState.entity.translation[0] -gt 0.0) { break }
+		}
+		Assert-That ($gameplayState.entity.translation[0] -gt 0.0) 'The named Move action did not change the live gameplay entity.'
+		Assert-That ($gameplayState.scriptDiagnosticCount -eq 0) 'GameplayInput reported script diagnostics after the MCP action.'
+		$gameplayStopped = Invoke-McpTool $gameplay 'play.stop' @{}
+		Assert-That ($gameplayStopped.running -eq $false) 'GameplayInput Play did not stop through MCP.'
+
+		$createdProfile = Invoke-McpTool $gameplay 'build.profile.create' @{}
+		Assert-That ($null -ne $createdProfile.profile) 'Build Profiles did not create a profile through MCP.'
+		$templatePath = Join-Path (Split-Path -Parent $EditorPath) 'PulseForgePlayerTemplate.json'
+		Assert-That (Test-Path -LiteralPath $templatePath -PathType Leaf) 'The matching Player template descriptor is unavailable.'
+		$templateDescriptor = Get-Content -LiteralPath $templatePath -Raw | ConvertFrom-Json
+		$targetPlatform = ([string]$templateDescriptor.targetPlatform).ToLowerInvariant()
+		$architecture = ([string]$templateDescriptor.architecture).ToLowerInvariant()
+		$configuration = [string]$templateDescriptor.configuration
+		$configured = Invoke-McpTool $gameplay 'build.profile.configure' @{
+			displayName = 'MCP GameplayInput Acceptance'
+			targetPlatform = $targetPlatform
+			architecture = $architecture
+			configuration = $configuration
+			startupSceneId = 'a9822000-0000-4000-8000-000000000001'
+			dynamicRootIds = @()
+			defaultOutputPath = 'Build/Exports/McpGameplayInput'
+			window = @{ width = 960; height = 540 }
+		}
+		Assert-That ($configured.profile.targetPlatform -eq $targetPlatform -and $configured.profile.configuration -eq $configuration) 'MCP did not configure the export to match the local Player template.'
+		$template = Invoke-McpTool $gameplay 'build.template.select' @{ descriptorPath = $templatePath }
+		$selectedTemplatePath = [System.IO.Path]::GetFullPath([string]$template.templateDescriptor)
+		$expectedTemplatePath = [System.IO.Path]::GetFullPath($templatePath)
+		Assert-That ([string]::Equals($selectedTemplatePath, $expectedTemplatePath, [StringComparison]::OrdinalIgnoreCase)) 'MCP did not select the local Player template.'
+		$savedProfile = Invoke-McpTool $gameplay 'build.profile.save' @{ projectRelativePath = 'McpGameplayInput.pfbuildprofile' }
+		Assert-That ($savedProfile.profilePath -ne '') 'MCP did not save the build profile through the project service.'
+		$validation = Invoke-McpTool $gameplay 'build.validate' @{}
+		Assert-That ($validation.valid -eq $true -and $validation.savedContentReady -eq $true) 'MCP export validation rejected the saved GameplayInput project.'
+		$export = Invoke-McpTool $gameplay 'build.export.start' @{}
+		Assert-That ($null -ne $export.export) 'MCP did not start the Build Profiles export.'
+		$exportDeadline = [DateTime]::UtcNow.AddMinutes(8)
+		while ($export.export.running -and [DateTime]::UtcNow -lt $exportDeadline) {
+			Start-Sleep -Milliseconds 500
+			$export = Invoke-McpTool $gameplay 'build.export.status' @{}
+		}
+		Assert-That (-not $export.export.running -and $export.export.phase -eq 'complete') "MCP export did not complete: $($export.export.error); $($export.export.logTail)"
+		$publishedOutput = [string]$export.export.publishedOutput
+		Assert-That (-not [string]::IsNullOrWhiteSpace($publishedOutput) -and (Test-Path -LiteralPath $publishedOutput -PathType Container)) 'Completed MCP export did not publish its package directory.'
+		Assert-That (Test-Path -LiteralPath (Join-Path $publishedOutput 'PulseForgeCookedGame.exe') -PathType Leaf) 'MCP package is missing the cooked Player executable.'
+	}
+	finally { Stop-McpSession $gameplay }
+
+	$runtimeUIProjectFile = Join-Path $runtimeUIRoot (Split-Path -Leaf $RuntimeUIProject)
+	$runtimeUI = New-McpSession $runtimeUIProjectFile $runtimeUIRoot $userData $settings
+	try {
+		Start-McpSession $runtimeUI
+		$assetId = 'b0180000-0000-4000-8000-000000000030'
+		$elementId = 'b0180000-0000-4000-8000-000000000102'
+		$openedUI = Invoke-McpTool $runtimeUI 'ui.open' @{ assetId = $assetId }
+		$openedText = $openedUI.elements | Where-Object { $_.elementId -eq $elementId } | Select-Object -First 1
+		Assert-That ($openedUI.dirty -eq $false -and $openedUI.canUndo -eq $false -and $openedText.text -eq 'Café PulseForge') 'MCP did not open the clean registered Runtime UI draft with the expected element.'
+		$editedUI = Invoke-McpTool $runtimeUI 'ui.set_text' @{
+			assetId = $assetId
+			elementId = $elementId
+			expectedRevision = $openedUI.revision
+			text = 'MCP edited menu'
+		}
+		$editedText = $editedUI.elements | Where-Object { $_.elementId -eq $elementId } | Select-Object -First 1
+		Assert-That ($editedUI.dirty -eq $true -and $editedUI.canUndo -eq $true -and $editedText.text -eq 'MCP edited menu') 'Runtime UI text edit did not update the authoritative draft and history.'
+		$undoneUI = Invoke-McpTool $runtimeUI 'ui.undo' @{ assetId = $assetId; expectedRevision = $editedUI.revision }
+		$undoneText = $undoneUI.elements | Where-Object { $_.elementId -eq $elementId } | Select-Object -First 1
+		Assert-That ($undoneUI.changed -eq $true -and $undoneText.text -eq 'Café PulseForge' -and $undoneUI.dirty -eq $false) "Runtime UI Undo did not restore the saved text and clean savepoint: $($undoneUI | ConvertTo-Json -Compress -Depth 8)"
+		$redoneUI = Invoke-McpTool $runtimeUI 'ui.redo' @{ assetId = $assetId; expectedRevision = $undoneUI.revision }
+		$redoneText = $redoneUI.elements | Where-Object { $_.elementId -eq $elementId } | Select-Object -First 1
+		Assert-That ($redoneUI.changed -eq $true -and $redoneText.text -eq 'MCP edited menu' -and $redoneUI.dirty -eq $true) 'Runtime UI Redo did not restore the edited text.'
+		$savedUI = Invoke-McpTool $runtimeUI 'ui.save' @{ assetId = $assetId; expectedRevision = $redoneUI.revision }
+		Assert-That ($savedUI.dirty -eq $false) 'Runtime UI save did not establish a clean savepoint.'
+	}
+	finally { Stop-McpSession $runtimeUI }
+
+	$runtimeUIReopened = New-McpSession $runtimeUIProjectFile $runtimeUIRoot $userData $settings
+	try {
+		Start-McpSession $runtimeUIReopened
+		$reopenedUI = Invoke-McpTool $runtimeUIReopened 'ui.open' @{ assetId = 'b0180000-0000-4000-8000-000000000030' }
+		$reopenedText = $reopenedUI.elements | Where-Object { $_.elementId -eq 'b0180000-0000-4000-8000-000000000102' } | Select-Object -First 1
+		Assert-That ($reopenedUI.dirty -eq $false -and $reopenedText.text -eq 'MCP edited menu') 'Saved Runtime UI text did not survive a fresh Editor process.'
+	}
+	finally { Stop-McpSession $runtimeUIReopened }
+
+	Write-Output 'Private Editor MCP workflow passed: scene and Runtime UI authoring, stale revision rejection, Undo/Redo, fresh-process reopen, named gameplay action and Build Profiles package export.'
 }
 finally {
 	if (Test-Path -LiteralPath $runRoot) {

@@ -12,6 +12,38 @@ set(PF_PROJECT_FILE "${PF_SOURCE_ROOT}/SignalRelay.pfproj")
 set(PF_WORKING_ROOT "${PF_RUN_ROOT}/UnrelatedWorkingDirectory")
 set(PF_HOME_ROOT "${PF_RUN_ROOT}/IsolatedHome")
 file(MAKE_DIRECTORY "${PULSEFORGE_TEST_ROOT}" "${PF_WORKING_ROOT}" "${PF_HOME_ROOT}")
+
+find_program(PF_LDD_EXECUTABLE NAMES ldd)
+if(NOT PF_LDD_EXECUTABLE)
+	message(FATAL_ERROR "Headless host dependency validation requires ldd on Linux")
+endif()
+execute_process(
+	COMMAND "${PF_LDD_EXECUTABLE}" "${PULSEFORGE_HEADLESS_HOST}"
+	RESULT_VARIABLE PF_LDD_RESULT
+	OUTPUT_VARIABLE PF_LDD_OUTPUT
+	ERROR_VARIABLE PF_LDD_ERROR
+	TIMEOUT 10
+)
+if(NOT "${PF_LDD_RESULT}" STREQUAL "0")
+	message(FATAL_ERROR "Could not inspect the headless host's shared-library closure (${PF_LDD_RESULT}).\n${PF_LDD_OUTPUT}\n${PF_LDD_ERROR}")
+endif()
+if(PF_LDD_OUTPUT MATCHES "not found")
+	message(FATAL_ERROR "The headless host has an unresolved shared-library dependency.\n${PF_LDD_OUTPUT}")
+endif()
+string(REPLACE "\n" ";" PF_LDD_LINES "${PF_LDD_OUTPUT}")
+set(PF_LDD_DEPENDENCY_COUNT 0)
+foreach(PF_LDD_LINE IN LISTS PF_LDD_LINES)
+	string(STRIP "${PF_LDD_LINE}" PF_LDD_LINE)
+	string(REGEX MATCH "^[^ \t]+" PF_LDD_DEPENDENCY "${PF_LDD_LINE}")
+	if(PF_LDD_DEPENDENCY MATCHES "^lib(vulkan|GL|OpenGL|GLX|EGL|GLESv|gbm|drm|X11|Xext|Xrender|Xrandr|Xcursor|Xi|Xfixes|Xinerama|Xss|Xxf86vm|xcb|wayland-client|wayland-egl|xkbcommon|decor|asound|pulse|pipewire|jack|portaudio|sndio|openal|soundio|ao)[^ \t]*\\.so")
+		message(FATAL_ERROR "The headless host requires forbidden GPU, display, or physical-audio library '${PF_LDD_DEPENDENCY}'.\n${PF_LDD_OUTPUT}")
+	endif()
+	if(PF_LDD_DEPENDENCY MATCHES "^lib[^ \t]+\\.so")
+		math(EXPR PF_LDD_DEPENDENCY_COUNT "${PF_LDD_DEPENDENCY_COUNT} + 1")
+	endif()
+endforeach()
+message(STATUS "HEADLESS_LINK_CLOSURE=PASS; executable=${PULSEFORGE_HEADLESS_HOST}; shared_libraries=${PF_LDD_DEPENDENCY_COUNT}; forbidden=none")
+
 file(COPY "${PULSEFORGE_SOURCE_ROOT}/Samples/SignalRelay" DESTINATION "${PF_RUN_ROOT}")
 file(RENAME "${PF_RUN_ROOT}/SignalRelay" "${PF_SOURCE_ROOT}")
 

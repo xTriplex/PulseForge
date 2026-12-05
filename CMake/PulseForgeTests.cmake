@@ -468,8 +468,10 @@ if(BUILD_TESTING)
 					$<TARGET_FILE:PulseForgeMcpPrivateProxy>
 					$<TARGET_FILE:PulseForgeEditor>
 					"${CMAKE_CURRENT_SOURCE_DIR}/Samples/VisualValidation/EditorWorkflow/EditorWorkflow.pfproj"
+					"${CMAKE_CURRENT_SOURCE_DIR}/Samples/VisualValidation/GameplayInput/GameplayInput.pfproj"
+					"${CMAKE_CURRENT_SOURCE_DIR}/Samples/RuntimeUI/RuntimeUI.pfproj"
 					"${CMAKE_CURRENT_BINARY_DIR}/Mcp Private Workflow Test")
-				set_tests_properties(PulseForge.EditorMcpPrivateWorkflow PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+				set_tests_properties(PulseForge.EditorMcpPrivateWorkflow PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
 			endif()
 		endif()
 		set(PULSEFORGE_EDITOR_INTEGRATION_LIBRARIES

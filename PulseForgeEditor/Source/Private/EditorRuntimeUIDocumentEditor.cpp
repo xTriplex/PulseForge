@@ -370,7 +370,10 @@ namespace PulseForgeEditor
 			Current->Document = Current->History.GetCurrent();
 		}
 		else return false;
-		(void)m_Documents.MarkEdited(Session.Identity);
+		if (Current->History.IsDirty())
+			(void)m_Documents.MarkEdited(Session.Identity);
+		else if (Session.IsDirty())
+			(void)m_Documents.MarkSaved(Session.Identity, Session.Revision);
 		return true;
 	}
 
