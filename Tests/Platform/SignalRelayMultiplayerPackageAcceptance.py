@@ -145,10 +145,33 @@ def _wait_for_clients(clients: list[tuple[str, subprocess.Popen[bytes], Path]], 
         elif role == "reconnect-observer":
             for marker in (
                 "PULSEFORGE_SIGNAL_RELAY_PACKAGE_RECONNECTED=PASS; players=3;",
-                "PULSEFORGE_SIGNAL_RELAY_PACKAGE_RECONNECT_SCORE=PASS; reconnected observer saw 100, 200",
             ):
                 if marker not in output:
                     missing.append(marker)
+        if role in ("driver", "late-observer", "reconnect-observer"):
+            observed_resets = {
+                int(round_number)
+                for round_number in re.findall(
+                    r"PULSEFORGE_SIGNAL_RELAY_PACKAGE_RESET=PASS; (?:driver|observer) round=(\d+);", output)
+            }
+            if observed_resets != {1, 2, 3}:
+                missing.append(f"three distinct authoritative round resets; observed={sorted(observed_resets)}")
+            if "PULSEFORGE_SIGNAL_RELAY_PACKAGE_THREE_ROUNDS=PASS; rounds=3" not in output:
+                missing.append("PULSEFORGE_SIGNAL_RELAY_PACKAGE_THREE_ROUNDS=PASS; rounds=3")
+            score_markers = {
+                "driver": ("SCORE_050", "SCORE_100", "SCORE_200"),
+                "late-observer": ("SCORE_SEQUENCE",),
+                "reconnect-observer": ("RECONNECT_SCORE",),
+            }[role]
+            for score_marker in score_markers:
+                observed_score_rounds = {
+                    int(round_number)
+                    for round_number in re.findall(
+                        rf"PULSEFORGE_SIGNAL_RELAY_PACKAGE_{score_marker}=PASS; round=(\d+);", output)
+                }
+                if observed_score_rounds != {1, 2, 3}:
+                    missing.append(
+                        f"{score_marker} for rounds 1, 2 and 3; observed={sorted(observed_score_rounds)}")
         if missing:
             raise RuntimeError(f"packaged {role} Player omitted {missing}:\n{output[-12000:]}")
         print(f"SIGNAL_RELAY_PACKAGED_PLAYER={role.upper()}_PASS; exit={process.returncode}; log={log_path}")
@@ -324,7 +347,7 @@ def main() -> int:
         if [digest_tree(package) for package in packages] != package_hashes:
             raise RuntimeError("a read-only exported multiplayer package changed during the session")
         print("SIGNAL_RELAY_PACKAGED_MULTIPLAYER=PASS; two independent exports; late join, disconnect, reconnect; "
-              "authoritative round score=200 then reset=000; "
+              "three authoritative rounds each score=200 then reset=000; "
               "clean server shutdown; packages unchanged")
     return 0
 

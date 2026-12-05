@@ -927,30 +927,43 @@ private:
 				HasText("SCORE 100"))
 			{
 				m_SignalRelayPackageReconnectSaw100 = true;
-				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_RECONNECTED=PASS; players={}; player_number={}; score=100",
-					Snapshot.ConnectedPlayers, Client.GetPlayerNumber());
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_RECONNECTED=PASS; players={}; player_number={}; score=100; round={}",
+					Snapshot.ConnectedPlayers, Client.GetPlayerNumber(), m_SignalRelayPackageObservedRounds + 1);
 			}
 			if (m_SignalRelayPackageObserverSaw100 && HasText("FINAL SCORE 200") &&
 				!m_SignalRelayPackageObserverSawFinal)
 			{
 				m_SignalRelayPackageObserverSawFinal = true;
-				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_SEQUENCE=PASS; observer saw 050, 100, 200");
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_SEQUENCE=PASS; round={}; observer saw 050, 100, 200",
+					m_SignalRelayPackageObservedRounds + 1);
 			}
 			if (m_SignalRelayPackageReconnectSaw100 && HasText("FINAL SCORE 200") &&
 				!m_SignalRelayPackageObserverSawFinal)
 			{
 				m_SignalRelayPackageObserverSawFinal = true;
-				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_RECONNECT_SCORE=PASS; reconnected observer saw 100, 200");
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_RECONNECT_SCORE=PASS; round={}; reconnected observer saw 100, 200",
+					m_SignalRelayPackageObservedRounds + 1);
 			}
 			if (m_SignalRelayPackageObserverSawFinal && HasText("SCORE 000") && HasText("Restore both modules"))
 			{
-				m_SignalRelayPackageComplete = true;
-				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_RESET=PASS; observer saw server-authoritative round reset");
-				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE=PASS; role={}; players={}; reset=000; tick={}",
-					m_SignalRelayPackageLateObserver ? "late-observer" :
-						(m_SignalRelayPackageReconnectObserver ? "reconnect-observer" : "observer"),
-					Snapshot.ConnectedPlayers, Snapshot.Tick);
-				return { .Complete = true };
+				++m_SignalRelayPackageObservedRounds;
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_RESET=PASS; observer round={}; server-authoritative reset",
+					m_SignalRelayPackageObservedRounds);
+				if (m_SignalRelayPackageObservedRounds >= 3)
+				{
+					m_SignalRelayPackageComplete = true;
+					PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_THREE_ROUNDS=PASS; rounds={}",
+						m_SignalRelayPackageObservedRounds);
+					PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE=PASS; role={}; players={}; reset=000; tick={}",
+						m_SignalRelayPackageLateObserver ? "late-observer" :
+							(m_SignalRelayPackageReconnectObserver ? "reconnect-observer" : "observer"),
+						Snapshot.ConnectedPlayers, Snapshot.Tick);
+					return { .Complete = true };
+				}
+				m_SignalRelayPackageObserverSaw050 = false;
+				m_SignalRelayPackageObserverSaw100 = false;
+				m_SignalRelayPackageReconnectSaw100 = false;
+				m_SignalRelayPackageObserverSawFinal = false;
 			}
 			return {};
 		}
@@ -965,8 +978,12 @@ private:
 		case SignalRelayPackageStage::AwaitFirst:
 			if (HasText("SCORE 050"))
 			{
-				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_050=PASS; server-authoritative module interaction");
-				m_SignalRelayPackageStage = SignalRelayPackageStage::AwaitLateJoin;
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_050=PASS; round={}; server-authoritative module interaction",
+					m_SignalRelayPackageCompletedRounds + 1);
+				m_SignalRelayPackageStage = m_SignalRelayPackageCompletedRounds == 0
+					? SignalRelayPackageStage::AwaitLateJoin : SignalRelayPackageStage::MoveToSecond;
+				if (m_SignalRelayPackageCompletedRounds != 0)
+					m_SignalRelayPackageTargetTick = Snapshot.Tick + 75;
 			}
 			else Result.Input.Interact = true;
 			break;
@@ -998,8 +1015,15 @@ private:
 		case SignalRelayPackageStage::AwaitSecond:
 			if (HasText("SCORE 100"))
 			{
-				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_100=PASS; server-authoritative module interaction");
-				m_SignalRelayPackageStage = SignalRelayPackageStage::AwaitDisconnect;
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_100=PASS; round={}; server-authoritative module interaction",
+					m_SignalRelayPackageCompletedRounds + 1);
+				if (m_SignalRelayPackageCompletedRounds == 0)
+					m_SignalRelayPackageStage = SignalRelayPackageStage::AwaitDisconnect;
+				else
+				{
+					m_SignalRelayPackageTargetTick = Snapshot.Tick + 30;
+					m_SignalRelayPackageStage = SignalRelayPackageStage::MoveToRelay;
+				}
 			}
 			else Result.Input.Interact = true;
 			break;
@@ -1037,7 +1061,8 @@ private:
 		case SignalRelayPackageStage::AwaitRelay:
 			if (HasText("FINAL SCORE 200"))
 			{
-				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_200=PASS; server-authoritative relay interaction");
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_200=PASS; round={}; server-authoritative relay interaction",
+					m_SignalRelayPackageCompletedRounds + 1);
 				m_SignalRelayPackageStage = SignalRelayPackageStage::ResetRound;
 			}
 			else Result.Input.Interact = true;
@@ -1045,12 +1070,21 @@ private:
 		case SignalRelayPackageStage::ResetRound:
 			if (HasText("SCORE 000") && HasText("Restore both modules"))
 			{
-				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_RESET=PASS; driver observed server-authoritative round reset");
-				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE=PASS; role=driver; players={}; reset=000; tick={}",
-					Snapshot.ConnectedPlayers, Snapshot.Tick);
-				m_SignalRelayPackageComplete = true;
-				m_SignalRelayPackageStage = SignalRelayPackageStage::Complete;
-				Result.Complete = true;
+				++m_SignalRelayPackageCompletedRounds;
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_RESET=PASS; driver round={}; server-authoritative reset",
+					m_SignalRelayPackageCompletedRounds);
+				if (m_SignalRelayPackageCompletedRounds >= 3)
+				{
+					m_SignalRelayPackageComplete = true;
+					m_SignalRelayPackageStage = SignalRelayPackageStage::Complete;
+					PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_THREE_ROUNDS=PASS; rounds={}",
+						m_SignalRelayPackageCompletedRounds);
+					PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE=PASS; role=driver; players={}; reset=000; tick={}",
+						Snapshot.ConnectedPlayers, Snapshot.Tick);
+					Result.Complete = true;
+				}
+				else
+					m_SignalRelayPackageStage = SignalRelayPackageStage::InteractFirst;
 			}
 			else Result.Input.Retry = true;
 			break;
@@ -1882,6 +1916,8 @@ private:
 	bool m_SignalRelayPackageObserverSaw100 = false;
 	bool m_SignalRelayPackageReconnectSaw100 = false;
 	bool m_SignalRelayPackageObserverSawFinal = false;
+	uint32_t m_SignalRelayPackageCompletedRounds = 0;
+	uint32_t m_SignalRelayPackageObservedRounds = 0;
 	bool m_SignalRelayPackageComplete = false;
 	bool m_SignalRelayPackageAcceptanceFailed = false;
 	bool m_SignalRelayPackageShutdownRequested = false;
