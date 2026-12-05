@@ -450,6 +450,17 @@ if(BUILD_TESTING)
 	endif()
 
 	if(PULSEFORGE_BUILD_EDITOR)
+		if(WIN32)
+			add_executable(PulseForgeMcpProxyTestPeer Tests/Platform/EditorMcpProxyTestPeer.cpp)
+			target_link_libraries(PulseForgeMcpProxyTestPeer PRIVATE shell32 user32)
+			add_executable(PulseForgeMcpProxyTestDriver Tests/Platform/EditorMcpPrivateProxyTest.cpp)
+			target_link_libraries(PulseForgeMcpProxyTestDriver PRIVATE ole32)
+			add_test(NAME PulseForge.EditorMcpPrivateProxy COMMAND PulseForgeMcpProxyTestDriver
+				$<TARGET_FILE:PulseForgeMcpPrivateProxy>
+				$<TARGET_FILE:PulseForgeMcpProxyTestPeer>
+				"${CMAKE_CURRENT_BINARY_DIR}/Mcp Private Proxy Test")
+			set_tests_properties(PulseForge.EditorMcpPrivateProxy PROPERTIES TIMEOUT 30)
+		endif()
 		set(PULSEFORGE_EDITOR_INTEGRATION_LIBRARIES
 			PulseForgeCore PulseForgeWindow PulseForgeScene PulseForgeSceneSerialization PulseForgeRenderMath
 			PulseForgeAssetCatalog PulseForgeScriptAssets PulseForgeAssetImporters PulseForgeAssetDependencyCatalog PulseForgeAudio PulseForgeAudioAssets
@@ -485,6 +496,9 @@ if(BUILD_TESTING)
 			Tests/EditorHistoryTests.cpp
 			$<$<CONFIG:Debug>:Tests/EditorDebugAcceptanceCoordinatorTests.cpp>
 		)
+		if(WIN32)
+			add_dependencies(PulseForgeEditorTests PulseForgeMcpPrivateProxy PulseForgeMcpProxyTestPeer PulseForgeMcpProxyTestDriver)
+		endif()
 		if(TARGET PulseForgeCookedPlayerTemplate AND TARGET PulseForgeCookedGame)
 			add_dependencies(PulseForgeEditorTests PulseForgeCookedPlayerTemplate)
 			target_compile_definitions(PulseForgeEditorTests PRIVATE

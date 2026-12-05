@@ -88,6 +88,29 @@ namespace
 			std::string_view("--mcp-stdio") };
 		const auto McpOptions = ParseEditorCommandLine(McpArguments, Root);
 		PF_CHECK(Tests, McpOptions && McpOptions->EnableMcpStdio && McpOptions->ProjectFile == ProjectFile);
+		const std::array PrivateMcpArguments = { std::string_view("--project"), std::string_view(AbsoluteProjectPath),
+			std::string_view("--mcp-stdio"), std::string_view("--require-private-mcp-desktop"),
+			std::string_view("--private-mcp-desktop-name"), std::string_view("CodexSandboxDesktop-0123456789abcdef0123456789abcdef") };
+		const auto PrivateMcpOptions = ParseEditorCommandLine(PrivateMcpArguments, Root);
+		PF_CHECK(Tests, PrivateMcpOptions && PrivateMcpOptions->EnableMcpStdio &&
+			PrivateMcpOptions->RequirePrivateMcpDesktop && PrivateMcpOptions->ProjectFile == ProjectFile &&
+			PrivateMcpOptions->PrivateMcpDesktopName == "CodexSandboxDesktop-0123456789abcdef0123456789abcdef");
+		const std::array PrivateMcpMissingDesktopName = { std::string_view("--project"), std::string_view(AbsoluteProjectPath),
+			std::string_view("--mcp-stdio"), std::string_view("--require-private-mcp-desktop") };
+		const auto PrivateMcpMissingDesktopNameOptions = ParseEditorCommandLine(PrivateMcpMissingDesktopName, Root);
+		PF_CHECK(Tests, !PrivateMcpMissingDesktopNameOptions &&
+			PrivateMcpMissingDesktopNameOptions.error().Code == EditorCommandLineErrorCode::UnexpectedArgument);
+		const std::array PrivateMcpMalformedDesktopName = { std::string_view("--project"), std::string_view(AbsoluteProjectPath),
+			std::string_view("--mcp-stdio"), std::string_view("--require-private-mcp-desktop"),
+			std::string_view("--private-mcp-desktop-name"), std::string_view("CodexSandboxDesktop-default") };
+		const auto PrivateMcpMalformedDesktopNameOptions = ParseEditorCommandLine(PrivateMcpMalformedDesktopName, Root);
+		PF_CHECK(Tests, !PrivateMcpMalformedDesktopNameOptions &&
+			PrivateMcpMalformedDesktopNameOptions.error().Code == EditorCommandLineErrorCode::UnexpectedArgument);
+		const std::array PrivateMcpWithoutStdio = { std::string_view("--project"), std::string_view(AbsoluteProjectPath),
+			std::string_view("--require-private-mcp-desktop") };
+		const auto PrivateMcpWithoutStdioOptions = ParseEditorCommandLine(PrivateMcpWithoutStdio, Root);
+		PF_CHECK(Tests, !PrivateMcpWithoutStdioOptions &&
+			PrivateMcpWithoutStdioOptions.error().Code == EditorCommandLineErrorCode::UnexpectedArgument);
 		const std::array McpWithoutProject = { std::string_view("--mcp-stdio") };
 		const auto McpWithoutProjectOptions = ParseEditorCommandLine(McpWithoutProject, Root);
 		PF_CHECK(Tests, !McpWithoutProjectOptions &&

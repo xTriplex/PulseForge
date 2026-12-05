@@ -155,6 +155,10 @@ if(PULSEFORGE_BUILD_EDITOR)
 		if(NOT PULSEFORGE_EDITOR_GUI_SUBSYSTEM)
 			message(FATAL_ERROR "PulseForgeEditor must use the Windows GUI subsystem to avoid a separate console window.")
 		endif()
+
+		add_executable(PulseForgeMcpPrivateProxy
+			PulseForgeEditor/Source/Private/Platform/Windows/EditorMcpPrivateStdioProxy.cpp)
+		target_link_libraries(PulseForgeMcpPrivateProxy PRIVATE shell32 ole32 user32)
 	endif()
 	target_include_directories(PulseForgeEditor PRIVATE
 		PulseForgeEditor/Source/Public

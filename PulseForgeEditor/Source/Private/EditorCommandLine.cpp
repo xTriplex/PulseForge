@@ -24,6 +24,28 @@ namespace PulseForgeEditor
 				Options.EnableMcpStdio = true;
 				continue;
 			}
+			if (Arguments[Index] == "--require-private-mcp-desktop")
+			{
+				if (Options.RequirePrivateMcpDesktop)
+					return std::unexpected(EditorCommandLineError{ EditorCommandLineErrorCode::DuplicateOption,
+						"The --require-private-mcp-desktop option may be specified only once." });
+				Options.RequirePrivateMcpDesktop = true;
+				continue;
+			}
+			if (Arguments[Index] == "--private-mcp-desktop-name")
+			{
+				if (!Options.PrivateMcpDesktopName.empty())
+					return std::unexpected(EditorCommandLineError{ EditorCommandLineErrorCode::DuplicateOption,
+						"The --private-mcp-desktop-name option may be specified only once." });
+				if (Index + 1 >= Arguments.size())
+					return std::unexpected(EditorCommandLineError{ EditorCommandLineErrorCode::MissingProjectPath,
+						"The --private-mcp-desktop-name option requires the desktop name created by the MCP launcher." });
+				Options.PrivateMcpDesktopName = Arguments[++Index];
+				if (Options.PrivateMcpDesktopName.empty())
+					return std::unexpected(EditorCommandLineError{ EditorCommandLineErrorCode::UnexpectedArgument,
+						"The --private-mcp-desktop-name option cannot be empty." });
+				continue;
+			}
 			if (Arguments[Index] == "--document-host-test-fixture")
 			{
 				if (Options.EnableDocumentHostTestFixture)
@@ -258,6 +280,26 @@ namespace PulseForgeEditor
 		if (Options.EnableMcpStdio && !Options.ProjectFile)
 			return std::unexpected(EditorCommandLineError{ EditorCommandLineErrorCode::MissingProjectPath,
 				"The --mcp-stdio option requires an explicitly selected --project <path>." });
+		if (Options.RequirePrivateMcpDesktop && !Options.EnableMcpStdio)
+			return std::unexpected(EditorCommandLineError{ EditorCommandLineErrorCode::UnexpectedArgument,
+				"The --require-private-mcp-desktop option requires --mcp-stdio." });
+		if (Options.RequirePrivateMcpDesktop != !Options.PrivateMcpDesktopName.empty())
+			return std::unexpected(EditorCommandLineError{ EditorCommandLineErrorCode::UnexpectedArgument,
+				"Private MCP desktop mode requires an exact --private-mcp-desktop-name supplied by its launcher." });
+		if (!Options.PrivateMcpDesktopName.empty())
+		{
+			constexpr std::string_view Prefix = "CodexSandboxDesktop-";
+			const std::string_view Name = Options.PrivateMcpDesktopName;
+			const bool ValidSuffix = Name.size() == Prefix.size() + 32 &&
+				std::all_of(Name.begin() + static_cast<std::ptrdiff_t>(Prefix.size()), Name.end(), [](char Character)
+				{
+					return (Character >= '0' && Character <= '9') || (Character >= 'a' && Character <= 'f') ||
+						(Character >= 'A' && Character <= 'F');
+				});
+			if (!Name.starts_with(Prefix) || !ValidSuffix)
+				return std::unexpected(EditorCommandLineError{ EditorCommandLineErrorCode::UnexpectedArgument,
+					"The private MCP desktop name is not in the expected CodexSandboxDesktop GUID form." });
+		}
 		if (Options.EnableEditorRuntimePlayStopTest && !Options.ProjectFile)
 			return std::unexpected(EditorCommandLineError{ EditorCommandLineErrorCode::MissingProjectPath,
 				"The --editor-runtime-play-stop-test option requires --project <path>." });

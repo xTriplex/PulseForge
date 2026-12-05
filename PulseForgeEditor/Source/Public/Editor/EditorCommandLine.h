@@ -35,6 +35,8 @@ namespace PulseForgeEditor
 		std::string AssetPreviewStressBudget;
 		bool EnableEditorRuntimePlayStopTest = false;
 		bool EnableMcpStdio = false;
+		bool RequirePrivateMcpDesktop = false;
+		std::string PrivateMcpDesktopName;
 		bool EnableSceneViewportNativeSmoke = false;
 		bool EnableDocumentHostTestFixture = false;
 		bool EnableDocumentHostResetLayoutTest = false;

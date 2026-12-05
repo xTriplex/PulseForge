@@ -11,6 +11,8 @@
 #include <iostream>
 #endif
 
+#include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -66,6 +68,38 @@ namespace
 		}
 		MessageBoxW(nullptr, WideMessage.c_str(), L"PulseForge Editor", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
 	}
+
+	[[nodiscard]] std::string VerifyPrivateMcpDesktop(std::string_view ExpectedDesktopName)
+	{
+		const HDESK Desktop = GetThreadDesktop(GetCurrentThreadId());
+		if (!Desktop) return "Could not verify the Editor's Windows desktop (error " + std::to_string(GetLastError()) + ").";
+		std::array<wchar_t, 512> Name{};
+		DWORD Required = 0;
+		if (!GetUserObjectInformationW(Desktop, UOI_NAME, Name.data(), static_cast<DWORD>(sizeof(Name)), &Required))
+			return "Could not read the Editor desktop name (error " + std::to_string(GetLastError()) + ").";
+		const std::wstring ExpectedName(ExpectedDesktopName.begin(), ExpectedDesktopName.end());
+		if (std::wstring_view(Name.data()) == ExpectedName) return {};
+		return "Private MCP desktop was required, but the Editor's actual desktop does not match the launcher's exact desktop name.";
+	}
+
+	void ReportPrivateMcpDesktopError(std::string_view Message)
+	{
+		std::string Line(Message);
+		Line.push_back('\n');
+		OutputDebugStringA(Line.c_str());
+		HANDLE ErrorOutput = GetStdHandle(STD_ERROR_HANDLE);
+		if (!ErrorOutput || ErrorOutput == INVALID_HANDLE_VALUE) return;
+		const char* Current = Line.data();
+		size_t Remaining = Line.size();
+		while (Remaining > 0)
+		{
+			const DWORD Chunk = static_cast<DWORD>((std::min)(Remaining, static_cast<size_t>(MAXDWORD)));
+			DWORD Written = 0;
+			if (!WriteFile(ErrorOutput, Current, Chunk, &Written, nullptr) || Written == 0) return;
+			Current += Written;
+			Remaining -= Written;
+		}
+	}
 #else
 	void ReportStartupError(std::string_view Message)
 	{
@@ -91,6 +125,21 @@ namespace
 				return EXIT_FAILURE;
 			}
 			PulseForge::Log::Init(Options->EnableMcpStdio);
+			if (Options->RequirePrivateMcpDesktop)
+			{
+#ifdef _WIN32
+				const std::string DesktopError = VerifyPrivateMcpDesktop(Options->PrivateMcpDesktopName);
+				if (!DesktopError.empty())
+				{
+					PF_CORE_CRITICAL("Private MCP desktop verification failed: {0}", DesktopError);
+					ReportPrivateMcpDesktopError(DesktopError);
+					return EXIT_FAILURE;
+				}
+#else
+				ReportStartupError("Private MCP desktops are available only on Windows.");
+				return EXIT_FAILURE;
+#endif
+			}
 #if !defined(_DEBUG) && !defined(PF_DEBUG)
 			if (Options->EnableDocumentHostTestFixture || Options->ProjectOpenRenderTestFile)
 			{
