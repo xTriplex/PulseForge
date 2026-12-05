@@ -269,6 +269,20 @@ public:
 			if (!m_AudioMixingPackageAcceptance)
 				throw std::runtime_error("Audio mixing package acceptance mode must be 'exercise' or 'verify'");
 		}
+#if defined(PF_COOKED_RUNTIME_ONLY)
+		if (const char* RelayAcceptance = std::getenv("PULSEFORGE_SIGNAL_RELAY_PACKAGE_ACCEPTANCE"))
+		{
+			const std::string_view Role(RelayAcceptance);
+			if (Role != "driver" && Role != "observer")
+				throw std::runtime_error("Signal Relay package acceptance role must be 'driver' or 'observer'");
+			if (!m_Configuration.NetworkServer)
+				throw std::runtime_error("Signal Relay package acceptance requires a --connect server endpoint");
+			m_SignalRelayPackageAcceptance = true;
+			m_SignalRelayPackageDriver = Role == "driver";
+			PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_ROLE={}; input=synthetic-network-acceptance",
+				m_SignalRelayPackageDriver ? "driver" : "observer");
+		}
+#endif
 #endif
 		PulseForge::SceneRuntimeServices Services{ .InputState = &PulseForge::Application::Get().GetInput(),
 			.GameplayInput = &PulseForge::Application::Get().GetGameplayInput(),
@@ -290,7 +304,11 @@ public:
 			return Setting && std::string_view(Setting) == "1";
 		}();
 		if (m_CookedPlayerAcceptance || m_RuntimeUIPackageAcceptance || m_G29PackageAcceptance ||
-			m_AudioMixingPackageAcceptance || PrivatePlayerNullAudio)
+			m_AudioMixingPackageAcceptance || PrivatePlayerNullAudio
+#if defined(PF_COOKED_RUNTIME_ONLY)
+			|| m_SignalRelayPackageAcceptance
+#endif
+		)
 		{
 			RuntimeDescription.Audio.OutputBackend = PulseForge::AudioOutputBackend::Null;
 			if (PrivatePlayerNullAudio)
@@ -777,6 +795,10 @@ public:
 		if (m_PlayerSmokeShutdownRequested) PF_INFO("PULSEFORGE_PLAYER_RELOCATION_SMOKE_SHUTDOWN=PASS");
 #if defined(PF_DEBUG)
 		if (m_CookedAcceptanceShutdownRequested) PF_INFO("PULSEFORGE_COOKED_PLAYER_SHUTDOWN=PASS");
+#if defined(PF_COOKED_RUNTIME_ONLY)
+		if (m_SignalRelayPackageComplete && !m_SignalRelayPackageAcceptanceFailed)
+			PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SHUTDOWN=PASS; orderly Player shutdown");
+#endif
 		if (m_RuntimeUIPackageSmokeShutdownRequested) PF_INFO("PULSEFORGE_RUNTIME_UI_PACKAGE_SHUTDOWN=PASS");
 		if (m_RuntimeUIPackageAcceptanceComplete && !m_RuntimeUIPackageAcceptanceFailed)
 			PF_INFO("PULSEFORGE_RUNTIME_UI_PACKAGE_SHUTDOWN=PASS; Player exited normally after menu/gameplay/pause/resume interaction");
@@ -814,6 +836,25 @@ private:
 			}
 			return;
 		}
+#if defined(PF_DEBUG)
+		if (m_SignalRelayPackageAcceptance)
+		{
+			const SignalRelayPackageInput Input = AdvanceSignalRelayPackageAcceptance(*m_NetworkClient, DeltaTime);
+			const auto Sent = m_NetworkClient->SendInput(Input.Input);
+			if (!Sent)
+			{
+				m_SignalRelayPackageAcceptanceFailed = true;
+				PF_ERROR("PULSEFORGE_SIGNAL_RELAY_PACKAGE=FAIL; could not submit acceptance input: {}", Sent.error().Message);
+				Application.RequestClose();
+			}
+			if (Input.Complete && !m_SignalRelayPackageShutdownRequested)
+			{
+				m_SignalRelayPackageShutdownRequested = true;
+				Application.RequestClose();
+			}
+			return;
+		}
+#endif
 		const auto* Movement = Application.GetGameplayInput().FindAction("relay.move");
 		const auto* Interaction = Application.GetGameplayInput().FindAction("relay.interact");
 		const auto* Retry = Application.GetGameplayInput().FindAction("relay.retry");
@@ -825,6 +866,133 @@ private:
 			m_LoggedNetworkFailure = true;
 		}
 	}
+
+#if defined(PF_DEBUG)
+	struct SignalRelayPackageInput final
+	{
+		PulseForgeGame::SignalRelayInputState Input;
+		bool Complete = false;
+	};
+
+	SignalRelayPackageInput AdvanceSignalRelayPackageAcceptance(
+		PulseForgeGame::SignalRelayNetworkClient& Client, PulseForge::Timestep DeltaTime)
+	{
+		using namespace PulseForgeGame;
+		const SignalRelayNetworkSnapshot& Snapshot = Client.GetSnapshot();
+		m_SignalRelayPackageElapsed += std::clamp(DeltaTime.GetSeconds(), 0.0, 0.25);
+		if (m_SignalRelayPackageElapsed > 120.0)
+		{
+			m_SignalRelayPackageAcceptanceFailed = true;
+			PF_ERROR("PULSEFORGE_SIGNAL_RELAY_PACKAGE=FAIL; network gameplay exceeded 120 seconds");
+			return { .Complete = true };
+		}
+		if (Snapshot.ConnectedPlayers < 2) return {};
+		if (!m_SignalRelayPackageConnected)
+		{
+			m_SignalRelayPackageConnected = true;
+			PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_CONNECTED=PASS; players={}; player_number={}",
+				Snapshot.ConnectedPlayers, Client.GetPlayerNumber());
+		}
+
+		const auto HasText = [&Snapshot](std::string_view Expected)
+		{
+			return std::any_of(Snapshot.Text.begin(), Snapshot.Text.end(), [Expected](const SignalRelayNetworkText& Entry)
+				{ return Entry.Text.find(Expected) != std::string::npos; });
+		};
+		if (!m_SignalRelayPackageDriver)
+		{
+			if (HasText("SCORE 050")) m_SignalRelayPackageObserverSaw050 = true;
+			if (m_SignalRelayPackageObserverSaw050 && HasText("SCORE 100")) m_SignalRelayPackageObserverSaw100 = true;
+			if (m_SignalRelayPackageObserverSaw100 && HasText("FINAL SCORE 200"))
+			{
+				if (!m_SignalRelayPackageComplete)
+				{
+					m_SignalRelayPackageComplete = true;
+					PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_SEQUENCE=PASS; observer saw 050, 100, 200");
+					PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE=PASS; role=observer; players={}; final=200; tick={}",
+						Snapshot.ConnectedPlayers, Snapshot.Tick);
+				}
+				return { .Complete = true };
+			}
+			return {};
+		}
+
+		SignalRelayPackageInput Result;
+		switch (m_SignalRelayPackageStage)
+		{
+		case SignalRelayPackageStage::InteractFirst:
+			Result.Input.Interact = true;
+			m_SignalRelayPackageStage = SignalRelayPackageStage::AwaitFirst;
+			break;
+		case SignalRelayPackageStage::AwaitFirst:
+			if (HasText("SCORE 050"))
+			{
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_050=PASS; server-authoritative module interaction");
+				m_SignalRelayPackageTargetTick = Snapshot.Tick + 75;
+				m_SignalRelayPackageStage = SignalRelayPackageStage::MoveToSecond;
+			}
+			else Result.Input.Interact = true;
+			break;
+		case SignalRelayPackageStage::MoveToSecond:
+			if (Snapshot.Tick < m_SignalRelayPackageTargetTick) Result.Input.MoveX = 1.0f;
+			else
+			{
+				m_SignalRelayPackageTargetTick = Snapshot.Tick + 1;
+				m_SignalRelayPackageStage = SignalRelayPackageStage::ReleaseFirstMove;
+			}
+			break;
+		case SignalRelayPackageStage::ReleaseFirstMove:
+			if (Snapshot.Tick >= m_SignalRelayPackageTargetTick)
+				m_SignalRelayPackageStage = SignalRelayPackageStage::InteractSecond;
+			break;
+		case SignalRelayPackageStage::InteractSecond:
+			Result.Input.Interact = true;
+			m_SignalRelayPackageStage = SignalRelayPackageStage::AwaitSecond;
+			break;
+		case SignalRelayPackageStage::AwaitSecond:
+			if (HasText("SCORE 100"))
+			{
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_100=PASS; server-authoritative module interaction");
+				m_SignalRelayPackageTargetTick = Snapshot.Tick + 30;
+				m_SignalRelayPackageStage = SignalRelayPackageStage::MoveToRelay;
+			}
+			else Result.Input.Interact = true;
+			break;
+		case SignalRelayPackageStage::MoveToRelay:
+			if (Snapshot.Tick < m_SignalRelayPackageTargetTick) Result.Input.MoveY = -1.0f;
+			else
+			{
+				m_SignalRelayPackageTargetTick = Snapshot.Tick + 1;
+				m_SignalRelayPackageStage = SignalRelayPackageStage::ReleaseRelayMove;
+			}
+			break;
+		case SignalRelayPackageStage::ReleaseRelayMove:
+			if (Snapshot.Tick >= m_SignalRelayPackageTargetTick)
+				m_SignalRelayPackageStage = SignalRelayPackageStage::InteractRelay;
+			break;
+		case SignalRelayPackageStage::InteractRelay:
+			Result.Input.Interact = true;
+			m_SignalRelayPackageStage = SignalRelayPackageStage::AwaitRelay;
+			break;
+		case SignalRelayPackageStage::AwaitRelay:
+			if (HasText("FINAL SCORE 200"))
+			{
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE_SCORE_200=PASS; server-authoritative relay interaction");
+				PF_INFO("PULSEFORGE_SIGNAL_RELAY_PACKAGE=PASS; role=driver; players={}; final=200; tick={}",
+					Snapshot.ConnectedPlayers, Snapshot.Tick);
+				m_SignalRelayPackageComplete = true;
+				m_SignalRelayPackageStage = SignalRelayPackageStage::Complete;
+				Result.Complete = true;
+			}
+			else Result.Input.Interact = true;
+			break;
+		case SignalRelayPackageStage::Complete:
+			Result.Complete = true;
+			break;
+		}
+		return Result;
+	}
+#endif
 
 	void ApplyNetworkPresentation()
 	{
@@ -965,6 +1133,23 @@ private:
 		Complete,
 		Failed
 	};
+
+#if defined(PF_COOKED_RUNTIME_ONLY)
+	enum class SignalRelayPackageStage : uint8_t
+	{
+		InteractFirst,
+		AwaitFirst,
+		MoveToSecond,
+		ReleaseFirstMove,
+		InteractSecond,
+		AwaitSecond,
+		MoveToRelay,
+		ReleaseRelayMove,
+		InteractRelay,
+		AwaitRelay,
+		Complete
+	};
+#endif
 
 	struct AudioMixingPackageButton final
 	{
@@ -1614,6 +1799,19 @@ private:
 	AudioMixingPackageAcceptanceStage m_AudioMixingPackageStage = AudioMixingPackageAcceptanceStage::WaitForRenderedUI;
 	double m_AudioMixingPackageElapsed = 0.0;
 	size_t m_AudioMixingPackageActionIndex = 0;
+#if defined(PF_COOKED_RUNTIME_ONLY)
+	bool m_SignalRelayPackageAcceptance = false;
+	bool m_SignalRelayPackageDriver = false;
+	bool m_SignalRelayPackageConnected = false;
+	bool m_SignalRelayPackageObserverSaw050 = false;
+	bool m_SignalRelayPackageObserverSaw100 = false;
+	bool m_SignalRelayPackageComplete = false;
+	bool m_SignalRelayPackageAcceptanceFailed = false;
+	bool m_SignalRelayPackageShutdownRequested = false;
+	SignalRelayPackageStage m_SignalRelayPackageStage = SignalRelayPackageStage::InteractFirst;
+	double m_SignalRelayPackageElapsed = 0.0;
+	uint64_t m_SignalRelayPackageTargetTick = 0;
+#endif
 #endif
 	EditorShutdownChannel m_EditorShutdownChannel;
 	bool m_EditorShutdownRequested = false;

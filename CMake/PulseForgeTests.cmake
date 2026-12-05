@@ -672,6 +672,18 @@ if(BUILD_TESTING)
 		TARGET PulseForgeCookedPlayerTemplate)
 		find_package(Python3 COMPONENTS Interpreter QUIET)
 		if(Python3_Interpreter_FOUND)
+			if(PULSEFORGE_PLATFORM_LINUX AND TARGET PulseForgeDedicatedServer)
+				add_test(NAME PulseForge.SignalRelay.PackagedMultiplayerPlayers
+					COMMAND "${Python3_EXECUTABLE}"
+						"${CMAKE_CURRENT_SOURCE_DIR}/Tests/Platform/SignalRelayMultiplayerPackageAcceptance.py"
+						--export "$<TARGET_FILE:PulseForgeExport>"
+						--server "$<TARGET_FILE:PulseForgeDedicatedServer>"
+						--template-root "${PF_COOKED_PLAYER_TEMPLATE_ROOT}"
+						--template-descriptor "$<TARGET_FILE_DIR:PulseForgeCookedGame>/PulseForgePlayerTemplate.json"
+						--source-project "${CMAKE_CURRENT_SOURCE_DIR}/Samples/SignalRelay/SignalRelay.pfproj")
+				set_tests_properties(PulseForge.SignalRelay.PackagedMultiplayerPlayers
+					PROPERTIES RUN_SERIAL TRUE TIMEOUT 720 CONFIGURATIONS Debug)
+			endif()
 			add_test(NAME PulseForge.G29ReferenceGame.PackageHarness
 				COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Tests/Platform/RuntimeUIPackageAcceptance.py"
 					--self-test)
