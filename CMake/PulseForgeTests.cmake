@@ -497,7 +497,8 @@ if(BUILD_TESTING)
 		)
 		target_compile_definitions(PulseForgeEditorTests PRIVATE
 			"PF_AUDIO_MIXING_SAMPLE_PROJECT=\"${CMAKE_CURRENT_SOURCE_DIR}/Samples/AudioMixing/AudioMixing.pfproj\""
-			"PF_EDITOR_WORKFLOW_GLTF=\"${CMAKE_CURRENT_SOURCE_DIR}/Samples/VisualValidation/EditorWorkflow/Assets/Models/WorkflowCube.gltf\"")
+			"PF_EDITOR_WORKFLOW_GLTF=\"${CMAKE_CURRENT_SOURCE_DIR}/Samples/VisualValidation/EditorWorkflow/Assets/Models/WorkflowCube.gltf\""
+			"PF_SIGNAL_RELAY_TEST_PROJECT=\"${CMAKE_CURRENT_SOURCE_DIR}/Samples/SignalRelay/SignalRelay.pfproj\"")
 		if(PULSEFORGE_EDITOR_RENDERER STREQUAL "OpenGL")
 			target_compile_definitions(PulseForgeEditorTests PRIVATE PF_EDITOR_RENDERER_OPENGL)
 		endif()
@@ -515,7 +516,7 @@ if(BUILD_TESTING)
 		add_test(NAME PulseForge.EditorMaterialProject COMMAND PulseForgeEditorTests --material-project)
 		set_tests_properties(PulseForge.EditorMaterialProject PROPERTIES TIMEOUT 120)
 		add_test(NAME PulseForge.EditorMcpSceneTools COMMAND PulseForgeEditorTests --mcp-scene-tools)
-		set_tests_properties(PulseForge.EditorMcpSceneTools PROPERTIES TIMEOUT 120)
+		set_tests_properties(PulseForge.EditorMcpSceneTools PROPERTIES TIMEOUT 300)
 		add_executable(PulseForgeEditorWorkspacePresentationTests
 			Tests/EditorWorkspacePresentationTestMain.cpp
 			Tests/EditorWorkspacePresentationTests.cpp

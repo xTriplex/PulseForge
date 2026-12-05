@@ -14,6 +14,7 @@
 #include "Editor/EditorProjectOpening.h"
 #include "Editor/EditorStyle.h"
 #include "Input/GameplayInput.h"
+#include "Input/GameplayInputStore.h"
 #include "Runtime/SceneRuntime.h"
 #include "Scene/Components/PointLightComponent.h"
 #include "Scene/Components/ScriptComponent.h"
@@ -27,6 +28,7 @@
 #include <fstream>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <iterator>
 #include <memory>
@@ -51,6 +53,30 @@
 namespace
 {
 	using Json = nlohmann::json;
+	[[nodiscard]] std::filesystem::path MakeFilesystemLongPathCompatible(std::filesystem::path Path)
+	{
+#if defined(_WIN32)
+		if (Path.native().starts_with(L"\\\\?\\")) return Path;
+		std::error_code AbsoluteError;
+		const std::filesystem::path Absolute = std::filesystem::absolute(Path, AbsoluteError);
+		if (AbsoluteError) return Path;
+		std::wstring ExtendedPath;
+		if (Absolute.native().starts_with(L"\\\\"))
+		{
+			ExtendedPath = L"\\\\?\\UNC\\";
+			ExtendedPath.append(Absolute.native().begin() + 2, Absolute.native().end());
+		}
+		else
+		{
+			ExtendedPath = L"\\\\?\\";
+			ExtendedPath += Absolute.native();
+		}
+		return std::filesystem::path(std::move(ExtendedPath));
+#else
+		return Path;
+#endif
+	}
+
 	struct McpRuntimeUIAsset final
 	{
 		PulseForge::AssetID Asset;
@@ -190,6 +216,10 @@ namespace
 		bool CreateProjectRequested = false;
 		std::string CreateProjectPath;
 		std::string CreateProjectTemplate;
+		std::filesystem::path CreatedProjectFile;
+		std::optional<UUID> CreatedProjectID;
+		std::optional<AssetID> CreatedProjectSceneID;
+		size_t CreatedProjectEntityCount = 0;
 		EditorMcpSceneToolContext Context{
 			.Project = &ProjectValue,
 			.Scene = SceneValue.get(),
@@ -216,6 +246,23 @@ namespace
 				CreateProjectRequested = true;
 				CreateProjectPath = RelativeProjectFile;
 				CreateProjectTemplate = Template;
+				const auto ProjectTemplate = Template == "starter3D"
+					? EditorProjectCreationTemplate::Starter3D : EditorProjectCreationTemplate::Empty;
+				auto PreparedProject = PrepareEditorProjectCreation(ProjectValue.GetRootPath() /
+					std::filesystem::u8path(RelativeProjectFile.begin(), RelativeProjectFile.end()), ProjectTemplate);
+				if (!PreparedProject) return std::unexpected(PreparedProject.error().Message);
+				if (!PreparedProject->StartupScene || !PreparedProject->StartupSceneAsset)
+					return std::unexpected("The project creation service returned no startup scene.");
+				if (auto CommitError = CommitPreparedProjectSettings(*PreparedProject))
+					return std::unexpected(*CommitError);
+				auto SceneSaved = SceneAssetService::Save(*PreparedProject->StartupSceneAsset,
+					PreparedProject->Project.GetRootPath(), PreparedProject->Project.GetAssetRegistry(),
+					*PreparedProject->StartupScene);
+				if (!SceneSaved) return std::unexpected(SceneSaved.error().Message);
+				CreatedProjectFile = PreparedProject->Project.GetFilePath();
+				CreatedProjectID = PreparedProject->Project.GetDescription().ID;
+				CreatedProjectSceneID = *PreparedProject->StartupSceneAsset;
+				CreatedProjectEntityCount = PreparedProject->StartupScene->GetEntityCount();
 				return {};
 			},
 			.RecordPrefabPropertyOverride = [&](const Entity& Target, std::string_view ComponentId,
@@ -304,6 +351,20 @@ namespace
 		PF_CHECK(Tests, CreateProjectResponse["result"]["isError"] == false &&
 			CreateProjectResponse["result"]["structuredContent"]["created"] == true && CreateProjectRequested &&
 			CreateProjectPath == "AgentGame/AgentGame.pfproj" && CreateProjectTemplate == "starter3D");
+		PF_CHECK(Tests, CreatedProjectID.has_value() && CreatedProjectSceneID.has_value() &&
+			CreatedProjectFile.filename() == "AgentGame.pfproj" && CreatedProjectEntityCount == 4 &&
+			std::filesystem::is_regular_file(CreatedProjectFile));
+		auto ReopenedCreatedProject = Project::Open(CreatedProjectFile);
+		PF_CHECK(Tests, ReopenedCreatedProject.has_value());
+		if (ReopenedCreatedProject && CreatedProjectID && CreatedProjectSceneID)
+		{
+			PF_CHECK(Tests, ReopenedCreatedProject->GetDescription().ID == *CreatedProjectID &&
+				ReopenedCreatedProject->GetDescription().StartScene == CreatedProjectSceneID);
+			auto ReopenedCreatedScene = std::make_unique<Scene>();
+			auto LoadedCreatedScene = SceneAssetService::Load(*CreatedProjectSceneID,
+				ReopenedCreatedProject->GetRootPath(), ReopenedCreatedProject->GetAssetRegistry(), *ReopenedCreatedScene);
+			PF_CHECK(Tests, LoadedCreatedScene.has_value() && ReopenedCreatedScene->GetEntityCount() == 4);
+		}
 		Json InvalidCreateTemplateArguments = CreateProjectArguments;
 		InvalidCreateTemplateArguments["template"] = "custom";
 		const Json InvalidCreateTemplateResponse = Call(35, "project.create", InvalidCreateTemplateArguments);
@@ -816,7 +877,7 @@ namespace
 		}
 	};
 
-	[[nodiscard]] std::optional<McpChildProject> MakeMcpChildProject()
+	[[nodiscard]] std::optional<McpChildProject> MakeMcpChildProject(bool SignalRelayProject)
 	{
 		using namespace PulseForge;
 		using namespace PulseForgeEditor;
@@ -829,6 +890,26 @@ namespace
 		// its temporary directory through /var, so keep this disposable fixture on its resolved path.
 		const auto TempRoot = std::filesystem::canonical(SystemTempRoot, Error);
 		if (Error) return std::nullopt;
+		if (SignalRelayProject)
+		{
+#if defined(PF_SIGNAL_RELAY_TEST_PROJECT)
+			const std::filesystem::path SourceProjectFile(PF_SIGNAL_RELAY_TEST_PROJECT);
+			const std::filesystem::path FixtureRoot = TempRoot / ("PulseForge MCP Signal Relay " + Identifier->ToString());
+			std::filesystem::copy(SourceProjectFile.parent_path(), FixtureRoot,
+				std::filesystem::copy_options::recursive, Error);
+			if (Error) return std::nullopt;
+			auto ProjectValue = Project::Open(FixtureRoot / SourceProjectFile.filename());
+			if (!ProjectValue || !ProjectValue->GetDescription().StartScene) return std::nullopt;
+			const AssetID SceneAsset = *ProjectValue->GetDescription().StartScene;
+			auto SceneValue = std::make_unique<Scene>();
+			if (!SceneAssetService::Load(SceneAsset, ProjectValue->GetRootPath(),
+					ProjectValue->GetAssetRegistry(), *SceneValue))
+				return std::nullopt;
+			return McpChildProject(std::move(*ProjectValue), std::move(SceneValue), SceneAsset, FixtureRoot);
+#else
+			return std::nullopt;
+#endif
+		}
 		const auto ProjectFile = TempRoot / ("PulseForge MCP stdio " + Identifier->ToString()) / "Project.pfproj";
 		auto Prepared = PrepareEditorProjectCreation(ProjectFile);
 		if (!Prepared || !Prepared->StartupScene || !Prepared->StartupSceneAsset) return std::nullopt;
@@ -840,12 +921,12 @@ namespace
 		return std::optional<McpChildProject>(std::move(Result));
 	}
 
-	[[nodiscard]] int RunMcpStdioTestChild(std::string_view ImportSourcePathText)
+	[[nodiscard]] int RunMcpStdioTestChild(std::string_view ImportSourcePathText, bool SignalRelayProject)
 	{
 		using namespace PulseForge;
 		using namespace PulseForgeEditor;
 		PulseForge::Log::Init(true);
-		auto Fixture = MakeMcpChildProject();
+		auto Fixture = MakeMcpChildProject(SignalRelayProject);
 		if (!Fixture) return 20;
 		const std::filesystem::path ExportUserData = Fixture->Root.parent_path() /
 			(Fixture->Root.filename().string() + " User Data");
@@ -886,6 +967,12 @@ namespace
 		if (!PlayScriptMetadata || !Fixture->ProjectValue.GetAssetRegistry().Rebuild(Fixture->ProjectValue.GetRootPath())) return 28;
 		GameplayInputService GameplayInput;
 		GameplayActionMap PlayActionMap;
+		if (SignalRelayProject)
+		{
+			auto LoadedActionMap = LoadProjectGameplayActionMap(Fixture->ProjectValue.GetRootPath());
+			if (!LoadedActionMap) return 29;
+			PlayActionMap = std::move(*LoadedActionMap);
+		}
 		GameplayActionDefinition StepAction;
 		StepAction.Id = "mcp.step";
 		StepAction.Type = ActionValueType::Digital;
@@ -900,7 +987,7 @@ namespace
 		MoveAction.Bindings.push_back(ActionBinding{ .Id = "right", .Kind = ActionBindingKind::Button,
 			.Primary = { InputDevice::Keyboard, static_cast<uint16_t>(InputKey::D) }, .ScaleX = 1.0f });
 		PlayActionMap.Actions.push_back(std::move(MoveAction));
-		if (!GameplayInput.SetActionMap(std::move(PlayActionMap))) return 29;
+		if (!GameplayInput.SetActionMap(PlayActionMap)) return 29;
 		InputRoutingState PlayInputRouting;
 		PlayInputRouting.FocusedWindow = 99;
 		PlayInputRouting.Contexts[0] = { .Context = InputContext::Gameplay,
@@ -956,7 +1043,6 @@ namespace
 		std::unique_ptr<AudioSession> PlayAudioSession;
 		std::unique_ptr<Scene> PlayScene;
 		std::unique_ptr<SceneRuntime> PlayRuntime;
-		std::optional<UUID> PlayActorID;
 		EditorBuildProfileController BuildProfiles;
 		EditorMcpWorkflowToolContext WorkflowContext;
 		WorkflowContext.BuildProfiles = &BuildProfiles;
@@ -977,6 +1063,8 @@ namespace
 		WorkflowContext.StartPlay = [&]() -> std::expected<void, std::string>
 		{
 			if (PlayRuntime) return std::unexpected("Play is already running in the MCP fixture.");
+			if (auto Applied = GameplayInput.SetActionMap(PlayActionMap); !Applied)
+				return std::unexpected(Applied.error().Message);
 			AudioSessionDesc AudioDescription;
 			AudioDescription.Engine.OutputBackend = AudioOutputBackend::Null;
 			AudioDescription.UserDataDirectory = Fixture->Root / "user-data";
@@ -995,13 +1083,15 @@ namespace
 			if (AuthoredActor == Entities.end())
 				return std::unexpected("The saved scene does not contain the entity authored through MCP.");
 			const UUID ActorIdentifier = AuthoredActor->GetUUID();
-			PlayActorID = ActorIdentifier;
 			if (auto Attached = AuthoredActor->SetScript(ScriptComponent{ PlayScriptMetadata->ID }); !Attached)
 				return std::unexpected(Attached.error().Message);
 			SceneRuntimeServices RuntimeServices{ .GameplayInput = &GameplayInput, .AudioSessionState = Audio->get() };
 			auto CandidateRuntime = std::make_unique<SceneRuntime>(Fixture->ProjectValue, SceneRuntimeDesc{}, RuntimeServices);
 			if (auto Started = CandidateRuntime->Start(*CandidateScene); !Started)
 				return std::unexpected(Started.error().Message);
+			GameplayInput.PublishFrame(PlayInputRouting);
+			if (auto Advanced = CandidateRuntime->Advance(*CandidateScene, Timestep(1.0 / 60.0)); !Advanced)
+				return std::unexpected(Advanced.error().Message);
 			PlayAudioSession = std::move(*Audio);
 			PlayScene = std::move(CandidateScene);
 			PlayRuntime = std::move(CandidateRuntime);
@@ -1012,7 +1102,6 @@ namespace
 			if (PlayRuntime) PlayRuntime->Stop();
 			PlayRuntime.reset();
 			PlayScene.reset();
-			PlayActorID.reset();
 			PlayAudioSession.reset();
 			GameplayInput.Reset();
 		};
@@ -1025,10 +1114,11 @@ namespace
 				Result["entityCount"] = Entities.size();
 				if (!EntityID.empty())
 				{
-					if (!PlayActorID || EntityID != PlayActorID->ToString())
-						return std::unexpected("The requested runtime entity is not present in the MCP Play fixture.");
-					auto Entity = PlayScene->FindEntity(*PlayActorID);
-					if (!Entity) return std::unexpected("The authored MCP runtime entity is unavailable.");
+					auto RequestedEntityID = UUID::Parse(EntityID);
+					if (!RequestedEntityID)
+						return std::unexpected("The requested runtime entity ID is invalid.");
+					auto Entity = PlayScene->FindEntity(*RequestedEntityID);
+					if (!Entity) return std::unexpected("The requested runtime entity is unavailable.");
 					auto Tag = Entity->GetTag();
 					auto Transform = Entity->GetTransform();
 					if (!Tag || !Transform) return std::unexpected("MCP Play fixture entity state is unavailable.");
@@ -1038,6 +1128,16 @@ namespace
 						{ "scale", { Transform->Scale.x, Transform->Scale.y, Transform->Scale.z } } };
 				}
 				Result["scriptDiagnostics"] = PlayRuntime->GetScriptDiagnostics().size();
+				std::string RuntimeUIText;
+				for (const RuntimeUIDrawCommand& Command : PlayRuntime->GetRuntimeUIDrawCommands())
+				{
+					if (!Command.Text.empty())
+					{
+						if (!RuntimeUIText.empty()) RuntimeUIText += "\n";
+						RuntimeUIText += Command.Text;
+					}
+				}
+				Result["runtimeUiText"] = RuntimeUIText;
 			}
 			return Result.dump();
 		};
@@ -1085,7 +1185,7 @@ namespace
 		return 0;
 	}
 
-	void TestMcpStdioClientUsesRegisteredTransport(TestRunner& Tests)
+	void TestMcpStdioClientUsesRegisteredTransport(TestRunner& Tests, bool SignalRelayProject)
 	{
 		const auto Executable = PulseForge::Platform::GetExecutablePath();
 		PF_CHECK(Tests, Executable.has_value());
@@ -1131,6 +1231,7 @@ namespace
 		const std::wstring ImportSourcePathWide = ImportSourcePath.native();
 		std::wstring Command = L"\"" + Executable->native() + L"\" --mcp-test-stdio-child \"" +
 			ImportSourcePathWide + L"\"";
+		if (SignalRelayProject) Command += L" --signal-relay";
 		std::vector<wchar_t> MutableCommand(Command.begin(), Command.end());
 		MutableCommand.push_back(L'\0');
 		const BOOL Spawned = CreateProcessW(Executable->c_str(), MutableCommand.data(), nullptr, nullptr, TRUE,
@@ -1193,6 +1294,10 @@ namespace
 			(void)dup2(ChildInput[0], STDIN_FILENO);
 			(void)dup2(ChildOutput[1], STDOUT_FILENO);
 			close(ChildInput[0]); close(ChildInput[1]); close(ChildOutput[0]); close(ChildOutput[1]);
+		if (SignalRelayProject)
+			execl(Executable->c_str(), Executable->c_str(), "--mcp-test-stdio-child",
+				ImportSourcePathText.c_str(), "--signal-relay", static_cast<char*>(nullptr));
+		else
 			execl(Executable->c_str(), Executable->c_str(), "--mcp-test-stdio-child",
 				ImportSourcePathText.c_str(), static_cast<char*>(nullptr));
 			::_exit(127);
@@ -1444,6 +1549,68 @@ namespace
 		auto PlayAfterStop = Exchange({ { "jsonrpc", "2.0" }, { "id", 20 }, { "method", "tools/call" },
 			{ "params", PlainParams({ { "name", "play.inspect" }, { "arguments", Json::object() } }) } });
 		PF_CHECK(Tests, PlayAfterStop && (*PlayAfterStop)["result"]["structuredContent"]["running"] == false);
+		if (SignalRelayProject)
+		{
+			auto RelayStart = Exchange({ { "jsonrpc", "2.0" }, { "id", 34 }, { "method", "tools/call" },
+				{ "params", PlainParams({ { "name", "play.start" }, { "arguments", Json::object() } }) } });
+			PF_CHECK(Tests, RelayStart && (*RelayStart)["result"]["isError"] == false &&
+				(*RelayStart)["result"]["structuredContent"]["running"] == true);
+			if (!RelayStart || (*RelayStart)["result"]["isError"] != false) return;
+			auto InspectRelay = [&](int ID)
+			{
+				return Exchange({ { "jsonrpc", "2.0" }, { "id", ID }, { "method", "tools/call" },
+					{ "params", PlainParams({ { "name", "play.inspect" }, { "arguments", Json::object() } }) } });
+			};
+			auto RelayState = InspectRelay(35);
+			const auto HudContains = [](const std::optional<Json>& State, std::string_view Text)
+			{
+				if (!State || !State->contains("result") || !(*State)["result"].contains("structuredContent")) return false;
+				const Json& Content = (*State)["result"]["structuredContent"];
+				return Content.contains("runtimeUiText") && Content["runtimeUiText"].is_string() &&
+					Content["runtimeUiText"].get<std::string>().find(Text) != std::string::npos;
+			};
+			PF_CHECK(Tests, HudContains(RelayState, "POWER MODULES  0 / 2    SCORE 000"));
+			const auto SendRelayAction = [&](int ID, std::string_view ActionID,
+				std::string_view BindingID, uint32_t Frames)
+			{
+				return Exchange({ { "jsonrpc", "2.0" }, { "id", ID }, { "method", "tools/call" },
+					{ "params", PlainParams({ { "name", "play.send_action" }, { "arguments", {
+						{ "actionId", ActionID }, { "bindingId", BindingID }, { "frames", Frames } } } }) } });
+			};
+			auto FirstObjective = SendRelayAction(36, "relay.interact", "relay.interact.space", 1);
+			PF_CHECK(Tests, FirstObjective && (*FirstObjective)["result"]["isError"] == false);
+			RelayState = InspectRelay(37);
+			PF_CHECK(Tests, HudContains(RelayState, "POWER MODULES  1 / 2    SCORE 050"));
+			auto MoveRight = SendRelayAction(38, "relay.move", "relay.move.d", 75);
+			PF_CHECK(Tests, MoveRight && (*MoveRight)["result"]["isError"] == false);
+			auto RelayPlayer = Exchange({ { "jsonrpc", "2.0" }, { "id", 39 }, { "method", "tools/call" },
+				{ "params", PlainParams({ { "name", "play.inspect" }, { "arguments", {
+					{ "entityId", "a7110000-0000-4000-8000-000000000013" } } } }) } });
+			if (RelayPlayer) PF_INFO("MCP Signal Relay player after move: {}", RelayPlayer->dump());
+			PF_CHECK(Tests, RelayPlayer && (*RelayPlayer)["result"]["isError"] == false &&
+				(*RelayPlayer)["result"]["structuredContent"]["entity"]["translation"].is_array() &&
+				(*RelayPlayer)["result"]["structuredContent"]["entity"]["translation"].size() == 3 &&
+				(*RelayPlayer)["result"]["structuredContent"]["entity"]["translation"][0].is_number() &&
+				std::abs((*RelayPlayer)["result"]["structuredContent"]["entity"]["translation"][0].get<double>() - 2.0) < 0.01);
+			auto SecondObjective = SendRelayAction(40, "relay.interact", "relay.interact.space", 1);
+			PF_CHECK(Tests, SecondObjective && (*SecondObjective)["result"]["isError"] == false);
+			RelayState = InspectRelay(41);
+			PF_CHECK(Tests, HudContains(RelayState, "POWER MODULES  2 / 2    SCORE 100"));
+			auto MoveToRelay = SendRelayAction(42, "relay.move", "relay.move.w", 30);
+			PF_CHECK(Tests, MoveToRelay && (*MoveToRelay)["result"]["isError"] == false);
+			auto CompleteRound = SendRelayAction(43, "relay.interact", "relay.interact.space", 1);
+			PF_CHECK(Tests, CompleteRound && (*CompleteRound)["result"]["isError"] == false);
+			RelayState = InspectRelay(44);
+			PF_CHECK(Tests, HudContains(RelayState, "SIGNAL RESTORED  -  FINAL SCORE 200  -  PRESS R"));
+			auto RetryRound = SendRelayAction(45, "relay.retry", "relay.retry.r", 1);
+			PF_CHECK(Tests, RetryRound && (*RetryRound)["result"]["isError"] == false);
+			RelayState = InspectRelay(46);
+			PF_CHECK(Tests, HudContains(RelayState, "POWER MODULES  0 / 2    SCORE 000"));
+			auto StopRelay = Exchange({ { "jsonrpc", "2.0" }, { "id", 47 }, { "method", "tools/call" },
+				{ "params", PlainParams({ { "name", "play.stop" }, { "arguments", Json::object() } }) } });
+			PF_CHECK(Tests, StopRelay && (*StopRelay)["result"]["isError"] == false &&
+				(*StopRelay)["result"]["structuredContent"]["running"] == false);
+		}
 		auto OpenUI = Exchange({ { "jsonrpc", "2.0" }, { "id", 8 }, { "method", "tools/call" },
 			{ "params", PlainParams({ { "name", "ui.open" }, { "arguments", { { "assetId", UIAssetID } } } }) } });
 		PF_CHECK(Tests, OpenUI && (*OpenUI)["result"]["isError"] == false);
@@ -1514,7 +1681,9 @@ namespace
 			{ "params", PlainParams({ { "name", "build.profile.configure" }, { "arguments", {
 				{ "displayName", "MCP stdio workflow" }, { "targetPlatform", TargetPlatform },
 				{ "architecture", Architecture }, { "configuration", Configuration },
-				{ "startupSceneId", ProjectInfo["startupSceneId"] }, { "dynamicRootIds", Json::array() },
+				{ "startupSceneId", ProjectInfo["startupSceneId"] },
+				{ "dynamicRootIds", SignalRelayProject
+					? Json::array({ "a7100000-0000-4000-8000-000000000021" }) : Json::array() },
 				{ "defaultOutputPath", "Build/Exports/MCP stdio workflow" } } } }) } });
 		PF_CHECK(Tests, ConfigureBuildProfile && (*ConfigureBuildProfile)["result"]["isError"] == false);
 		if (!ConfigureBuildProfile || (*ConfigureBuildProfile)["result"]["isError"] != false) return;
@@ -1567,9 +1736,19 @@ namespace
 			const std::filesystem::path PublishedOutput = std::filesystem::u8path(
 				ExportState["publishedOutput"].get<std::string>());
 			const std::filesystem::path Entrypoint = PublishedOutput / std::filesystem::u8path(TemplateDescriptor->Entrypoint);
-			std::error_code ExportFileError;
-			PF_CHECK(Tests, std::filesystem::is_regular_file(Entrypoint, ExportFileError) &&
-				!ExportFileError && std::filesystem::file_size(Entrypoint, ExportFileError) > 0 && !ExportFileError);
+			const std::filesystem::path EntrypointForIo = MakeFilesystemLongPathCompatible(Entrypoint);
+			std::error_code EntrypointStatusError;
+			const bool EntrypointIsRegularFile = std::filesystem::is_regular_file(EntrypointForIo, EntrypointStatusError);
+			std::error_code EntrypointSizeError;
+			const uintmax_t EntrypointSize = EntrypointIsRegularFile && !EntrypointStatusError
+				? std::filesystem::file_size(EntrypointForIo, EntrypointSizeError) : 0;
+			const bool EntrypointIsUsable = EntrypointIsRegularFile && !EntrypointStatusError &&
+				EntrypointSize > 0 && !EntrypointSizeError;
+			if (!EntrypointIsUsable)
+				PF_INFO("MCP export entrypoint check failed: output={}, entrypoint={}, regular={}, size={}, statusError={}, sizeError={}",
+					PublishedOutput.generic_string(), Entrypoint.generic_string(), EntrypointIsRegularFile, EntrypointSize,
+					EntrypointStatusError.message(), EntrypointSizeError.message());
+			PF_CHECK(Tests, EntrypointIsUsable);
 		}
 	}
 }
@@ -1578,10 +1757,11 @@ void RunEditorMcpSceneToolsTests(TestRunner& Tests)
 {
 	TestMcpClientUsesAuthoritativeSceneHistory(Tests);
 	TestMcpWorkflowDelegatesToEditorOwners(Tests);
-	TestMcpStdioClientUsesRegisteredTransport(Tests);
+	TestMcpStdioClientUsesRegisteredTransport(Tests, false);
+	TestMcpStdioClientUsesRegisteredTransport(Tests, true);
 }
 
-int RunEditorMcpStdioTestChild(const char* ImportSourcePath)
+int RunEditorMcpStdioTestChild(const char* ImportSourcePath, bool SignalRelayProject)
 {
-	return ImportSourcePath ? RunMcpStdioTestChild(ImportSourcePath) : 30;
+	return ImportSourcePath ? RunMcpStdioTestChild(ImportSourcePath, SignalRelayProject) : 30;
 }
