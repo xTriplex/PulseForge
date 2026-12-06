@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export and exercise RuntimeUI or the G29 reference game through a relocated cooked Player."""
+"""Export or relocate an already published package and exercise its cooked Player."""
 
 from __future__ import annotations
 
@@ -101,12 +101,37 @@ def run(command: list[str], cwd: Path, timeout: int, log: Path | None = None,
 def digest_tree(root: Path) -> dict[str, str]:
     result: dict[str, str] = {}
     for path in sorted(root.rglob("*")):
-        if path.is_symlink():
+        is_junction = getattr(path, "is_junction", None)
+        if path.is_symlink() or (is_junction is not None and is_junction()):
             raise RuntimeError(f"refusing linked package entry: {path}")
         if path.is_file():
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             result[path.relative_to(root).as_posix()] = digest
     return result
+
+
+def copy_verified_package(source: Path, destination: Path) -> dict[str, str]:
+    is_junction = getattr(source, "is_junction", None)
+    if source.is_symlink() or (is_junction is not None and is_junction()):
+        raise RuntimeError(f"refusing linked package root: {source}")
+    source = source.resolve(strict=True)
+    if not source.is_dir():
+        raise RuntimeError(f"existing package is not a directory: {source}")
+    if destination.exists():
+        raise RuntimeError(f"refusing to overwrite existing package staging path: {destination}")
+    expected = digest_tree(source)
+    if not expected:
+        raise RuntimeError(f"existing package is empty: {source}")
+    try:
+        shutil.copytree(source, destination, symlinks=False)
+        copied = digest_tree(destination)
+        if copied != expected:
+            raise RuntimeError("existing package copy did not preserve the exported file set and content")
+    except Exception:
+        if destination.exists():
+            shutil.rmtree(destination)
+        raise
+    return expected
 
 
 def environment_value(environment: dict[str, str], name: str) -> str | None:
@@ -338,6 +363,8 @@ def main() -> int:
     parser.add_argument("--template-root", type=Path)
     parser.add_argument("--template-descriptor", type=Path)
     parser.add_argument("--source-project", type=Path)
+    parser.add_argument("--existing-package", type=Path,
+                        help="relocate and exercise an already published package without exporting again")
     parser.add_argument("--scenario", choices=("runtime-ui", "g29", "signal-relay-offline", "pattern-relay"),
                         default="runtime-ui")
     parser.add_argument("--configuration", choices=("Debug", "Release"), default="Debug")
@@ -385,15 +412,35 @@ def main() -> int:
             resolved = resolve_exported_executable(package, "darwin", "PulseForgeCookedGame.app")
             if resolved != executable:
                 raise RuntimeError(f"macOS package did not resolve Info.plist executable name: {resolved}")
+        with tempfile.TemporaryDirectory(prefix="pf-existing-package-self-test-") as temporary:
+            root = Path(temporary)
+            source = root / "source package"
+            source.mkdir()
+            (source / "player.bin").write_bytes(b"verified MCP package")
+            (source / "content").mkdir()
+            (source / "content" / "catalog.json").write_text("{}\n", encoding="utf-8")
+            copied = copy_verified_package(source, root / "copied package")
+            if copied != digest_tree(source) or copied != digest_tree(root / "copied package"):
+                raise RuntimeError("existing package self-test did not preserve its identity")
         print("G29_PACKAGE_HARNESS_SELF_TEST=PASS; Windows, Linux, macOS and unsupported host mapping")
+        print("EXISTING_PACKAGE_COPY_SELF_TEST=PASS; copied file set and SHA-256 identities match")
         return 0
 
-    if not all((args.export, args.template_root, args.template_descriptor, args.source_project)):
+    if args.existing_package:
+        if any((args.export, args.template_root, args.template_descriptor, args.source_project)):
+            parser.error("--existing-package cannot be combined with export, template, or source-project inputs")
+        if args.default_output:
+            parser.error("--default-output requires a new export")
+        if not args.existing_package.is_dir():
+            parser.error("--existing-package must name an existing package directory")
+    elif not all((args.export, args.template_root, args.template_descriptor, args.source_project)):
         parser.error("--export, --template-root, --template-descriptor, and --source-project are required")
     if args.default_output and (os.name != "nt" or args.scenario != "g29"):
         parser.error("--default-output is the Windows G29 export regression")
 
-    for path in (args.export, args.template_root, args.template_descriptor, args.source_project):
+    required_inputs = ([args.existing_package] if args.existing_package else
+                       [args.export, args.template_root, args.template_descriptor, args.source_project])
+    for path in required_inputs:
         if not path.exists():
             raise RuntimeError(f"required exported package input is missing: {path}")
 
@@ -401,98 +448,108 @@ def main() -> int:
     temporary_parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="PulseForge G18 Runtime UI Package ", dir=temporary_parent) as name:
         root = Path(name).resolve(strict=True)
-        project_root = root / "Source Project Ω"
-        shutil.copytree(args.source_project.resolve(strict=True).parent, project_root,
-                        ignore=shutil.ignore_patterns(".pulseforge", "Build"), symlinks=False)
-        if any(path.is_symlink() for path in project_root.rglob("*")):
-            raise RuntimeError("source sample copy contains a linked path")
-        project_file = project_root / args.source_project.name
-        project = json.loads(project_file.read_text(encoding="utf-8"))
+        project_root: Path | None = None
         is_g29 = args.scenario == "g29"
         is_signal_relay_offline = args.scenario == "signal-relay-offline"
         is_pattern_relay = args.scenario == "pattern-relay"
         prefix = ("SignalRelayOffline" if is_signal_relay_offline else
                   ("PatternRelay" if is_pattern_relay else ("G29" if is_g29 else "G18")))
         target_platform, architecture, executable_relative_path = export_target(sys.platform)
-        profile = {
-            "format": "PulseForgeBuildProfile",
-            "version": 1,
-            "profileId": ("b0210000-0000-4000-8000-0000000001f0" if is_signal_relay_offline else
-                          ("a7200000-0000-4000-8000-0000000000f0" if is_pattern_relay else
-                          ("b0290000-0000-4000-8000-0000000001f0" if is_g29 else
-                           "b0180000-0000-4000-8000-0000000001f0"))),
-            "displayName": ("Signal Relay Offline Player Package Acceptance" if is_signal_relay_offline else
-                            ("Pattern Relay Player Package Acceptance" if is_pattern_relay else
-                            ("G29 Reference Game Package Acceptance" if is_g29 else
-                             "G18 Runtime UI Package Acceptance"))),
-            "targetPlatform": target_platform,
-            "architecture": architecture,
-            "configuration": args.configuration,
-            "renderer": "Vulkan",
-            "startupScene": project["startScene"],
-            # Include each sample's runtime-loaded asset in the package's dynamic roots.
-            "dynamicRoots": (["a7100000-0000-4000-8000-000000000021"] if is_signal_relay_offline else
-                             ([] if is_pattern_relay else ["b0180000-0000-4000-8000-000000000011"])),
-            "defaultOutputPath": ("Build/Exports/SignalRelayOfflineAcceptance" if is_signal_relay_offline else
-                                  ("Build/Exports/PatternRelayAcceptance" if is_pattern_relay else
-                                   ("Build/Exports/G29Acceptance" if is_g29 else "Build/Exports/G18Acceptance"))),
-            "window": {"width": 960, "height": 540},
-        }
-        profile_path = root / f"{prefix} Acceptance.pfbuildprofile"
-        profile_path.write_text(json.dumps(profile, indent=2) + "\n", encoding="utf-8")
         unrelated_cwd = root / "Unrelated Working Directory Ω"
         unrelated_cwd.mkdir()
-        export_command = [
-            str(args.export.resolve()), "--profile", str(profile_path), "--project", str(project_file),
-            "--template-root", str(args.template_root.resolve()), "--template-descriptor",
-            str(args.template_descriptor.resolve()),
-        ]
-        export_environment = os.environ.copy()
-        if args.default_output:
-            user_data_root = root / "User Data Ω"
-            user_data_root.mkdir()
-            export_environment["PULSEFORGE_USER_DATA_DIR"] = str(user_data_root)
-            staging_package = (user_data_root / "PulseForge" / "Exports" / project["projectId"] /
-                               profile["profileId"] / profile["defaultOutputPath"])
-            print(f"G29_DEFAULT_OUTPUT_PATH_CHARS={len(str(staging_package))}; "
-                  f"user_data={user_data_root}; output_override=absent")
+        if args.existing_package:
+            staging_package = root / "MCP Published Package"
+            existing_package_digest = copy_verified_package(args.existing_package, staging_package)
+            print(f"MCP_PUBLISHED_PACKAGE_COPY=PASS; files={len(existing_package_digest)}; "
+                  f"source={args.existing_package.resolve()}; destination={staging_package}")
         else:
-            staging_package = root / "Export Staging"
-            export_command.extend(["--output", str(staging_package)])
-        export_output = run(export_command, unrelated_cwd, args.timeout_seconds, environment=export_environment)
-        print(export_output)
-        if not staging_package.is_dir():
-            raise RuntimeError("export command returned success without producing a package")
-        if args.default_output:
-            if not (staging_package / ".pf-export-inventory.json").is_file():
-                raise RuntimeError("default-output export did not publish its package inventory")
-            if (staging_package / ".pf-cook").exists() or any(staging_package.rglob(".pf-cook-lock")):
-                raise RuntimeError("default-output export retained owned cook staging or its lock")
-            for pattern in (".pf-export-candidate-*", ".pf-export-backup-*"):
-                if list(staging_package.parent.glob(pattern)):
-                    raise RuntimeError(f"default-output export retained owned transaction paths: {pattern}")
-            journal = staging_package.parent / f".{staging_package.name}.pf-export-recovery.json"
-            if journal.exists():
-                raise RuntimeError("default-output export retained its completed recovery journal")
-            lock_path = staging_package.parent / f".{staging_package.name}.pf-export-lock"
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
-                                             ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
-            kernel32.CreateFileW.restype = ctypes.c_void_p
-            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-            lock_handle = kernel32.CreateFileW(str(lock_path), 0xC0000000, 0, None, 3, 0x80, None)
-            if lock_handle == ctypes.c_void_p(-1).value:
-                raise RuntimeError(f"default-output export did not release the exclusive export lock: "
-                                   f"Win32 error {ctypes.get_last_error()}")
-            kernel32.CloseHandle(lock_handle)
-            print("G29_DEFAULT_OUTPUT_LONG_PATH=PASS; cook staging removed; export lock released")
+            project_root = root / "Source Project Ω"
+            shutil.copytree(args.source_project.resolve(strict=True).parent, project_root,
+                            ignore=shutil.ignore_patterns(".pulseforge", "Build"), symlinks=False)
+            if any(path.is_symlink() for path in project_root.rglob("*")):
+                raise RuntimeError("source sample copy contains a linked path")
+            project_file = project_root / args.source_project.name
+            project = json.loads(project_file.read_text(encoding="utf-8"))
+            profile = {
+                "format": "PulseForgeBuildProfile",
+                "version": 1,
+                "profileId": ("b0210000-0000-4000-8000-0000000001f0" if is_signal_relay_offline else
+                              ("a7200000-0000-4000-8000-0000000000f0" if is_pattern_relay else
+                              ("b0290000-0000-4000-8000-0000000001f0" if is_g29 else
+                               "b0180000-0000-4000-8000-0000000001f0"))),
+                "displayName": ("Signal Relay Offline Player Package Acceptance" if is_signal_relay_offline else
+                                ("Pattern Relay Player Package Acceptance" if is_pattern_relay else
+                                ("G29 Reference Game Package Acceptance" if is_g29 else
+                                 "G18 Runtime UI Package Acceptance"))),
+                "targetPlatform": target_platform,
+                "architecture": architecture,
+                "configuration": args.configuration,
+                "renderer": "Vulkan",
+                "startupScene": project["startScene"],
+                "dynamicRoots": (["a7100000-0000-4000-8000-000000000021"] if is_signal_relay_offline else
+                                 ([] if is_pattern_relay else ["b0180000-0000-4000-8000-000000000011"])),
+                "defaultOutputPath": ("Build/Exports/SignalRelayOfflineAcceptance" if is_signal_relay_offline else
+                                      ("Build/Exports/PatternRelayAcceptance" if is_pattern_relay else
+                                       ("Build/Exports/G29Acceptance" if is_g29 else "Build/Exports/G18Acceptance"))),
+                "window": {"width": 960, "height": 540},
+            }
+            profile_path = root / f"{prefix} Acceptance.pfbuildprofile"
+            profile_path.write_text(json.dumps(profile, indent=2) + "\n", encoding="utf-8")
+            export_command = [
+                str(args.export.resolve()), "--profile", str(profile_path), "--project", str(project_file),
+                "--template-root", str(args.template_root.resolve()), "--template-descriptor",
+                str(args.template_descriptor.resolve()),
+            ]
+            export_environment = os.environ.copy()
+            if args.default_output:
+                user_data_root = root / "User Data Ω"
+                user_data_root.mkdir()
+                export_environment["PULSEFORGE_USER_DATA_DIR"] = str(user_data_root)
+                staging_package = (user_data_root / "PulseForge" / "Exports" / project["projectId"] /
+                                   profile["profileId"] / profile["defaultOutputPath"])
+                print(f"G29_DEFAULT_OUTPUT_PATH_CHARS={len(str(staging_package))}; "
+                      f"user_data={user_data_root}; output_override=absent")
+            else:
+                staging_package = root / "Export Staging"
+                export_command.extend(["--output", str(staging_package)])
+            export_output = run(export_command, unrelated_cwd, args.timeout_seconds, environment=export_environment)
+            print(export_output)
+            if not staging_package.is_dir():
+                raise RuntimeError("export command returned success without producing a package")
+            if args.default_output:
+                if not (staging_package / ".pf-export-inventory.json").is_file():
+                    raise RuntimeError("default-output export did not publish its package inventory")
+                if (staging_package / ".pf-cook").exists() or any(staging_package.rglob(".pf-cook-lock")):
+                    raise RuntimeError("default-output export retained owned cook staging or its lock")
+                for pattern in (".pf-export-candidate-*", ".pf-export-backup-*"):
+                    if list(staging_package.parent.glob(pattern)):
+                        raise RuntimeError(f"default-output export retained owned transaction paths: {pattern}")
+                journal = staging_package.parent / f".{staging_package.name}.pf-export-recovery.json"
+                if journal.exists():
+                    raise RuntimeError("default-output export retained its completed recovery journal")
+                lock_path = staging_package.parent / f".{staging_package.name}.pf-export-lock"
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                                                 ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+                kernel32.CreateFileW.restype = ctypes.c_void_p
+                kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+                lock_handle = kernel32.CreateFileW(str(lock_path), 0xC0000000, 0, None, 3, 0x80, None)
+                if lock_handle == ctypes.c_void_p(-1).value:
+                    raise RuntimeError(f"default-output export did not release the exclusive export lock: "
+                                       f"Win32 error {ctypes.get_last_error()}")
+                kernel32.CloseHandle(lock_handle)
+                print("G29_DEFAULT_OUTPUT_LONG_PATH=PASS; cook staging removed; export lock released")
+            existing_package_digest = None
 
         package_name = "Relocated Read-only Package Ω.app" if sys.platform == "darwin" else "Relocated Read-only Package Ω"
         package = root / package_name
         staging_package.rename(package)
-        shutil.rmtree(project_root)
-        if project_root.exists():
-            raise RuntimeError("source project remained available after export")
+        if existing_package_digest is not None and digest_tree(package) != existing_package_digest:
+            raise RuntimeError("relocated MCP package no longer matches the published file set and content")
+        if project_root is not None:
+            shutil.rmtree(project_root)
+            if project_root.exists():
+                raise RuntimeError("source project remained available after export")
         executable = resolve_exported_executable(package, sys.platform, executable_relative_path)
 
         writable = root / "Isolated Writable User Data"
@@ -566,7 +623,8 @@ def main() -> int:
                 print("G29_REFERENCE_EXPORTED_PACKAGE=PASS; source removed; unrelated CWD; package write denied; "
                       "mapped Menu→Start and Space; gameplay scene; animated rig pose; exact +10 score; normal exit")
             elif is_signal_relay_offline:
-                print("SIGNAL_RELAY_OFFLINE_EXPORTED_PACKAGE=PASS; source removed; unrelated CWD; package write denied; "
+                print("SIGNAL_RELAY_OFFLINE_EXPORTED_PACKAGE=PASS; source removed or independently built MCP package; "
+                      "unrelated CWD; package write denied; "
                       "synthetic mapped D/Space/W/R gameplay; 050/100/200 round result; retry reset; normal exit")
             elif is_pattern_relay:
                 print("PATTERN_RELAY_EXPORTED_PACKAGE=PASS; source removed; unrelated CWD; package write denied; "

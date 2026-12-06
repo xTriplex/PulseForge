@@ -278,7 +278,7 @@ namespace PulseForgeEditor
 				R"({"type":"object","properties":{},"additionalProperties":false})" },
 			{ "play.stop", "Stop Play", "Stop the active Editor Play session through its owning lifecycle.",
 				R"({"type":"object","properties":{},"additionalProperties":false})" },
-			{ "play.inspect", "Inspect Play", "Read runtime state and diagnostics; optionally inspect one live entity by UUID.",
+			{ "play.inspect", "Inspect Play", "Read runtime state, visible Runtime UI text, action-pulse delivery state, and diagnostics; optionally inspect one live entity by UUID.",
 				R"({"type":"object","properties":{"entityId":{"type":"string","minLength":36,"maxLength":36}},"additionalProperties":false})" },
 			{ "play.actions.list", "List gameplay actions", "Discover the selected project's actions and bindings, including which bindings play.send_action can pulse.",
 				R"({"type":"object","properties":{"offset":{"type":"integer","minimum":0,"maximum":16384},"limit":{"type":"integer","minimum":1,"maximum":128}},"additionalProperties":false})" },

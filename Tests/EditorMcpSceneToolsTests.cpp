@@ -846,6 +846,7 @@ namespace
 		Context.BuildProfileContext.ProjectStartupScene = *SceneID;
 		Context.BuildProfileContext.CurrentSceneAsset = *SceneID;
 		bool RuntimeActive = false;
+		bool ActionPulsePending = false;
 		std::string SentAction;
 		Context.StartPlay = [&]() -> std::expected<void, std::string>
 		{
@@ -854,7 +855,8 @@ namespace
 		};
 		Context.StopPlay = [&] { RuntimeActive = false; };
 		Context.InspectPlay = [&](std::string_view) -> std::expected<std::string, std::string>
-			{ return std::string(R"({"running":true,"score":0})"); };
+			{ return Json({ { "running", true }, { "score", 0 }, { "runtimeUiText", "MCP workflow HUD" },
+				{ "actionPulsePending", ActionPulsePending } }).dump(); };
 		Context.SendAction = [&](std::string_view Action, std::string_view Binding, size_t Frames)
 			-> std::expected<std::string, std::string>
 		{
@@ -914,7 +916,12 @@ namespace
 			(*UnsupportedBinding)["bindings"][0]["pulseabilityReason"].get<std::string>().find("keyboard Button") != std::string::npos);
 		Context.GameplayActions = SavedActionMap;
 		auto Inspected = Call("play.inspect");
-		PF_CHECK(Tests, Inspected && (*Inspected)["score"] == 0);
+		PF_CHECK(Tests, Inspected && (*Inspected)["score"] == 0 &&
+			(*Inspected)["runtimeUiText"] == "MCP workflow HUD" && (*Inspected)["actionPulsePending"] == false);
+		ActionPulsePending = true;
+		auto PendingAction = Call("play.inspect");
+		PF_CHECK(Tests, PendingAction && (*PendingAction)["actionPulsePending"] == true);
+		ActionPulsePending = false;
 		auto Stopped = Call("play.stop");
 		PF_CHECK(Tests, Stopped && (*Stopped)["running"] == false && !RuntimeActive);
 		Context.RuntimeActive = false;

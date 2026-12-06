@@ -2220,10 +2220,42 @@ namespace
 					{ "message", Blueprint[Index].Message.substr(0, 512) } });
 			const auto RuntimeUICommands = m_SceneRuntime->GetRuntimeUIDrawCommands();
 			const size_t RuntimeEntityCount = m_RuntimeScene->GetEntityCount();
+			constexpr size_t MaximumMcpRuntimeUITextBytes = 4096;
+			std::string RuntimeUIText;
+			RuntimeUIText.reserve(MaximumMcpRuntimeUITextBytes);
+			bool RuntimeUITextTruncated = false;
+			for (const PulseForge::RuntimeUIDrawCommand& Command : RuntimeUICommands)
+			{
+				if (Command.Text.empty()) continue;
+				const size_t SeparatorBytes = RuntimeUIText.empty() ? 0 : 1;
+				const size_t AvailableBytes = MaximumMcpRuntimeUITextBytes - RuntimeUIText.size();
+				if (SeparatorBytes <= AvailableBytes && Command.Text.size() <= AvailableBytes - SeparatorBytes)
+				{
+					if (SeparatorBytes != 0) RuntimeUIText.push_back('\n');
+					RuntimeUIText += Command.Text;
+					continue;
+				}
+
+				RuntimeUITextTruncated = true;
+				size_t TextBytesAvailable = AvailableBytes;
+				if (SeparatorBytes != 0 && TextBytesAvailable != 0)
+				{
+					RuntimeUIText.push_back('\n');
+					--TextBytesAvailable;
+				}
+				size_t PrefixBytes = (std::min)(Command.Text.size(), TextBytesAvailable);
+				while (PrefixBytes > 0 && PrefixBytes < Command.Text.size() &&
+					(static_cast<unsigned char>(Command.Text[PrefixBytes]) & 0xc0u) == 0x80u)
+					--PrefixBytes;
+				RuntimeUIText.append(Command.Text.data(), PrefixBytes);
+				break;
+			}
 			EditorJson Result = { { "running", m_SceneRuntime->IsRunning() }, { "paused", m_SceneRuntime->IsPaused() },
 				{ "entityCount", RuntimeEntityCount },
 				{ "inputFrame", GameplayInput.GetSnapshot().Frame },
+				{ "actionPulsePending", m_McpActionPulse.has_value() },
 				{ "actions", std::move(Actions) }, { "runtimeUiCommandCount", RuntimeUICommands.size() },
+				{ "runtimeUiText", std::move(RuntimeUIText) }, { "runtimeUiTextTruncated", RuntimeUITextTruncated },
 				{ "scriptDiagnosticCount", Script.size() }, { "scriptDiagnostics", std::move(ScriptDiagnostics) },
 				{ "blueprintDiagnosticCount", Blueprint.size() }, { "blueprintDiagnostics", std::move(BlueprintDiagnostics) } };
 			if (!EntityID.empty())

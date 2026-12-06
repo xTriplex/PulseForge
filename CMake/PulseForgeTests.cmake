@@ -462,7 +462,8 @@ if(BUILD_TESTING)
 				"${CMAKE_CURRENT_BINARY_DIR}/Mcp Private Proxy Test")
 			set_tests_properties(PulseForge.EditorMcpPrivateProxy PROPERTIES TIMEOUT 30)
 			find_program(PULSEFORGE_PRIVATE_MCP_POWERSHELL NAMES pwsh.exe powershell.exe)
-			if(PULSEFORGE_PRIVATE_MCP_POWERSHELL)
+			find_package(Python3 COMPONENTS Interpreter QUIET)
+			if(PULSEFORGE_PRIVATE_MCP_POWERSHELL AND Python3_Interpreter_FOUND)
 				add_test(NAME PulseForge.EditorMcpPrivateWorkflow COMMAND "${PULSEFORGE_PRIVATE_MCP_POWERSHELL}"
 					-NoProfile -ExecutionPolicy Bypass -File
 					"${CMAKE_CURRENT_SOURCE_DIR}/Tests/Platform/EditorMcpPrivateWorkflowAcceptance.ps1"
@@ -471,8 +472,11 @@ if(BUILD_TESTING)
 					"${CMAKE_CURRENT_SOURCE_DIR}/Samples/VisualValidation/EditorWorkflow/EditorWorkflow.pfproj"
 					"${CMAKE_CURRENT_SOURCE_DIR}/Samples/VisualValidation/GameplayInput/GameplayInput.pfproj"
 					"${CMAKE_CURRENT_SOURCE_DIR}/Samples/RuntimeUI/RuntimeUI.pfproj"
+					"${CMAKE_CURRENT_SOURCE_DIR}/Samples/SignalRelay/SignalRelay.pfproj"
+					"${Python3_EXECUTABLE}"
+					"${CMAKE_CURRENT_SOURCE_DIR}/Tests/Platform/RuntimeUIPackageAcceptance.py"
 					"${CMAKE_CURRENT_BINARY_DIR}/Mcp Private Workflow Test")
-				set_tests_properties(PulseForge.EditorMcpPrivateWorkflow PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+				set_tests_properties(PulseForge.EditorMcpPrivateWorkflow PROPERTIES TIMEOUT 1800 SKIP_RETURN_CODE 77)
 			endif()
 		endif()
 		set(PULSEFORGE_EDITOR_INTEGRATION_LIBRARIES
