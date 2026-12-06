@@ -1114,7 +1114,7 @@ def _make_read_only(PackageRoot: Path) -> int:
 
 
 class WindowsPackageReadOnlyAccess:
-    """Applies a restorable deny-write DACL to this owned temporary package only."""
+    """Temporarily denies writes on a fresh package tree owned by this test."""
 
     # Generic W also denies standard rights shared by read/execute handles on Windows.
     # Deny package mutation rights explicitly so image execution remains available.
@@ -1122,12 +1122,18 @@ class WindowsPackageReadOnlyAccess:
     WriteDenial = "(OI)(CI)(WD,AD,WEA,WA,DE,DC)"
 
     def __init__(self, PackageRoot: Path, TemporaryRoot: Path):
-        self.PackageRoot = PackageRoot
-        self.WorkingDirectory = PackageRoot.parent
-        self.Backup = TemporaryRoot / "package-dacl.acl"
+        try:
+            self.PackageRoot = PackageRoot.resolve(strict=True)
+            self.TemporaryRoot = TemporaryRoot.resolve(strict=True)
+            self.PackageRoot.relative_to(self.TemporaryRoot)
+        except (OSError, ValueError) as Error:
+            raise SmokeFailure(f"refusing to change an unowned package ACL: {PackageRoot}: {Error}") from Error
+        if PackageRoot.is_symlink() or TemporaryRoot.is_symlink():
+            raise SmokeFailure(f"refusing to change a linked package ACL: {PackageRoot}")
+        self.WorkingDirectory = self.PackageRoot.parent
         self.Icacls = shutil.which("icacls.exe")
         self.Sid: str | None = None
-        self.Saved = False
+        self.DenyMayBeApplied = False
 
     @staticmethod
     def _run(Command: list[str], WorkingDirectory: Path) -> subprocess.CompletedProcess[str]:
@@ -1157,11 +1163,9 @@ class WindowsPackageReadOnlyAccess:
         if not Rows or len(Rows[0]) < 2 or not Rows[0][-1].strip().startswith("S-"):
             raise SmokeFailure("whoami returned no usable security identifier for the package test principal")
         self.Sid = Rows[0][-1].strip()
-        if self.Backup.exists() or self.Backup.is_symlink():
-            raise SmokeFailure(f"refusing to overwrite an existing package ACL backup: {self.Backup}")
-        self._run([self.Icacls, self.PackageRoot.name, "/save", str(self.Backup), "/t", "/c", "/q"],
-                  self.WorkingDirectory)
-        self.Saved = True
+        # Mark this before applying the DACL so the caller's finally block also
+        # removes a partially applied deny if icacls reports a partial failure.
+        self.DenyMayBeApplied = True
         self._run([self.Icacls, self.PackageRoot.name, "/deny", f"*{self.Sid}:{self.WriteDenial}",
                    "/t", "/c", "/q"], self.WorkingDirectory)
         Probe = self.PackageRoot / ".pf-read-only-write-probe"
@@ -1179,16 +1183,17 @@ class WindowsPackageReadOnlyAccess:
         raise SmokeFailure("Windows package DACL still permits creating files in the exported package")
 
     def restore(self) -> None:
-        if not self.Saved:
+        if not self.DenyMayBeApplied:
             return
-        if not self.Icacls or not self.Backup.is_file() or self.Backup.is_symlink():
-            raise SmokeFailure(f"cannot safely restore the owned package DACL backup: {self.Backup}")
-        self._run([self.Icacls, ".", "/restore", str(self.Backup), "/c", "/q"], self.WorkingDirectory)
-        self.Saved = False
-        try:
-            self.Backup.unlink()
-        except OSError as Error:
-            raise SmokeFailure(f"could not remove the restored package ACL backup: {self.Backup}: {Error}") from Error
+        if not self.Icacls or not self.Sid:
+            raise SmokeFailure("cannot remove the scoped package DACL without icacls and its original SID")
+        # /restore attempts to reapply every saved SID and can require privileges
+        # unavailable to a hosted or sandboxed test principal. These callers use
+        # fresh package trees with no explicit deny for this SID; remove the exact
+        # temporary deny while preserving inherited and other principals' ACEs.
+        self._run([self.Icacls, self.PackageRoot.name, "/remove:d", f"*{self.Sid}", "/t", "/c", "/q"],
+                  self.WorkingDirectory)
+        self.DenyMayBeApplied = False
 
 
 def _snapshot_package(PackageRoot: Path) -> dict[str, tuple[object, ...]]:
@@ -1814,6 +1819,14 @@ def _self_test_windows_read_only_execution() -> None:
         finally:
             Access.restore()
             if PackageRoot.exists():
+                RestorationProbe = PackageRoot / ".pf-restored-write-probe"
+                try:
+                    with RestorationProbe.open("xb"):
+                        pass
+                    RestorationProbe.unlink()
+                except OSError as Error:
+                    raise AssertionError(
+                        f"scoped package deny ACE remained after restoration: {Error}") from Error
                 try:
                     Mode = PackagedExecutable.stat(follow_symlinks=False).st_mode
                     PackagedExecutable.chmod(Mode | stat.S_IWRITE)
