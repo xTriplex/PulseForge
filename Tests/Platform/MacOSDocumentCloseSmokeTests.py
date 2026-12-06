@@ -37,6 +37,39 @@ class FakeProcess:
         return self.returncode
 
 
+class DirectAXProcessTests(unittest.TestCase):
+    def test_timeout_cleanup_falls_back_to_owned_child_when_group_signal_is_denied(self) -> None:
+        class TimedOutProcess:
+            pid = 4321
+            returncode = None
+
+            def __init__(self) -> None:
+                self.communicate_calls = 0
+                self.terminated = False
+
+            def communicate(self, timeout: float) -> tuple[str, str]:
+                self.communicate_calls += 1
+                if self.communicate_calls == 1:
+                    raise subprocess.TimeoutExpired("swift", timeout)
+                return "partial AX snapshot", ""
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self.returncode = -15
+
+        process = TimedOutProcess()
+        with patch.object(direct_ax.shutil, "which", return_value="swift"), patch.object(
+            direct_ax.subprocess, "Popen", return_value=process
+        ), patch.object(direct_ax.os, "killpg", side_effect=PermissionError(1, "Operation not permitted")) as kill_group:
+            code, output, error = direct_ax.run_direct_ax(1234, operation="snapshot", timeout=0.1)
+
+        self.assertEqual(124, code)
+        self.assertIn("partial AX snapshot", output)
+        self.assertIn("DIRECT_AX_RESULT status=timeout; process_group_reaped=true", error)
+        self.assertTrue(process.terminated)
+        kill_group.assert_called_once_with(process.pid, direct_ax.signal.SIGTERM)
+
+
 class FakeCapture:
     def __init__(self, events: list[dict[str, str]] | None = None):
         self.events: queue.Queue[dict[str, str]] = queue.Queue(maxsize=128)

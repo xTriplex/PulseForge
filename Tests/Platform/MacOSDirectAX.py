@@ -880,17 +880,25 @@ def run_direct_ax(
         stdout, stderr = process.communicate(timeout=max(0.1, timeout))
         return process.returncode or 0, stdout, stderr
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        def signal_process_tree(signum: int) -> None:
+            try:
+                os.killpg(process.pid, signum)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                try:
+                    if signum == signal.SIGTERM:
+                        process.terminate()
+                    else:
+                        process.kill()
+                except (ProcessLookupError, PermissionError):
+                    pass
+
+        signal_process_tree(signal.SIGTERM)
         try:
             stdout, stderr = process.communicate(timeout=0.25)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            signal_process_tree(signal.SIGKILL)
             try:
                 stdout, stderr = process.communicate(timeout=0.75)
             except subprocess.TimeoutExpired as error:
