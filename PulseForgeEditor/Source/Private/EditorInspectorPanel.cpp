@@ -5,6 +5,7 @@
 #include "Editor/EditorHierarchyPanel.h"
 #include "Editor/EditorHierarchyPanelPolicy.h"
 #include "Editor/EditorSceneWorkspaceState.h"
+#include "Editor/EditorSceneComponentCommands.h"
 #include "Editor/EditorStyle.h"
 #include "Assets/PrefabInstanceReconciler.h"
 #include "Scene/Components/BlueprintComponent.h"
@@ -412,48 +413,44 @@ namespace PulseForgeEditor
 		if (Inspector.Style.FullWidthButton(PulseForgeEditor::EditorIcon::AddComponent, "Add Component")) ImGui::OpenPopup("Add Component");
 		if (ImGui::BeginPopup("Add Component"))
 		{
-			const auto Camera = Entity.GetCamera();
-			const auto DirectionalLight = Entity.GetDirectionalLight();
-			const auto EnvironmentLight = Entity.GetEnvironmentLight();
-			const auto PointLight = Entity.GetPointLight();
-			const auto SpotLight = Entity.GetSpotLight();
-			const auto Mesh = Entity.GetMeshRenderer();
-			const auto Rigidbody = Entity.GetRigidbody();
-			const auto Collider = Entity.GetBoxCollider();
-			const auto AudioSource = Entity.GetAudioSource();
-			const auto AudioListener = Entity.GetAudioListener();
-			const auto Script = Entity.GetScript();
-			const auto RuntimeUICanvas = Entity.GetRuntimeUICanvas();
-			const auto Blueprint = Entity.GetBlueprint();
-			if (!Camera || !DirectionalLight || !EnvironmentLight || !PointLight || !SpotLight || !Mesh || !Rigidbody || !Collider ||
-				!AudioSource || !AudioListener || !Script || !RuntimeUICanvas || !Blueprint)
-				Inspector.Actions.ReportInspectorError("Could not inspect entity components.");
-
-			if (Camera && !Camera->has_value() && Inspector.Style.MenuItem(PulseForgeEditor::EditorIcon::Camera, "Camera"))
+			auto AvailableOptions = EditorSceneComponentCommands::GetAvailableOptions(Entity);
+			if (!AvailableOptions) Inspector.Actions.ReportInspectorError("Could not inspect entity components: " + AvailableOptions.error());
+			const auto IsAvailable = [&](std::string_view ComponentID)
 			{
-				PulseForge::CameraComponent Component;
-				Component.IsPrimary = true;
-				SetCameraComponent(Inspector, Entity, Component);
-			}
-			if (DirectionalLight && !DirectionalLight->has_value() &&
+				return AvailableOptions && std::any_of(AvailableOptions->begin(), AvailableOptions->end(),
+					[&](const EditorSceneComponentAddOption* Option) { return Option->ID == ComponentID; });
+			};
+			const auto AddComponent = [&](std::string_view ComponentID, const PulseForge::AssetRecord* Asset = nullptr)
+				-> std::expected<void, PulseForge::SceneError>
+			{
+				if (!Inspector.SceneValue)
+					return std::unexpected(PulseForge::SceneError{ PulseForge::SceneErrorCode::InvalidEntity,
+						"There is no active scene." });
+				auto Added = EditorSceneComponentCommands::Add(*Inspector.SceneValue, Entity, ComponentID, Asset);
+				if (!Added)
+					return std::unexpected(PulseForge::SceneError{ PulseForge::SceneErrorCode::StorageFailure, Added.error() });
+				return {};
+			};
+
+			if (IsAvailable("camera") && Inspector.Style.MenuItem(PulseForgeEditor::EditorIcon::Camera, "Camera"))
+				RecordComponentOperation(Inspector, [&] { return AddComponent("camera"); }, "Camera component add failed");
+			if (IsAvailable("directionalLight") &&
 				Inspector.Style.MenuItem(PulseForgeEditor::EditorIcon::DirectionalLight, "Directional Light"))
-				RecordComponentOperation(
-					Inspector, [Entity] { return Entity.SetDirectionalLight(PulseForge::DirectionalLightComponent{}); },
+				RecordComponentOperation(Inspector, [&] { return AddComponent("directionalLight"); },
 					"Directional light component add failed");
-			if (EnvironmentLight && !EnvironmentLight->has_value() && ImGui::BeginMenu("Environment Light"))
+			if (IsAvailable("environmentLight") && ImGui::BeginMenu("Environment Light"))
 			{
 				bool HasHdrImages = false;
+				const auto* Option = EditorSceneComponentCommands::FindOption("environmentLight");
 				for (const PulseForge::AssetRecord& Asset : Inspector.Assets)
 				{
-					if (!IsAssetExtension(Asset, { ".hdr" })) continue;
+					if (!Option || !Option->RequiredAssetType ||
+						!PulseForge::HasAssetTypeExtension(Asset.ProjectRelativePath, *Option->RequiredAssetType)) continue;
 					HasHdrImages = true;
 					const std::string Path = PathToUtf8(Asset.ProjectRelativePath);
 					if (ImGui::MenuItem(Path.c_str()))
 					{
-						PulseForge::EnvironmentLightComponent Component;
-						Component.HdrImage = Asset.ID;
-						RecordComponentOperation(
-							Inspector, [Entity, Component] { return Entity.SetEnvironmentLight(Component); },
+						RecordComponentOperation(Inspector, [&] { return AddComponent("environmentLight", &Asset); },
 							"Environment light add failed");
 						break;
 					}
@@ -461,38 +458,31 @@ namespace PulseForgeEditor
 				if (!HasHdrImages) ImGui::MenuItem("Import a Radiance HDR image first", nullptr, false, false);
 				ImGui::EndMenu();
 			}
-			if (PointLight && !PointLight->has_value() && ImGui::MenuItem("Point Light"))
-				RecordComponentOperation(
-					Inspector, [Entity] { return Entity.SetPointLight(PulseForge::PointLightComponent{}); },
-					"Point light component add failed");
-			if (SpotLight && !SpotLight->has_value() && ImGui::MenuItem("Spot Light"))
-				RecordComponentOperation(
-					Inspector, [Entity] { return Entity.SetSpotLight(PulseForge::SpotLightComponent{}); },
-					"Spot light component add failed");
-			if (Rigidbody && !Rigidbody->has_value() && ImGui::MenuItem("Rigidbody"))
-				RecordComponentOperation(
-					Inspector, [Entity] { return Entity.SetRigidbody(PulseForge::RigidbodyComponent{}); },
-					"Rigidbody component add failed");
-			if (Collider && !Collider->has_value() && ImGui::MenuItem("Collider"))
-				RecordComponentOperation(
-					Inspector, [Entity] { return Entity.SetCollider(PulseForge::BoxColliderComponent{}); }, "Collider add failed");
-			if (AudioListener && !AudioListener->has_value() && ImGui::MenuItem("Audio Listener"))
-				SetAudioListenerComponent(Inspector, Entity, PulseForge::AudioListenerComponent{});
+			if (IsAvailable("pointLight") && ImGui::MenuItem("Point Light"))
+				RecordComponentOperation(Inspector, [&] { return AddComponent("pointLight"); }, "Point light component add failed");
+			if (IsAvailable("spotLight") && ImGui::MenuItem("Spot Light"))
+				RecordComponentOperation(Inspector, [&] { return AddComponent("spotLight"); }, "Spot light component add failed");
+			if (IsAvailable("rigidbody") && ImGui::MenuItem("Rigidbody"))
+				RecordComponentOperation(Inspector, [&] { return AddComponent("rigidbody"); }, "Rigidbody component add failed");
+			if (IsAvailable("physics.collider") && ImGui::MenuItem("Collider"))
+				RecordComponentOperation(Inspector, [&] { return AddComponent("physics.collider"); }, "Collider add failed");
+			if (IsAvailable("audioListener") && ImGui::MenuItem("Audio Listener"))
+				RecordComponentOperation(Inspector, [&] { return AddComponent("audioListener"); }, "Audio Listener add failed");
 
-			if (Mesh && !Mesh->has_value() && ImGui::BeginMenu("Mesh Renderer"))
+			if (IsAvailable("meshRenderer") && ImGui::BeginMenu("Mesh Renderer"))
 			{
 				bool HasMeshAssets = false;
+				const auto* Option = EditorSceneComponentCommands::FindOption("meshRenderer");
 				for (const PulseForge::AssetRecord& Asset : Inspector.Assets)
 				{
-					if (!IsAssetExtension(Asset, { ".gltf", ".glb" })) continue;
+					if (!Option || !Option->RequiredAssetType ||
+						!PulseForge::HasAssetTypeExtension(Asset.ProjectRelativePath, *Option->RequiredAssetType)) continue;
 					HasMeshAssets = true;
 					const std::string Path = PathToUtf8(Asset.ProjectRelativePath);
 					if (ImGui::MenuItem(Path.c_str()))
 					{
-						PulseForge::MeshRendererComponent Component;
-						Component.MeshAsset = Asset.ID;
-						RecordComponentOperation(
-							Inspector, [Entity, Component] { return Entity.SetMeshRenderer(Component); }, "Mesh renderer add failed");
+						RecordComponentOperation(Inspector, [&] { return AddComponent("meshRenderer", &Asset); },
+							"Mesh renderer add failed");
 						break;
 					}
 				}
@@ -500,20 +490,20 @@ namespace PulseForgeEditor
 				ImGui::EndMenu();
 			}
 
-			if (AudioSource && !AudioSource->has_value() && ImGui::BeginMenu("Audio Source"))
+			if (IsAvailable("audioSource") && ImGui::BeginMenu("Audio Source"))
 			{
 				bool HasAudioAssets = false;
+				const auto* Option = EditorSceneComponentCommands::FindOption("audioSource");
 				for (const PulseForge::AssetRecord& Asset : Inspector.Assets)
 				{
-					if (!IsAssetExtension(Asset, { ".wav", ".mp3", ".flac", ".ogg" })) continue;
+					if (!Option || !Option->RequiredAssetType ||
+						!PulseForge::HasAssetTypeExtension(Asset.ProjectRelativePath, *Option->RequiredAssetType)) continue;
 					HasAudioAssets = true;
 					const std::string Path = PathToUtf8(Asset.ProjectRelativePath);
 					if (ImGui::MenuItem(Path.c_str()))
 					{
-						PulseForge::AudioSourceComponent Component;
-						Component.AudioAsset = Asset.ID;
-						RecordComponentOperation(
-							Inspector, [Entity, Component] { return Entity.SetAudioSource(Component); }, "Audio source add failed");
+						RecordComponentOperation(Inspector, [&] { return AddComponent("audioSource", &Asset); },
+							"Audio source add failed");
 						break;
 					}
 				}
@@ -521,20 +511,19 @@ namespace PulseForgeEditor
 				ImGui::EndMenu();
 			}
 
-			if (Script && !Script->has_value() && ImGui::BeginMenu("Script"))
+			if (IsAvailable("script") && ImGui::BeginMenu("Script"))
 			{
 				bool HasScripts = false;
+				const auto* Option = EditorSceneComponentCommands::FindOption("script");
 				for (const PulseForge::AssetRecord& Asset : Inspector.Assets)
 				{
-					if (!IsAssetExtension(Asset, { ".lua" })) continue;
+					if (!Option || !Option->RequiredAssetType ||
+						!PulseForge::HasAssetTypeExtension(Asset.ProjectRelativePath, *Option->RequiredAssetType)) continue;
 					HasScripts = true;
 					const std::string Path = PathToUtf8(Asset.ProjectRelativePath);
 					if (ImGui::MenuItem(Path.c_str()))
 					{
-						PulseForge::ScriptComponent Component;
-						Component.ScriptAsset = Asset.ID;
-						RecordComponentOperation(
-							Inspector, [Entity, Component] { return Entity.SetScript(Component); }, "Script component add failed");
+						RecordComponentOperation(Inspector, [&] { return AddComponent("script", &Asset); }, "Script component add failed");
 						break;
 					}
 				}
@@ -542,18 +531,19 @@ namespace PulseForgeEditor
 				ImGui::EndMenu();
 			}
 
-			if (RuntimeUICanvas && !RuntimeUICanvas->has_value() && ImGui::BeginMenu("Runtime UI Canvas"))
+			if (IsAvailable("runtimeUI") && ImGui::BeginMenu("Runtime UI Canvas"))
 			{
 				bool HasDocuments = false;
+				const auto* Option = EditorSceneComponentCommands::FindOption("runtimeUI");
 				for (const PulseForge::AssetRecord& Asset : Inspector.Assets)
 				{
-					if (!IsAssetExtension(Asset, { ".pfui" })) continue;
+					if (!Option || !Option->RequiredAssetType ||
+						!PulseForge::HasAssetTypeExtension(Asset.ProjectRelativePath, *Option->RequiredAssetType)) continue;
 					HasDocuments = true;
 					const std::string Path = PathToUtf8(Asset.ProjectRelativePath);
 					if (ImGui::MenuItem(Path.c_str()))
 					{
-						const PulseForge::RuntimeUICanvasComponent Component{ Asset.ID, true };
-						RecordComponentOperation(Inspector, [Entity, Component] { return Entity.SetRuntimeUICanvas(Component); },
+						RecordComponentOperation(Inspector, [&] { return AddComponent("runtimeUI", &Asset); },
 							"Runtime UI canvas assignment failed");
 						break;
 					}
@@ -562,19 +552,19 @@ namespace PulseForgeEditor
 				ImGui::EndMenu();
 			}
 
-			if (Blueprint && !Blueprint->has_value() && ImGui::BeginMenu("Blueprint"))
+			if (IsAvailable("blueprint") && ImGui::BeginMenu("Blueprint"))
 			{
 				bool HasBlueprintAssets = false;
+				const auto* Option = EditorSceneComponentCommands::FindOption("blueprint");
 				for (const PulseForge::AssetRecord& Asset : Inspector.Assets)
 				{
-					if (!IsAssetExtension(Asset, { ".pfblueprint" })) continue;
+					if (!Option || !Option->RequiredAssetType ||
+						!PulseForge::HasAssetTypeExtension(Asset.ProjectRelativePath, *Option->RequiredAssetType)) continue;
 					HasBlueprintAssets = true;
 					const std::string Path = PathToUtf8(Asset.ProjectRelativePath);
 					if (!ImGui::MenuItem(Path.c_str())) continue;
-					PulseForge::BlueprintComponent Component;
-					Component.BlueprintAsset = Asset.ID;
-					RecordComponentOperation(
-						Inspector, [Entity, Component] { return Entity.SetBlueprint(Component); }, "Blueprint component add failed");
+					RecordComponentOperation(Inspector, [&] { return AddComponent("blueprint", &Asset); },
+						"Blueprint component add failed");
 					break;
 				}
 				if (!HasBlueprintAssets) ImGui::MenuItem("Create a .pfblueprint asset first", nullptr, false, false);

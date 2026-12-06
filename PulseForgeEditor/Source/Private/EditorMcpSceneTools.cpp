@@ -1,4 +1,5 @@
 #include "Editor/EditorMcpSceneTools.h"
+#include "Editor/EditorSceneComponentCommands.h"
 
 #include "Assets/AssetTypes.h"
 #include "Assets/PrefabAssetService.h"
@@ -101,6 +102,21 @@ namespace PulseForgeEditor
 			case PropertyReferenceKind::BlueprintAsset: return "blueprint";
 			}
 			return "unsupported";
+		}
+
+		[[nodiscard]] const char* AssetFileTypeName(PulseForge::AssetFileType Type) noexcept
+		{
+			using PulseForge::AssetFileType;
+			switch (Type)
+			{
+			case AssetFileType::Environment: return "environment";
+			case AssetFileType::Mesh: return "mesh";
+			case AssetFileType::Audio: return "audio";
+			case AssetFileType::Script: return "script";
+			case AssetFileType::RuntimeUI: return "runtimeUI";
+			case AssetFileType::Blueprint: return "blueprint";
+			default: return "unsupported";
+			}
 		}
 
 		[[nodiscard]] std::expected<Json, std::string> SerializePropertyValue(const PulseForge::PropertyValue& Value)
@@ -365,6 +381,10 @@ namespace PulseForgeEditor
 				R"({"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":256}},"additionalProperties":false})" },
 			{ "entity.properties.inspect", "Inspect entity properties", "Discover current editor-visible component values and their property metadata.",
 				R"({"type":"object","properties":{"projectId":{"type":"string"},"sceneId":{"type":"string"},"entityId":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":256}},"required":["projectId","sceneId","entityId"],"additionalProperties":false})" },
+			{ "entity.components.available", "List addable components", "Discover which existing Inspector component types can be added to this local scene entity and which managed asset type each one requires.",
+				R"({"type":"object","properties":{"projectId":{"type":"string"},"sceneId":{"type":"string"},"entityId":{"type":"string"}},"required":["projectId","sceneId","entityId"],"additionalProperties":false})" },
+			{ "entity.component.add", "Add entity component", "Add one supported Inspector component through the active scene history transaction. Asset-backed component types require a registered assetId. Linked Prefab component overrides are not supported.",
+				R"({"type":"object","properties":{"projectId":{"type":"string"},"sceneId":{"type":"string"},"expectedRevision":{"type":"integer","minimum":0},"entityId":{"type":"string"},"componentId":{"type":"string","enum":["camera","directionalLight","environmentLight","pointLight","spotLight","meshRenderer","rigidbody","physics.collider","audioSource","audioListener","script","runtimeUI","blueprint"]},"assetId":{"type":"string"}},"required":["projectId","sceneId","expectedRevision","entityId","componentId"],"additionalProperties":false})" },
 			{ "scene.create_entity", "Create entity", "Create an entity through the active scene history transaction.",
 				R"({"type":"object","properties":{"projectId":{"type":"string"},"sceneId":{"type":"string"},"expectedRevision":{"type":"integer","minimum":0},"name":{"type":"string","maxLength":256}},"required":["projectId","sceneId","expectedRevision","name"],"additionalProperties":false})" },
 			{ "prefab.instantiate", "Instantiate Prefab", "Create a linked instance of a registered project Prefab in the active scene.",
@@ -635,7 +655,37 @@ namespace PulseForgeEditor
 			return SerializeResult(std::move(Result));
 		}
 
-		if (ToolName == "scene.create_entity" || ToolName == "prefab.instantiate" || ToolName == "entity.property.set" ||
+		if (ToolName == "entity.components.available")
+		{
+			if (auto Identity = CheckSceneDocumentIdentity(Context, Arguments); !Identity)
+				return std::unexpected(Identity.error());
+			if (!Arguments.contains("entityId") || !Arguments["entityId"].is_string())
+				return std::unexpected("entityId must be a UUID string.");
+			auto Identifier = PulseForge::UUID::Parse(Arguments["entityId"].get<std::string>());
+			if (!Identifier) return std::unexpected(Identifier.error().Message);
+			const auto Target = Context.Scene->FindEntity(*Identifier);
+			if (!Target) return std::unexpected("The entity does not exist in the current scene.");
+			auto Options = EditorSceneComponentCommands::GetAvailableOptions(*Target);
+			if (!Options) return std::unexpected(Options.error());
+			auto LinkedRoot = PulseForge::PrefabInstanceReconciler::FindLinkedRoot(*Context.Scene, *Target);
+			if (!LinkedRoot) return std::unexpected(LinkedRoot.error().Message);
+
+			Json Records = Json::array();
+			for (const EditorSceneComponentAddOption* Option : *Options)
+				Records.push_back({ { "componentId", Option->ID }, { "label", Option->Label },
+					{ "requiredAssetType", Option->RequiredAssetType
+						? Json(AssetFileTypeName(*Option->RequiredAssetType)) : Json(nullptr) } });
+			const bool LinkedPrefabEntity = LinkedRoot->has_value();
+			Json Result = { { "entityId", Identifier->ToString() }, { "components", std::move(Records) },
+				{ "allowed", !LinkedPrefabEntity }, { "truncated", false } };
+			if (LinkedPrefabEntity)
+				Result["restriction"] = "Component changes are not supported on linked Prefab instances; edit the Prefab source instead.";
+			Result.update(RevisionState(Context));
+			return SerializeResult(std::move(Result));
+		}
+
+		if (ToolName == "scene.create_entity" || ToolName == "prefab.instantiate" || ToolName == "entity.component.add" ||
+			ToolName == "entity.property.set" ||
 			ToolName == "entity.set_transform" || ToolName == "entity.set_name" ||
 			ToolName == "scene.save" || ToolName == "history.undo" || ToolName == "history.redo")
 		{
@@ -685,6 +735,58 @@ namespace PulseForgeEditor
 				{ "rootEntityId", RootIdentifier->ToString() }, { "instanceId", InstanceIdentifier.ToString() },
 				{ "sourceEntityCount", SourceEntityCount }, { "sourceEntities", std::move(EntityMappings) },
 				{ "truncated", SourceEntityCount > MaximumListedProperties } };
+			Result.update(RevisionState(Context));
+			return SerializeResult(std::move(Result));
+		}
+
+		if (ToolName == "entity.component.add")
+		{
+			for (const std::string_view Key : { "entityId", "componentId" })
+				if (!Arguments.contains(Key) || !Arguments[Key].is_string())
+					return std::unexpected(std::string(Key) + " must be a string.");
+			const std::string& ComponentID = Arguments["componentId"].get_ref<const std::string&>();
+			if (ComponentID.empty() || ComponentID.size() > 128)
+				return std::unexpected("componentId must contain 1 to 128 bytes.");
+			const EditorSceneComponentAddOption* Option = EditorSceneComponentCommands::FindOption(ComponentID);
+			if (!Option) return std::unexpected("componentId is not a supported Editor component type.");
+			auto Identifier = PulseForge::UUID::Parse(Arguments["entityId"].get<std::string>());
+			if (!Identifier) return std::unexpected(Identifier.error().Message);
+			const auto Target = Context.Scene->FindEntity(*Identifier);
+			if (!Target) return std::unexpected("The entity does not exist in the current scene.");
+			auto LinkedRoot = PulseForge::PrefabInstanceReconciler::FindLinkedRoot(*Context.Scene, *Target);
+			if (!LinkedRoot) return std::unexpected(LinkedRoot.error().Message);
+			if (LinkedRoot->has_value())
+				return std::unexpected("Component changes are not supported on linked Prefab instances; edit the Prefab source instead.");
+
+			std::optional<PulseForge::AssetRecord> Asset;
+			if (Arguments.contains("assetId"))
+			{
+				if (!Arguments["assetId"].is_string()) return std::unexpected("assetId must be a registered asset UUID string.");
+				auto AssetIdentifier = PulseForge::AssetID::Parse(Arguments["assetId"].get<std::string>());
+				if (!AssetIdentifier) return std::unexpected(AssetIdentifier.error().Message);
+				Asset = Context.Project->GetAssetRegistry().Find(*AssetIdentifier);
+				if (!Asset) return std::unexpected("assetId is not registered in the selected project.");
+			}
+			if (auto Validated = EditorSceneComponentCommands::Validate(ComponentID, Asset ? &*Asset : nullptr);
+				!Validated) return std::unexpected(Validated.error());
+			auto Available = EditorSceneComponentCommands::GetAvailableOptions(*Target);
+			if (!Available) return std::unexpected(Available.error());
+			if (std::none_of(Available->begin(), Available->end(),
+				[&](const EditorSceneComponentAddOption* Candidate) { return Candidate->ID == ComponentID; }))
+				return std::unexpected(std::string(Option->Label) + " is already attached to this entity.");
+
+			const auto Edit = RunSceneEdit(Context, "Add " + std::string(Option->Label),
+				[&]() -> std::expected<void, PulseForge::SceneError>
+				{
+					auto Added = EditorSceneComponentCommands::Add(*Context.Scene, *Target, ComponentID,
+						Asset ? &*Asset : nullptr);
+					if (!Added) return std::unexpected(PulseForge::SceneError{
+						PulseForge::SceneErrorCode::StorageFailure, Added.error() });
+					return {};
+				});
+			if (!Edit) return std::unexpected(Edit.error());
+			Json Result = { { "changed", true }, { "entityId", Identifier->ToString() },
+				{ "componentId", ComponentID }, { "assetId", Asset ? Json(Asset->ID.ToString()) : Json(nullptr) } };
 			Result.update(RevisionState(Context));
 			return SerializeResult(std::move(Result));
 		}

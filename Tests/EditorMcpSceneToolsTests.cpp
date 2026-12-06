@@ -411,6 +411,50 @@ namespace
 			return Json{ { "projectId", ProjectValue.GetDescription().ID.ToString() }, { "sceneId", SceneAsset.ToString() },
 				{ "expectedRevision", History.GetRevision() } };
 		};
+		Json ComponentEntityIdentity = MakeIdentity();
+		ComponentEntityIdentity["entityId"] = CreatedID->ToString();
+		const Json ComponentOptions = Call(38, "entity.components.available", ComponentEntityIdentity)["result"]["structuredContent"];
+		const auto PointLightOption = std::find_if(ComponentOptions["components"].begin(), ComponentOptions["components"].end(),
+			[](const Json& Option) { return Option.value("componentId", std::string{}) == "pointLight"; });
+		PF_CHECK(Tests, ComponentOptions["allowed"] == true && PointLightOption != ComponentOptions["components"].end());
+		Json AddPointLightArguments = ComponentEntityIdentity;
+		AddPointLightArguments["componentId"] = "pointLight";
+		const uint64_t BeforeAddPointLight = History.GetRevision();
+		const Json AddPointLightResponse = Call(39, "entity.component.add", AddPointLightArguments);
+		PF_CHECK(Tests, AddPointLightResponse["result"]["isError"] == false &&
+			AddPointLightResponse["result"]["structuredContent"]["revision"] == BeforeAddPointLight + 1);
+		auto AddedPointLightEntity = SceneValue->FindEntity(*CreatedID);
+		PF_CHECK(Tests, AddedPointLightEntity && AddedPointLightEntity->GetPointLight() &&
+			AddedPointLightEntity->GetPointLight()->has_value());
+		const Json UndoAddIdentity = MakeIdentity();
+		const Json UndoAddResponse = Call(40, "history.undo", UndoAddIdentity);
+		PF_CHECK(Tests, UndoAddResponse["result"]["isError"] == false && UndoAddResponse["result"]["structuredContent"]["canRedo"] == true);
+		auto UndoAddedPointLightEntity = SceneValue->FindEntity(*CreatedID);
+		PF_CHECK(Tests, UndoAddedPointLightEntity && UndoAddedPointLightEntity->GetPointLight() &&
+			!UndoAddedPointLightEntity->GetPointLight()->has_value());
+		Json RejectedOnRedoBranch = MakeIdentity();
+		RejectedOnRedoBranch["entityId"] = CreatedID->ToString();
+		RejectedOnRedoBranch["componentId"] = "unknownComponent";
+		const uint64_t BeforeRejectedOnRedoBranch = History.GetRevision();
+		const Json RejectedOnRedoBranchResponse = Call(41, "entity.component.add", RejectedOnRedoBranch);
+		PF_CHECK(Tests, RejectedOnRedoBranchResponse["result"]["isError"] == true &&
+			History.GetRevision() == BeforeRejectedOnRedoBranch && History.CanRedo());
+		Json MissingAssetOnRedoBranch = MakeIdentity();
+		MissingAssetOnRedoBranch["entityId"] = CreatedID->ToString();
+		MissingAssetOnRedoBranch["componentId"] = "meshRenderer";
+		const uint64_t BeforeMissingAssetOnRedoBranch = History.GetRevision();
+		const Json MissingAssetOnRedoBranchResponse = Call(46, "entity.component.add", MissingAssetOnRedoBranch);
+		PF_CHECK(Tests, MissingAssetOnRedoBranchResponse["result"]["isError"] == true &&
+			History.GetRevision() == BeforeMissingAssetOnRedoBranch && History.CanRedo());
+		const Json RedoAddResponse = Call(42, "history.redo", MakeIdentity());
+		PF_CHECK(Tests, RedoAddResponse["result"]["isError"] == false && RedoAddResponse["result"]["structuredContent"]["canRedo"] == false);
+		Json DuplicatePointLight = MakeIdentity();
+		DuplicatePointLight["entityId"] = CreatedID->ToString();
+		DuplicatePointLight["componentId"] = "pointLight";
+		const uint64_t BeforeDuplicatePointLight = History.GetRevision();
+		PF_CHECK(Tests, Call(43, "entity.component.add", DuplicatePointLight)["result"]["isError"] == true &&
+			History.GetRevision() == BeforeDuplicatePointLight);
+
 		Json TransformArguments = MakeIdentity();
 		TransformArguments["entityId"] = CreatedID->ToString();
 		TransformArguments["translation"] = { 2.5, -3.0, 7.25 };
@@ -499,6 +543,17 @@ namespace
 		auto LinkedRootEntity = SceneValue->FindEntity(*LinkedRootID);
 		PF_CHECK(Tests, LinkedRootEntity.has_value());
 		if (!LinkedRootEntity) return;
+		Json LinkedComponentIdentity = MakeIdentity();
+		LinkedComponentIdentity["entityId"] = LinkedRootID->ToString();
+		const Json LinkedComponentOptions = Call(44, "entity.components.available", LinkedComponentIdentity)["result"]["structuredContent"];
+		PF_CHECK(Tests, LinkedComponentOptions["allowed"] == false && LinkedComponentOptions.contains("restriction"));
+		Json LinkedComponentAdd = LinkedComponentIdentity;
+		LinkedComponentAdd["componentId"] = "camera";
+		const uint64_t BeforeLinkedComponentAdd = History.GetRevision();
+		const Json LinkedComponentAddResponse = Call(45, "entity.component.add", LinkedComponentAdd);
+		PF_CHECK(Tests, LinkedComponentAddResponse["result"]["isError"] == true &&
+			LinkedComponentAddResponse["result"]["structuredContent"]["error"].get<std::string>().find("linked Prefab") != std::string::npos &&
+			History.GetRevision() == BeforeLinkedComponentAdd);
 		auto LinkedInstance = LinkedRootEntity->GetPrefabInstance();
 		PF_CHECK(Tests, LinkedInstance && LinkedInstance->has_value());
 		if (!LinkedInstance || !LinkedInstance->has_value()) return;
@@ -961,6 +1016,8 @@ namespace
 		std::optional<UUID> CreatedProjectID;
 		std::optional<AssetID> CreatedSceneID;
 		std::optional<UUID> EditedEntityID;
+		std::optional<UUID> MCPAddedEntityID;
+		std::optional<AssetID> MCPAddedMeshAssetID;
 		EditorSceneEditController History;
 		EditorSceneWorkspaceState Workspace;
 		History.Reset(Fixture->SceneValue.get());
@@ -1031,7 +1088,32 @@ namespace
 
 		EditorMcpStdioServer Server;
 		if (!Server.Start(EditorMcpSceneTools::GetDefinitions(), [&](std::string_view Name, std::string_view Arguments)
-			{ return EditorMcpSceneTools::Handle(Context, Name, Arguments); })) return 41;
+			{
+				auto Result = EditorMcpSceneTools::Handle(Context, Name, Arguments);
+				if (!Result) return Result;
+				try
+				{
+					const Json Response = Json::parse(*Result);
+					if (Name == "scene.create_entity" && Response.value("created", false))
+					{
+						auto ParsedID = UUID::Parse(Response.value("entityId", std::string{}));
+						if (ParsedID) MCPAddedEntityID = *ParsedID;
+					}
+					else if (Name == "entity.component.add" && Response.value("changed", false) &&
+						Response.value("componentId", std::string{}) == "meshRenderer")
+					{
+						auto ParsedID = UUID::Parse(Response.value("entityId", std::string{}));
+						auto ParsedAsset = AssetID::Parse(Response.value("assetId", std::string{}));
+						if (ParsedID && ParsedAsset)
+						{
+							MCPAddedEntityID = *ParsedID;
+							MCPAddedMeshAssetID = *ParsedAsset;
+						}
+					}
+				}
+				catch (const Json::exception&) { }
+				return Result;
+			})) return 41;
 		const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
 		while (Server.IsRunning() && std::chrono::steady_clock::now() < Deadline)
 		{
@@ -1041,7 +1123,8 @@ namespace
 			std::this_thread::sleep_for(std::chrono::milliseconds(1));
 		}
 		if (Server.IsRunning()) return 43;
-		if (!CreatedProjectFile || !CreatedProjectID || !CreatedSceneID || !EditedEntityID || History.IsDirty()) return 44;
+		if (!CreatedProjectFile || !CreatedProjectID || !CreatedSceneID || !EditedEntityID || !MCPAddedEntityID ||
+			!MCPAddedMeshAssetID || History.IsDirty()) return 44;
 		auto ReopenedProject = Project::Open(*CreatedProjectFile);
 		if (!ReopenedProject || ReopenedProject->GetDescription().ID != *CreatedProjectID ||
 			ReopenedProject->GetDescription().StartScene != CreatedSceneID) return 45;
@@ -1052,6 +1135,12 @@ namespace
 		if (!ReopenedCube) return 47;
 		const auto ReopenedTransform = ReopenedCube->GetTransform();
 		if (!ReopenedTransform || ReopenedTransform->Translation != glm::vec3(2.25f, 0.5f, -1.75f)) return 48;
+		const auto ReopenedPlacedEntity = ReopenedScene.FindEntity(*MCPAddedEntityID);
+		if (!ReopenedPlacedEntity) return 49;
+		const auto ReopenedMeshRenderer = ReopenedPlacedEntity->GetMeshRenderer();
+		if (!ReopenedMeshRenderer || !ReopenedMeshRenderer->has_value() ||
+			(**ReopenedMeshRenderer).MeshAsset != *MCPAddedMeshAssetID ||
+			!ReopenedProject->GetAssetRegistry().Find(*MCPAddedMeshAssetID)) return 50;
 		return 0;
 	}
 
@@ -1538,6 +1627,10 @@ namespace
 		PF_CHECK(Tests, Tools && (FreshStarterProject || std::any_of((*Tools)["result"]["tools"].begin(),
 			(*Tools)["result"]["tools"].end(),
 			[](const Json& Tool) { return Tool.value("name", std::string{}) == "ui.set_text"; })));
+		PF_CHECK(Tests, Tools && std::any_of((*Tools)["result"]["tools"].begin(), (*Tools)["result"]["tools"].end(),
+			[](const Json& Tool) { return Tool.value("name", std::string{}) == "entity.components.available"; }));
+		PF_CHECK(Tests, Tools && std::any_of((*Tools)["result"]["tools"].begin(), (*Tools)["result"]["tools"].end(),
+			[](const Json& Tool) { return Tool.value("name", std::string{}) == "entity.component.add"; }));
 		if (FreshStarterProject)
 		{
 			const auto CallTool = [&](int ID, std::string_view Name, Json Arguments = Json::object())
@@ -1589,7 +1682,94 @@ namespace
 					DiscoveredTranslation = DiscoveredTranslation || (Property.value("componentId", std::string{}) == "transform" &&
 						Property.value("propertyId", std::string{}) == "translation" && Property.value("editable", false));
 			PF_CHECK(Tests, DiscoveredTranslation);
-			Json ChangeTranslationArguments = MakeIdentity(SceneBeforeInfo["revision"]);
+			auto CubeProperties = CallTool(50, "entity.properties.inspect", MakeIdentity(SceneBeforeInfo["revision"]));
+			PF_CHECK(Tests, CubeProperties && (*CubeProperties)["result"]["isError"] == false);
+			std::optional<std::string> StarterMeshAssetID;
+			if (CubeProperties && (*CubeProperties)["result"]["isError"] == false)
+				for (const Json& Property : (*CubeProperties)["result"]["structuredContent"]["properties"])
+					if (Property.value("componentId", std::string{}) == "meshRenderer" &&
+						Property.value("propertyId", std::string{}) == "meshAsset" && Property["value"].is_string())
+						StarterMeshAssetID = Property["value"].get<std::string>();
+			PF_CHECK(Tests, StarterMeshAssetID.has_value());
+			if (!StarterMeshAssetID) return;
+			const auto MakeSceneIdentity = [&](const Json& Revision)
+			{
+				return Json{ { "projectId", NewProjectInfo["projectId"] }, { "sceneId", NewProjectInfo["sceneId"] },
+					{ "expectedRevision", Revision } };
+			};
+			Json CreatePlacedEntityArguments = MakeSceneIdentity(SceneBeforeInfo["revision"]);
+			CreatePlacedEntityArguments["name"] = "MCP Placed Model";
+			auto CreatePlacedEntity = CallTool(51, "scene.create_entity", CreatePlacedEntityArguments);
+			PF_CHECK(Tests, CreatePlacedEntity && (*CreatePlacedEntity)["result"]["isError"] == false);
+			if (!CreatePlacedEntity || (*CreatePlacedEntity)["result"]["isError"] != false) return;
+			const Json CreatedPlacedEntityInfo = (*CreatePlacedEntity)["result"]["structuredContent"];
+			const std::string PlacedEntityID = CreatedPlacedEntityInfo["entityId"].get<std::string>();
+			const Json PlacedEntityIdentity = { { "projectId", NewProjectInfo["projectId"] },
+				{ "sceneId", NewProjectInfo["sceneId"] }, { "entityId", PlacedEntityID } };
+			auto AvailableComponents = CallTool(52, "entity.components.available", PlacedEntityIdentity);
+			PF_CHECK(Tests, AvailableComponents && (*AvailableComponents)["result"]["isError"] == false);
+			bool MeshRendererAvailable = false;
+			if (AvailableComponents && (*AvailableComponents)["result"]["isError"] == false)
+				for (const Json& Option : (*AvailableComponents)["result"]["structuredContent"]["components"])
+					MeshRendererAvailable = MeshRendererAvailable ||
+						(Option.value("componentId", std::string{}) == "meshRenderer" &&
+							Option.value("requiredAssetType", std::string{}) == "mesh");
+			PF_CHECK(Tests, MeshRendererAvailable);
+			Json AddMeshArguments = MakeSceneIdentity(CreatedPlacedEntityInfo["revision"]);
+			AddMeshArguments["entityId"] = PlacedEntityID;
+			AddMeshArguments["componentId"] = "meshRenderer";
+			auto MissingMeshAsset = CallTool(53, "entity.component.add", AddMeshArguments);
+			PF_CHECK(Tests, MissingMeshAsset && (*MissingMeshAsset)["result"]["isError"] == true);
+			Json WrongMeshAsset = AddMeshArguments;
+			WrongMeshAsset["assetId"] = NewProjectInfo["sceneId"];
+			auto RejectedMeshAsset = CallTool(54, "entity.component.add", WrongMeshAsset);
+			PF_CHECK(Tests, RejectedMeshAsset && (*RejectedMeshAsset)["result"]["isError"] == true);
+			auto SceneAfterRejectedMeshAdds = CallTool(64, "scene.inspect", { { "limit", 16 } });
+			PF_CHECK(Tests, SceneAfterRejectedMeshAdds && (*SceneAfterRejectedMeshAdds)["result"]["isError"] == false &&
+				(*SceneAfterRejectedMeshAdds)["result"]["structuredContent"]["revision"] ==
+					CreatedPlacedEntityInfo["revision"]);
+			AddMeshArguments["assetId"] = *StarterMeshAssetID;
+			auto AddMesh = CallTool(55, "entity.component.add", AddMeshArguments);
+			PF_CHECK(Tests, AddMesh && (*AddMesh)["result"]["isError"] == false &&
+				(*AddMesh)["result"]["structuredContent"]["revision"] ==
+					CreatedPlacedEntityInfo["revision"].get<uint64_t>() + 1);
+			if (!AddMesh || (*AddMesh)["result"]["isError"] != false) return;
+			const Json AddedMeshInfo = (*AddMesh)["result"]["structuredContent"];
+			auto DuplicateMesh = CallTool(56, "entity.component.add", AddMeshArguments);
+			auto SceneAfterDuplicateMesh = CallTool(57, "scene.inspect", { { "limit", 16 } });
+			PF_CHECK(Tests, DuplicateMesh && (*DuplicateMesh)["result"]["isError"] == true &&
+				SceneAfterDuplicateMesh && (*SceneAfterDuplicateMesh)["result"]["structuredContent"]["revision"] == AddedMeshInfo["revision"]);
+			auto UndoMesh = CallTool(58, "history.undo", MakeSceneIdentity(AddedMeshInfo["revision"]));
+			PF_CHECK(Tests, UndoMesh && (*UndoMesh)["result"]["isError"] == false &&
+				(*UndoMesh)["result"]["structuredContent"]["canRedo"] == true);
+			if (!UndoMesh || (*UndoMesh)["result"]["isError"] != false) return;
+			const Json UndoMeshInfo = (*UndoMesh)["result"]["structuredContent"];
+			Json StaleMeshArguments = AddMeshArguments;
+			StaleMeshArguments["expectedRevision"] = AddedMeshInfo["revision"];
+			auto StaleMesh = CallTool(59, "entity.component.add", StaleMeshArguments);
+			auto SceneAfterStaleMesh = CallTool(60, "scene.inspect", { { "limit", 16 } });
+			PF_CHECK(Tests, StaleMesh && (*StaleMesh)["result"]["isError"] == true && SceneAfterStaleMesh &&
+				(*SceneAfterStaleMesh)["result"]["structuredContent"]["revision"] == UndoMeshInfo["revision"] &&
+				(*SceneAfterStaleMesh)["result"]["structuredContent"]["canRedo"] == true);
+			auto RedoMesh = CallTool(61, "history.redo", MakeSceneIdentity(UndoMeshInfo["revision"]));
+			PF_CHECK(Tests, RedoMesh && (*RedoMesh)["result"]["isError"] == false &&
+				(*RedoMesh)["result"]["structuredContent"]["revision"] ==
+					UndoMeshInfo["revision"].get<uint64_t>() + 1);
+			if (!RedoMesh || (*RedoMesh)["result"]["isError"] != false) return;
+			const Json RedoMeshInfo = (*RedoMesh)["result"]["structuredContent"];
+			auto MeshProperties = CallTool(62, "entity.properties.inspect", PlacedEntityIdentity);
+			bool MeshAssetRoundTrip = false;
+			if (MeshProperties && (*MeshProperties)["result"]["isError"] == false)
+				for (const Json& Property : (*MeshProperties)["result"]["structuredContent"]["properties"])
+					MeshAssetRoundTrip = MeshAssetRoundTrip ||
+						(Property.value("componentId", std::string{}) == "meshRenderer" &&
+							Property.value("propertyId", std::string{}) == "meshAsset" &&
+							Property.value("value", std::string{}) == *StarterMeshAssetID);
+			PF_CHECK(Tests, MeshAssetRoundTrip);
+			auto SaveMeshScene = CallTool(63, "scene.save", MakeSceneIdentity(RedoMeshInfo["revision"]));
+			PF_CHECK(Tests, SaveMeshScene && (*SaveMeshScene)["result"]["isError"] == false &&
+				(*SaveMeshScene)["result"]["structuredContent"]["dirty"] == false);
+			Json ChangeTranslationArguments = MakeIdentity(RedoMeshInfo["revision"]);
 			ChangeTranslationArguments["componentId"] = "transform";
 			ChangeTranslationArguments["propertyId"] = "translation";
 			ChangeTranslationArguments["value"] = { 2.25, 0.5, -1.75 };

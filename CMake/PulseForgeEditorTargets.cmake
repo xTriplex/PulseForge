@@ -57,6 +57,7 @@ if(PULSEFORGE_BUILD_EDITOR)
 		PulseForgeEditor/Source/Private/EditorHierarchyPanel.cpp
 		PulseForgeEditor/Source/Private/EditorInputMappingPanel.cpp
 		PulseForgeEditor/Source/Private/EditorInspectorPanel.cpp
+		PulseForgeEditor/Source/Private/EditorSceneComponentCommands.cpp
 		PulseForgeEditor/Source/Private/EditorMaterialDetailsPanel.cpp
 		PulseForgeEditor/Source/Private/EditorMaterialDocumentEditor.cpp
 		PulseForgeEditor/Source/Private/EditorGraphDocumentEditor.cpp
