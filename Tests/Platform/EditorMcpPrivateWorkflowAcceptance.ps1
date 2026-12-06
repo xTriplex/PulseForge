@@ -76,6 +76,7 @@ function Start-McpSession($Session) {
 	$tools = Invoke-McpRequest $Session 'tools/list' @{}
 	$names = @($tools.tools | ForEach-Object { $_.name })
 	foreach ($name in @('project.create','assets.import_file','prefab.instantiate','scene.inspect','entity.property.set','scene.save','play.start','play.stop',
+			'entity.components.available','entity.component.add',
 			'play.actions.list','play.send_action','build.profile.create','build.profile.configure','build.template.select','build.profile.save',
 			'build.validate','build.export.start','build.export.status','ui.open','ui.inspect','ui.set_text','ui.save','ui.undo','ui.redo')) {
 		Assert-That ($names -contains $name) "The Editor MCP tool list is missing $name."
@@ -281,6 +282,39 @@ try {
 		$before = Invoke-McpTool $first 'scene.inspect' @{ limit = 32 }
 		$cube = $before.entities | Where-Object { $_.name -eq 'Starter Cube' } | Select-Object -First 1
 		Assert-That ($null -ne $cube) 'Starter3D scene is missing the expected cube.'
+		$createdEntity = Invoke-McpTool $first 'scene.create_entity' @{
+			projectId = $project.projectId
+			sceneId = $before.sceneId
+			expectedRevision = $before.revision
+			name = 'MCP Added Component'
+		}
+		Assert-That ($createdEntity.created -eq $true -and
+			-not [string]::IsNullOrWhiteSpace($createdEntity.entityId)) 'MCP did not create an entity before adding a component.'
+		$availableComponents = Invoke-McpTool $first 'entity.components.available' @{
+			projectId = $project.projectId
+			sceneId = $before.sceneId
+			entityId = $createdEntity.entityId
+		}
+		$pointLightOption = $availableComponents.components | Where-Object { $_.componentId -eq 'pointLight' } | Select-Object -First 1
+		Assert-That ($availableComponents.allowed -eq $true -and $null -ne $pointLightOption) 'MCP component discovery did not offer Point Light on the new entity.'
+		$addedComponent = Invoke-McpTool $first 'entity.component.add' @{
+			projectId = $project.projectId
+			sceneId = $before.sceneId
+			expectedRevision = $createdEntity.revision
+			entityId = $createdEntity.entityId
+			componentId = 'pointLight'
+		}
+		Assert-That ($addedComponent.changed -eq $true -and $addedComponent.componentId -eq 'pointLight' -and
+			$addedComponent.dirty -eq $true -and $addedComponent.canUndo -eq $true) 'MCP Point Light addition did not use scene history.'
+		$afterComponent = Invoke-McpTool $first 'entity.components.available' @{
+			projectId = $project.projectId
+			sceneId = $before.sceneId
+			entityId = $createdEntity.entityId
+		}
+		Assert-That (@($afterComponent.components | Where-Object { $_.componentId -eq 'pointLight' }).Count -eq 0) 'MCP still offered Point Light after adding it.'
+		$before = Invoke-McpTool $first 'scene.inspect' @{ limit = 32 }
+		$cube = $before.entities | Where-Object { $_.name -eq 'Starter Cube' } | Select-Object -First 1
+		Assert-That ($null -ne $cube) 'Starter Cube disappeared after MCP component addition.'
 		$identity = @{
 			projectId = $project.projectId
 			sceneId = $before.sceneId
@@ -350,10 +384,18 @@ try {
 		$projectAfterOpen = Invoke-McpTool $reopened 'project.inspect' @{}
 		$sceneAfterOpen = Invoke-McpTool $reopened 'scene.inspect' @{ limit = 32 }
 		$cubeAfterOpen = $sceneAfterOpen.entities | Where-Object { $_.name -eq 'Starter Cube' } | Select-Object -First 1
+		$addedEntityAfterOpen = $sceneAfterOpen.entities | Where-Object { $_.entityId -eq $createdEntity.entityId } | Select-Object -First 1
 		$prefabRootAfterOpen = $sceneAfterOpen.entities | Where-Object { $_.entityId -eq $instantiated.rootEntityId } | Select-Object -First 1
 		Assert-That ($null -ne $cubeAfterOpen -and $cubeAfterOpen.entityId -eq $identity.entityId) 'Entity identity changed after reopening.'
 		Assert-That (($cubeAfterOpen.transform.translation -join ',') -eq '2.25,0.5,-1.75' -and $sceneAfterOpen.dirty -eq $false) 'Saved edit did not survive a fresh Editor process.'
 		Assert-That ($null -ne $prefabRootAfterOpen) 'Linked Prefab root did not survive a fresh Editor process.'
+		Assert-That ($null -ne $addedEntityAfterOpen -and $addedEntityAfterOpen.name -eq 'MCP Added Component') 'MCP-created entity did not survive a fresh Editor process.'
+		$addedEntityProperties = Invoke-McpTool $reopened 'entity.properties.inspect' @{
+			projectId = $projectAfterOpen.projectId
+			sceneId = $sceneAfterOpen.sceneId
+			entityId = $createdEntity.entityId
+		}
+		Assert-That (@($addedEntityProperties.properties | Where-Object { $_.componentId -eq 'pointLight' }).Count -gt 0) 'MCP-added Point Light did not survive save and reopen.'
 		Assert-That ($projectAfterOpen.projectId -eq $project.projectId) 'Project identity changed after reopening.'
 	}
 	finally { Stop-McpSession $reopened }
