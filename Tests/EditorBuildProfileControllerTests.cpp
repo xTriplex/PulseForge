@@ -40,6 +40,8 @@ namespace
 			m_ProjectFile = m_Root / "Source" / "ControllerFixture.pfproj";
 			m_TemplateRoot = m_Root / "Template";
 			m_TemplateDescriptor = m_TemplateRoot / "PulseForgePlayerTemplate.json";
+			m_ServerTemplateRoot = m_Root / "Dedicated Server Template";
+			m_ServerTemplateDescriptor = m_ServerTemplateRoot / "PulseForgeDedicatedServerTemplate.json";
 			m_Ready = PrepareProject() && PrepareTemplate();
 		}
 
@@ -55,6 +57,8 @@ namespace
 		[[nodiscard]] const std::filesystem::path& ProjectFile() const noexcept { return m_ProjectFile; }
 		[[nodiscard]] const std::filesystem::path& TemplateRoot() const noexcept { return m_TemplateRoot; }
 		[[nodiscard]] const std::filesystem::path& TemplateDescriptor() const noexcept { return m_TemplateDescriptor; }
+		[[nodiscard]] const std::filesystem::path& ServerTemplateRoot() const noexcept { return m_ServerTemplateRoot; }
+		[[nodiscard]] const std::filesystem::path& ServerTemplateDescriptor() const noexcept { return m_ServerTemplateDescriptor; }
 		[[nodiscard]] const AssetID& StartupScene() const noexcept { return m_StartupScene; }
 
 		[[nodiscard]] EditorBuildProfileProjectContext ProjectContext() const
@@ -99,7 +103,22 @@ namespace
 				else if (!WriteTextFile(Destination, "template file: " + Relative)) return false;
 			}
 			auto Serialized = SerializeExportTemplateDescriptor(Descriptor);
-			return Serialized && WriteTextFile(m_TemplateDescriptor, *Serialized);
+			if (!Serialized || !WriteTextFile(m_TemplateDescriptor, *Serialized)) return false;
+
+			ExportTemplateDescriptor ServerDescriptor;
+			ServerDescriptor.TargetPlatform = ExportTargetPlatform::Linux;
+			ServerDescriptor.TargetArchitecture = ExportTargetArchitecture::X64;
+			ServerDescriptor.Configuration = CookedBuildConfiguration::Debug;
+			ServerDescriptor.ArtifactRole = ExportArtifactRole::DedicatedServer;
+			ServerDescriptor.RendererBackend = "Vulkan";
+			ServerDescriptor.RuntimeABI = std::string(CookedRuntimeABIIdentifier);
+			ServerDescriptor.CookManifestSchema = CookedAssetCatalog::ManifestVersion;
+			ServerDescriptor.Entrypoint = "PulseForgeDedicatedServer";
+			ServerDescriptor.RuntimeFiles = { ServerDescriptor.Entrypoint };
+			const auto ServerExecutable = m_ServerTemplateRoot / ServerDescriptor.Entrypoint;
+			if (!WriteValidExecutable(ServerExecutable)) return false;
+			const auto ServerSerialized = SerializeExportTemplateDescriptor(ServerDescriptor);
+			return ServerSerialized && WriteTextFile(m_ServerTemplateDescriptor, *ServerSerialized);
 		}
 
 		static ExportTemplateDescriptor MakeHostDescriptor()
@@ -184,6 +203,8 @@ namespace
 		std::filesystem::path m_ProjectFile;
 		std::filesystem::path m_TemplateRoot;
 		std::filesystem::path m_TemplateDescriptor;
+		std::filesystem::path m_ServerTemplateRoot;
+		std::filesystem::path m_ServerTemplateDescriptor;
 		AssetID m_StartupScene;
 		bool m_Ready = false;
 	};
@@ -343,6 +364,43 @@ namespace
 		Controller.Shutdown("test complete");
 	}
 
+	void TestControllerTemplateRoleCompatibility(TestRunner& Tests)
+	{
+		TemporaryControllerFixture Fixture;
+		PF_CHECK(Tests, Fixture.IsReady());
+		if (!Fixture.IsReady()) return;
+		EditorBuildProfileController Controller;
+		const auto Context = Fixture.ProjectContext();
+
+		ExportBuildProfile PlayerProfile = MakeHostProfile(Fixture.StartupScene());
+		Controller.ApplyProfileEdit(PlayerProfile);
+		SelectTemplate(Controller, Context, Fixture.TemplateDescriptor());
+		PF_CHECK(Tests, Controller.GetPanelState(Context).TemplateDescriptorPath == Fixture.TemplateDescriptor());
+
+		ExportBuildProfile ServerProfile = PlayerProfile;
+		ServerProfile.TargetPlatform = ExportTargetPlatform::Linux;
+		ServerProfile.Architecture = ExportTargetArchitecture::X64;
+		ServerProfile.Configuration = CookedBuildConfiguration::Debug;
+		ServerProfile.ArtifactRole = ExportArtifactRole::DedicatedServer;
+		ServerProfile.Window.reset();
+		Controller.ApplyProfileEdit(ServerProfile);
+		PF_CHECK(Tests, Controller.GetPanelState(Context).TemplateDescriptorPath.empty());
+		SelectTemplate(Controller, Context, Fixture.TemplateDescriptor());
+		auto State = Controller.GetPanelState(Context);
+		PF_CHECK(Tests, State.TemplateDescriptorPath.empty());
+		PF_CHECK(Tests, State.StatusMessage.find("artifact role") != std::string::npos);
+
+		SelectTemplate(Controller, Context, Fixture.ServerTemplateDescriptor());
+		State = Controller.GetPanelState(Context);
+		PF_CHECK(Tests, State.TemplateDescriptorPath == Fixture.ServerTemplateDescriptor());
+		PF_CHECK(Tests, State.StatusMessage == "Export template selected.");
+
+		PlayerProfile.ArtifactRole = ExportArtifactRole::Player;
+		Controller.ApplyProfileEdit(PlayerProfile);
+		PF_CHECK(Tests, Controller.GetPanelState(Context).TemplateDescriptorPath.empty());
+		Controller.Shutdown("test complete");
+	}
+
 	void TestControllerStartExportValidationAndRequestConstruction(TestRunner& Tests)
 	{
 		TemporaryControllerFixture Fixture;
@@ -357,7 +415,7 @@ namespace
 
 		(void)Controller.HandleAction(MakeAction(EditorBuildProfileActionKind::StartExport), Context);
 		auto State = Controller.GetPanelState(Context);
-		PF_CHECK(Tests, State.StatusMessage == "Select a compatible local player template before exporting.");
+		PF_CHECK(Tests, State.StatusMessage == "Select a compatible local export template before exporting.");
 		PF_CHECK(Tests, FakeView->StartCount() == 0);
 
 		const auto MissingDescriptor = Fixture.TemplateRoot() / "MissingTemplate.json";
@@ -449,6 +507,7 @@ namespace
 void RunEditorBuildProfileControllerTests(TestRunner& Tests)
 {
 	TestControllerProfileCreateLoadSaveTransitions(Tests);
+	TestControllerTemplateRoleCompatibility(Tests);
 	TestControllerStartExportValidationAndRequestConstruction(Tests);
 	TestControllerCancellationAndProjectChangeReachActiveExport(Tests);
 }

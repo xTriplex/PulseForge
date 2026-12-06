@@ -14,8 +14,17 @@ file(WRITE "${ValidRoot}/bin/PulseForge.Player.v1.exe" "fixture executable")
 file(WRITE "${ResourceRoot}/Shaders/scene.v1 test.spv" "shader")
 
 function(RunTemplate Root Player Resources Descriptor FreeTypeRoot TracyRoot OutResult OutOutput OutError)
+	set(ArtifactRole "Player")
+	if(ARGC GREATER 9)
+		set(ArtifactRole "${ARGV9}")
+	endif()
+	set(TemplatePlatform "Windows")
+	if(ArtifactRole STREQUAL "DedicatedServer")
+		set(TemplatePlatform "Linux")
+	endif()
 	execute_process(
 		COMMAND "${CMAKE_COMMAND}"
+			"-DPF_ARTIFACT_ROLE=${ArtifactRole}"
 			"-DPF_TEMPLATE_ROOT=${Root}"
 			"-DPF_PLAYER_FILE=${Player}"
 			"-DPF_RESOURCE_DIR=${Resources}"
@@ -25,7 +34,7 @@ function(RunTemplate Root Player Resources Descriptor FreeTypeRoot TracyRoot Out
 			"-DPF_FREETYPE_SOURCE_DIR=${FreeTypeRoot}"
 			"-DPF_TRACY_SOURCE_DIR=${TracyRoot}"
 			-DPF_CONFIGURATION=Debug
-			-DPF_PLATFORM=Windows
+			"-DPF_PLATFORM=${TemplatePlatform}"
 			-DPF_ARCHITECTURE=x64
 			"-DPF_DESCRIPTOR=${Descriptor}"
 			-P "${PF_TEST_WRITER}"
@@ -128,6 +137,31 @@ if(NOT FirstNoticeHash STREQUAL SecondNoticeHash OR NOT FirstDescriptorHash STRE
 	message(FATAL_ERROR "Identical template inputs produced nondeterministic outputs")
 endif()
 
+set(ServerExecutable "${ValidRoot}/bin/PulseForgeDedicatedServer")
+file(WRITE "${ServerExecutable}" "fixture server executable")
+set(ServerDescriptor "${ValidRoot}/PulseForgeDedicatedServerTemplate.json")
+RunTemplate("${ValidRoot}" "${ServerExecutable}" "${ResourceRoot}" "${ServerDescriptor}"
+	"${PF_TEST_SOURCE_ROOT}/PulseForge/Vendor/freetype" "${PF_TEST_TRACY_SOURCE_DIR}"
+	ServerResult ServerOutput ServerError DedicatedServer)
+if(NOT ServerResult EQUAL 0)
+	message(FATAL_ERROR "Valid Linux dedicated-server template failed: ${ServerOutput}${ServerError}")
+endif()
+file(READ "${ServerDescriptor}" ServerDescriptorText)
+foreach(ServerExpected IN ITEMS
+		"\"format\": \"PulseForgeDedicatedServerTemplate\""
+		"\"targetPlatform\": \"Linux\""
+		"\"architecture\": \"x64\""
+		"\"entrypoint\": \"bin/PulseForgeDedicatedServer\"")
+	string(FIND "${ServerDescriptorText}" "${ServerExpected}" ServerExpectedIndex)
+	if(ServerExpectedIndex EQUAL -1)
+		message(FATAL_ERROR "Dedicated-server descriptor omitted ${ServerExpected}: ${ServerDescriptorText}")
+	endif()
+endforeach()
+string(FIND "${ServerDescriptorText}" "Shaders" ServerShaderIndex)
+if(NOT ServerShaderIndex EQUAL -1)
+	message(FATAL_ERROR "Dedicated-server template unexpectedly includes shader files: ${ServerDescriptorText}")
+endif()
+
 set(MissingFreeTypeRoot "${PF_TEST_ROOT}/freetype missing notice")
 file(MAKE_DIRECTORY "${MissingFreeTypeRoot}/docs" "${MissingFreeTypeRoot}/src/bdf" "${MissingFreeTypeRoot}/src/pcf")
 file(COPY_FILE "${PF_TEST_SOURCE_ROOT}/PulseForge/Vendor/freetype/LICENSE.TXT" "${MissingFreeTypeRoot}/LICENSE.TXT")
@@ -193,7 +227,7 @@ RunTemplate("${ValidRoot}" "${ValidRoot}/bin/PulseForge.Player.v1.exe" "${Outsid
 if(OutsideResourceResult EQUAL 0)
 	message(FATAL_ERROR "Template generation accepted notices/resources outside its root")
 endif()
-string(FIND "${OutsideResourceOutput}${OutsideResourceError}" "outside the player template root" ResourceDiagnostic)
+string(FIND "${OutsideResourceOutput}${OutsideResourceError}" "outside the export template root" ResourceDiagnostic)
 if(ResourceDiagnostic EQUAL -1)
 	message(FATAL_ERROR "Resource containment failure was not diagnosed: ${OutsideResourceOutput}${OutsideResourceError}")
 endif()

@@ -496,6 +496,26 @@ namespace
 			PF_CHECK(Tests, Loaded->RuntimeFiles == Descriptor.RuntimeFiles);
 		}
 
+		ExportTemplateDescriptor ServerDescriptor = Descriptor;
+		ServerDescriptor.ArtifactRole = ExportArtifactRole::DedicatedServer;
+		ServerDescriptor.TargetPlatform = ExportTargetPlatform::Linux;
+		ServerDescriptor.TargetArchitecture = ExportTargetArchitecture::X64;
+		ServerDescriptor.Configuration = CookedBuildConfiguration::Debug;
+		ServerDescriptor.Entrypoint = "PulseForgeDedicatedServer";
+		ServerDescriptor.RuntimeFiles = { ServerDescriptor.Entrypoint };
+		const auto ServerSerialized = SerializeExportTemplateDescriptor(ServerDescriptor);
+		PF_CHECK(Tests, ServerSerialized && ServerSerialized->find("PulseForgeDedicatedServerTemplate") != std::string::npos);
+		if (ServerSerialized)
+		{
+			const auto ServerDescriptorPath = Fixture.Root() / "server-template.json";
+			PF_CHECK(Tests, WriteTextFile(ServerDescriptorPath, *ServerSerialized));
+			const auto ServerLoaded = LoadExportTemplateDescriptor(ServerDescriptorPath);
+			PF_CHECK(Tests, ServerLoaded && ServerLoaded->ArtifactRole == ExportArtifactRole::DedicatedServer &&
+				ServerLoaded->TargetPlatform == ExportTargetPlatform::Linux && ServerLoaded->Entrypoint == ServerDescriptor.Entrypoint);
+		}
+		ServerDescriptor.TargetPlatform = ExportTargetPlatform::Windows;
+		PF_CHECK(Tests, !SerializeExportTemplateDescriptor(ServerDescriptor));
+
 		ExportTemplateDescriptor WrongAbi = Descriptor;
 		WrongAbi.RuntimeABI = "unrecognized-runtime-abi";
 		const auto AbiMismatch = SerializeExportTemplateDescriptor(WrongAbi);
@@ -942,7 +962,8 @@ namespace
 		PF_CHECK(Tests, ReadTextFile(OwnershipPath, OwnershipText));
 		const Json Ownership = Json::parse(OwnershipText);
 		PF_CHECK(Tests, Ownership.value("format", std::string{}) == "PulseForgeTemplateOwnership");
-		PF_CHECK(Tests, Ownership.value("version", 0u) == 1u);
+		PF_CHECK(Tests, Ownership.value("version", 0u) == 2u);
+		PF_CHECK(Tests, Ownership.value("artifactRole", std::string{}) == "player");
 		PF_CHECK(Tests, Ownership.value("entrypoint", std::string{}) == Descriptor.Entrypoint);
 		PF_CHECK(Tests, Ownership.value("membershipDigest", std::string{}).size() == 32);
 		const Json OriginalInventory = Inventory;

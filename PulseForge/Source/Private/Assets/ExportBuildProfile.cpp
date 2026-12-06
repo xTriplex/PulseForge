@@ -126,6 +126,23 @@ namespace PulseForge
 			if (Profile.Renderer != ExportRendererBackend::Vulkan)
 				return std::unexpected(MakeError(
 					ExportBuildProfileErrorCode::InvalidProfile, Path, "Vulkan is the only supported export renderer"));
+			switch (Profile.ArtifactRole)
+			{
+			case ExportArtifactRole::Player:
+				break;
+			case ExportArtifactRole::DedicatedServer:
+				if (Profile.TargetPlatform != ExportTargetPlatform::Linux ||
+					Profile.Architecture != ExportTargetArchitecture::X64)
+					return std::unexpected(MakeError(ExportBuildProfileErrorCode::InvalidProfile, Path,
+						"Dedicated-server exports currently support Linux x64 only"));
+				if (Profile.Window)
+					return std::unexpected(MakeError(ExportBuildProfileErrorCode::InvalidProfile, Path,
+						"Dedicated-server profiles must not include window settings"));
+				break;
+			default:
+				return std::unexpected(MakeError(
+					ExportBuildProfileErrorCode::InvalidProfile, Path, "Artifact role is unsupported"));
+			}
 			if (Profile.StartupScene.IsNil())
 				return std::unexpected(MakeError(
 					ExportBuildProfileErrorCode::InvalidProfile, Path, "A non-nil startup scene UUID is required"));
@@ -154,6 +171,35 @@ namespace PulseForge
 					ExportBuildProfileErrorCode::InvalidProfile, Path, "Window width and height must be between 1 and 16384"));
 			}
 			return {};
+		}
+
+		bool ReadUnsigned32(const Json& Value, uint32_t& Result)
+		{
+			if (Value.is_number_unsigned())
+			{
+				const uint64_t Number = Value.get<uint64_t>();
+				if (Number > std::numeric_limits<uint32_t>::max()) return false;
+				Result = static_cast<uint32_t>(Number);
+				return true;
+			}
+			if (!Value.is_number_integer()) return false;
+			const int64_t Number = Value.get<int64_t>();
+			if (Number < 0 || static_cast<uint64_t>(Number) > std::numeric_limits<uint32_t>::max()) return false;
+			Result = static_cast<uint32_t>(Number);
+			return true;
+		}
+
+		std::expected<ExportArtifactRole, ExportBuildProfileError> ParseArtifactRole(
+			const Json& Value, const std::filesystem::path& Path)
+		{
+			if (!Value.is_string())
+				return std::unexpected(MakeError(
+					ExportBuildProfileErrorCode::InvalidDocument, Path, "artifactRole must be player or dedicatedServer"));
+			const std::string& Name = Value.get_ref<const std::string&>();
+			if (Name == "player") return ExportArtifactRole::Player;
+			if (Name == "dedicatedServer") return ExportArtifactRole::DedicatedServer;
+			return std::unexpected(MakeError(
+				ExportBuildProfileErrorCode::InvalidDocument, Path, "artifactRole must be player or dedicatedServer"));
 		}
 
 		std::optional<std::string> FindUnknownField(const Json& Object, std::initializer_list<std::string_view> AllowedFields)
@@ -278,6 +324,7 @@ namespace PulseForge
 			Document["architecture"] = Profile.Architecture == ExportTargetArchitecture::X64 ? "x64" : "arm64";
 			Document["configuration"] = std::string(GetCookedBuildConfigurationName(Profile.Configuration));
 			Document["renderer"] = "Vulkan";
+			Document["artifactRole"] = Profile.ArtifactRole == ExportArtifactRole::Player ? "player" : "dedicatedServer";
 			Document["startupScene"] = Profile.StartupScene.ToString();
 			std::vector<AssetID> SortedRoots = Profile.DynamicRoots;
 			std::sort(SortedRoots.begin(), SortedRoots.end());
@@ -319,7 +366,7 @@ namespace PulseForge
 					ExportBuildProfileErrorCode::InvalidDocument, Path, "Build profile root must be a JSON object"));
 			if (const auto Unknown = FindUnknownField(Document,
 				{ "format", "version", "profileId", "displayName", "targetPlatform", "architecture", "configuration",
-					"renderer", "startupScene", "dynamicRoots", "defaultOutputPath", "window" }))
+					"renderer", "artifactRole", "startupScene", "dynamicRoots", "defaultOutputPath", "window" }))
 			{
 				return std::unexpected(MakeError(
 					ExportBuildProfileErrorCode::InvalidDocument, Path, "Build profile contains unsupported field '" + *Unknown + "'"));
@@ -333,15 +380,17 @@ namespace PulseForge
 				return std::unexpected(MakeError(
 					ExportBuildProfileErrorCode::UnsupportedFormat, Path, "Document is not a PulseForge build profile"));
 			const auto Version = Document.find("version");
-			if (Version == Document.end() || (!Version->is_number_integer() && !Version->is_number_unsigned()))
+			uint32_t VersionNumber = 0;
+			if (Version == Document.end() || !ReadUnsigned32(*Version, VersionNumber))
 				return std::unexpected(MakeError(
-					ExportBuildProfileErrorCode::InvalidDocument, Path, "Build profile requires an integer version"));
-			const bool SupportedVersion = Version->is_number_unsigned()
-				? Version->get<uint64_t>() == CurrentVersion
-				: Version->get<int64_t>() == CurrentVersion;
-			if (!SupportedVersion)
+					ExportBuildProfileErrorCode::InvalidDocument, Path, "Build profile requires an unsigned 32-bit integer version"));
+			if (VersionNumber != LegacyVersion && VersionNumber != CurrentVersion)
 				return std::unexpected(MakeError(
 					ExportBuildProfileErrorCode::UnsupportedVersion, Path, "Build profile version is not supported"));
+			if ((VersionNumber == LegacyVersion && Document.contains("artifactRole")) ||
+				(VersionNumber == CurrentVersion && !Document.contains("artifactRole")))
+				return std::unexpected(MakeError(ExportBuildProfileErrorCode::InvalidDocument, Path,
+					"artifactRole must be present only in version 2 profiles"));
 
 			const auto ProfileIDValue = Document.find("profileId");
 			const auto NameValue = Document.find("displayName");
@@ -349,6 +398,7 @@ namespace PulseForge
 			const auto ArchitectureValue = Document.find("architecture");
 			const auto ConfigurationValue = Document.find("configuration");
 			const auto RendererValue = Document.find("renderer");
+			const auto ArtifactRoleValue = Document.find("artifactRole");
 			const auto StartupValue = Document.find("startupScene");
 			const auto RootsValue = Document.find("dynamicRoots");
 			const auto OutputValue = Document.find("defaultOutputPath");
@@ -396,6 +446,12 @@ namespace PulseForge
 			Profile.Architecture = *Architecture;
 			Profile.Configuration = *Configuration;
 			Profile.Renderer = ExportRendererBackend::Vulkan;
+			if (VersionNumber == CurrentVersion)
+			{
+				const auto ArtifactRole = ParseArtifactRole(*ArtifactRoleValue, Path);
+				if (!ArtifactRole) return std::unexpected(ArtifactRole.error());
+				Profile.ArtifactRole = *ArtifactRole;
+			}
 			Profile.StartupScene = *Startup;
 			Profile.DefaultOutputPath = std::filesystem::u8path(OutputUtf8.begin(), OutputUtf8.end());
 			for (const Json& RootValue : *RootsValue)

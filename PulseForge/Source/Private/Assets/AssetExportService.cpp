@@ -108,6 +108,7 @@ namespace PulseForge
 			std::set<std::string> Files;
 			std::set<std::string> TemplateFiles;
 			std::string TemplateEntrypoint;
+			ExportArtifactRole ArtifactRole = ExportArtifactRole::Player;
 		};
 
 		std::filesystem::path PathForIo(const std::filesystem::path& Path, size_t ReservedPathCharacters = 0)
@@ -280,10 +281,23 @@ namespace PulseForge
 			return "unknown";
 		}
 
-		std::string TemplateMembershipDigest(const std::set<std::string>& TemplateFiles, std::string_view Entrypoint)
+		std::string_view ArtifactRoleName(ExportArtifactRole Role)
 		{
-			AssetFingerprintBuilder Builder("pulseforge-export-template-membership-v1");
+			switch (Role)
+			{
+			case ExportArtifactRole::Player: return "player";
+			case ExportArtifactRole::DedicatedServer: return "dedicatedServer";
+			}
+			return "unknown";
+		}
+
+		std::string TemplateMembershipDigest(const std::set<std::string>& TemplateFiles, std::string_view Entrypoint,
+			ExportArtifactRole ArtifactRole, uint32_t OwnerVersion)
+		{
+			AssetFingerprintBuilder Builder(OwnerVersion == 1
+				? "pulseforge-export-template-membership-v1" : "pulseforge-export-template-membership-v2");
 			Builder.UpdateText("entrypoint", Entrypoint);
+			if (OwnerVersion >= 2) Builder.UpdateText("artifactRole", ArtifactRoleName(ArtifactRole));
 			for (const std::string& Name : TemplateFiles) Builder.UpdateText("file", Name);
 			return Builder.Finish().DigestHex;
 		}
@@ -1333,7 +1347,7 @@ namespace PulseForge
 		std::expected<ExportInventoryOwnership, AssetExportError> ValidateInventory(
 			const std::filesystem::path& Existing, const std::set<std::string>& CurrentTemplateFiles,
 			std::string_view ResourcePrefix, std::string_view ExpectedProfileID, std::string_view ExpectedProjectID,
-			bool CaseSensitive)
+			ExportArtifactRole ExpectedArtifactRole, bool CaseSensitive)
 		{
 			const auto InventoryPath = Existing / InventoryName;
 			std::error_code Error;
@@ -1414,17 +1428,34 @@ namespace PulseForge
 						return true;
 					};
 					const Json OwnershipDocument = Json::parse(OwnershipText.begin(), OwnershipText.end(), OwnershipCallback);
-					if (OwnershipDuplicateKey || !OwnershipDocument.is_object() || OwnershipDocument.size() != 7 ||
+					uint32_t OwnershipVersion = 0;
+					const bool HasOwnershipVersion = OwnershipDocument.is_object() && OwnershipDocument.contains("version") &&
+						ReadUnsigned32(OwnershipDocument.at("version"), OwnershipVersion);
+					const size_t ExpectedOwnershipFields = OwnershipVersion == 1 ? 7 : OwnershipVersion == 2 ? 8 : 0;
+					if (OwnershipDuplicateKey || !OwnershipDocument.is_object() || !HasOwnershipVersion ||
+						OwnershipDocument.size() != ExpectedOwnershipFields ||
 						OwnershipDocument.value("format", std::string{}) != "PulseForgeTemplateOwnership" ||
-						!HasExactUnsigned32(OwnershipDocument, "version", 1u) ||
 						OwnershipDocument.value("profileId", std::string{}) != ExpectedProfileID ||
 						OwnershipDocument.value("projectId", std::string{}) != ExpectedProjectID ||
+						(OwnershipVersion == 2 && (!OwnershipDocument.contains("artifactRole") ||
+							!OwnershipDocument["artifactRole"].is_string())) ||
 						!OwnershipDocument.contains("entrypoint") || !OwnershipDocument["entrypoint"].is_string() ||
 						!OwnershipDocument.contains("templateFiles") || !OwnershipDocument["templateFiles"].is_array() ||
 						OwnershipDocument["templateFiles"].empty() ||
 						OwnershipDocument["templateFiles"].size() > MaximumExportFileCount)
 						return std::unexpected(MakeError(AssetExportErrorCode::PublicationFailed,
 							"Existing template-ownership record is malformed or incompatible", OwnershipPath));
+					if (OwnershipVersion == 2)
+					{
+						const std::string& ArtifactRole = OwnershipDocument["artifactRole"].get_ref<const std::string&>();
+						if (ArtifactRole == "player") Ownership.ArtifactRole = ExportArtifactRole::Player;
+						else if (ArtifactRole == "dedicatedServer") Ownership.ArtifactRole = ExportArtifactRole::DedicatedServer;
+						else return std::unexpected(MakeError(AssetExportErrorCode::PublicationFailed,
+							"Existing template-ownership record has an unsupported artifact role", OwnershipPath));
+					}
+					if (Ownership.ArtifactRole != ExpectedArtifactRole)
+						return std::unexpected(MakeError(AssetExportErrorCode::PublicationFailed,
+							"Existing output belongs to a different export artifact role; use a separate destination", InventoryPath));
 					Ownership.TemplateEntrypoint = OwnershipDocument["entrypoint"].get<std::string>();
 					for (const Json& Value : OwnershipDocument["templateFiles"])
 					{
@@ -1456,7 +1487,8 @@ namespace PulseForge
 						!Ownership.TemplateFiles.contains(Ownership.TemplateEntrypoint) || MembershipDigest.size() != 32 ||
 						!std::all_of(MembershipDigest.begin(), MembershipDigest.end(),
 							[](unsigned char C) { return (C >= '0' && C <= '9') || (C >= 'a' && C <= 'f'); }) ||
-						MembershipDigest != TemplateMembershipDigest(Ownership.TemplateFiles, Ownership.TemplateEntrypoint))
+						MembershipDigest != TemplateMembershipDigest(
+							Ownership.TemplateFiles, Ownership.TemplateEntrypoint, Ownership.ArtifactRole, OwnershipVersion))
 						return std::unexpected(MakeError(AssetExportErrorCode::PublicationFailed,
 							"Template-ownership membership or entrypoint receipt is inconsistent", OwnershipPath));
 				}
@@ -1545,6 +1577,9 @@ namespace PulseForge
 				if (Version == 3 && ReceiptTemplateFiles != Ownership.TemplateFiles)
 					return std::unexpected(MakeError(AssetExportErrorCode::PublicationFailed,
 						"Main inventory template receipts do not match the separately bound ownership record", InventoryPath));
+				if (Version == 2 && ExpectedArtifactRole != ExportArtifactRole::Player)
+					return std::unexpected(MakeError(AssetExportErrorCode::PublicationFailed,
+						"Legacy inventory cannot establish dedicated-server artifact ownership; use a new output path", InventoryPath));
 				return Ownership;
 			}
 			catch (const std::exception& Exception)
@@ -1562,6 +1597,12 @@ namespace PulseForge
 			Descriptor.Entrypoint.empty() || !IsSafeRelative(Descriptor.Entrypoint) || Descriptor.RuntimeFiles.empty() ||
 			Descriptor.RuntimeFiles.size() > MaximumExportFileCount)
 			return std::unexpected(MakeError(AssetExportErrorCode::TemplateIncompatible, "Template descriptor fields are incomplete or unsupported"));
+		if (Descriptor.ArtifactRole != ExportArtifactRole::Player && Descriptor.ArtifactRole != ExportArtifactRole::DedicatedServer)
+			return std::unexpected(MakeError(AssetExportErrorCode::TemplateIncompatible, "Template artifact role is unsupported"));
+		if (Descriptor.ArtifactRole == ExportArtifactRole::DedicatedServer &&
+			(Descriptor.TargetPlatform != ExportTargetPlatform::Linux || Descriptor.TargetArchitecture != ExportTargetArchitecture::X64))
+			return std::unexpected(MakeError(AssetExportErrorCode::TemplateIncompatible,
+				"Dedicated-server templates currently support Linux x64 only"));
 		std::set<std::string> Unique;
 		for (const std::string& File : Descriptor.RuntimeFiles)
 		{
@@ -1577,7 +1618,8 @@ namespace PulseForge
 		if (!Unique.contains(Descriptor.Entrypoint))
 			return std::unexpected(MakeError(AssetExportErrorCode::TemplateIncompatible, "Template file list must include its entrypoint"));
 		Json Document;
-		Document["format"] = ExportTemplateFormat;
+		Document["format"] = Descriptor.ArtifactRole == ExportArtifactRole::Player
+			? ExportTemplateFormat : ExportDedicatedServerTemplateFormat;
 		Document["version"] = Descriptor.FormatVersion;
 		Document["targetPlatform"] = TargetPlatform(Descriptor.TargetPlatform);
 		Document["architecture"] = Descriptor.TargetArchitecture == ExportTargetArchitecture::X64 ? "x64" : "arm64";
@@ -1598,11 +1640,14 @@ namespace PulseForge
 		{
 			const std::string Text(Bytes->empty() ? "" : reinterpret_cast<const char*>(Bytes->data()), Bytes->size());
 			const Json Document = Json::parse(Text);
-			if (Document.value("format", std::string{}) != ExportTemplateFormat ||
+			const std::string Format = Document.value("format", std::string{});
+			if ((Format != ExportTemplateFormat && Format != ExportDedicatedServerTemplateFormat) ||
 				!HasExactUnsigned32(Document, "version", ExportTemplateFormatVersion))
 				return std::unexpected(MakeError(AssetExportErrorCode::TemplateIncompatible,
 					"Template format or version is unsupported", Path));
 			ExportTemplateDescriptor Result;
+			Result.ArtifactRole = Format == ExportDedicatedServerTemplateFormat
+				? ExportArtifactRole::DedicatedServer : ExportArtifactRole::Player;
 			const std::string Platform = Document.at("targetPlatform").get<std::string>();
 			if (Platform == "Windows") Result.TargetPlatform = ExportTargetPlatform::Windows;
 			else if (Platform == "Linux") Result.TargetPlatform = ExportTargetPlatform::Linux;
@@ -1858,7 +1903,7 @@ namespace PulseForge
 			if (Request.SourceProjectFile.empty() || Request.TemplateDescriptor.empty())
 				{ Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::InvalidRequest, "Project and template descriptor are required")); return; }
 			if (Cancelled()) { Finish(RequestID, AssetExportPhase::Cancelled, MakeError(AssetExportErrorCode::Cancelled, "Export cancelled before template resolution")); return; }
-			Update(RequestID, AssetExportPhase::ResolveTemplate, 0.08f, "Validating native player template");
+			Update(RequestID, AssetExportPhase::ResolveTemplate, 0.08f, "Validating native export template");
 			auto SourceProjectPath = Absolute(Request.SourceProjectFile);
 			if (!SourceProjectPath) { Finish(RequestID, AssetExportPhase::Failed, SourceProjectPath.error()); return; }
 			Request.SourceProjectFile = std::move(*SourceProjectPath);
@@ -1873,8 +1918,10 @@ namespace PulseForge
 			auto Descriptor = LoadExportTemplateDescriptor(Request.TemplateDescriptor);
 			if (!Descriptor) { Finish(RequestID, AssetExportPhase::Failed, Descriptor.error()); return; }
 			if (Descriptor->TargetPlatform != Request.Profile.TargetPlatform || Descriptor->TargetArchitecture != Request.Profile.Architecture ||
-				Descriptor->Configuration != Request.Profile.Configuration || Descriptor->RendererBackend != "Vulkan")
-				{ Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::TemplateIncompatible, "Template target, architecture, configuration, or renderer differs from profile", Request.TemplateDescriptor)); return; }
+				Descriptor->Configuration != Request.Profile.Configuration || Descriptor->RendererBackend != "Vulkan" ||
+				Descriptor->ArtifactRole != Request.Profile.ArtifactRole)
+				{ Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::TemplateIncompatible,
+					"Template target, architecture, configuration, renderer, or artifact role differs from profile", Request.TemplateDescriptor)); return; }
 			if (Descriptor->RuntimeABI != CookedRuntimeABIIdentifier || Descriptor->CookManifestSchema != CookedAssetCatalog::ManifestVersion)
 				{ Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::TemplateIncompatible, "Template ABI or cooked manifest schema is incompatible", Request.TemplateDescriptor)); return; }
 			Update(RequestID, AssetExportPhase::ResolveTemplate, 0.12f, "Template descriptor compatibility verified");
@@ -1961,7 +2008,8 @@ namespace PulseForge
 				const bool IsOutputDirectory = std::filesystem::is_directory(PathForIo(Output), Error);
 				if (Error || !IsOutputDirectory) { Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::PublicationFailed, "Export destination is not a directory", Output)); return; }
 				auto Existing = ValidateInventory(Output, TemplateFiles, ResourcePrefix,
-					Request.Profile.ProfileID.ToString(), Project->GetDescription().ID.ToString(), OutputCaseSensitive);
+					Request.Profile.ProfileID.ToString(), Project->GetDescription().ID.ToString(),
+					Descriptor->ArtifactRole, OutputCaseSensitive);
 				if (!Existing) { Finish(RequestID, AssetExportPhase::Failed, Existing.error()); return; }
 				PreviousOwned = std::move(Existing->Files);
 				auto Tree = CaptureTree(Output, CancellationToken);
@@ -2381,12 +2429,14 @@ namespace PulseForge
 			}
 			Json TemplateOwnership;
 			TemplateOwnership["format"] = "PulseForgeTemplateOwnership";
-			TemplateOwnership["version"] = 1;
+			TemplateOwnership["version"] = 2;
 			TemplateOwnership["profileId"] = Request.Profile.ProfileID.ToString();
 			TemplateOwnership["projectId"] = Project->GetDescription().ID.ToString();
+			TemplateOwnership["artifactRole"] = ArtifactRoleName(Descriptor->ArtifactRole);
 			TemplateOwnership["entrypoint"] = Descriptor->Entrypoint;
 			TemplateOwnership["templateFiles"] = std::vector<std::string>(TemplateFiles.begin(), TemplateFiles.end());
-			TemplateOwnership["membershipDigest"] = TemplateMembershipDigest(TemplateFiles, Descriptor->Entrypoint);
+			TemplateOwnership["membershipDigest"] = TemplateMembershipDigest(
+				TemplateFiles, Descriptor->Entrypoint, Descriptor->ArtifactRole, 2);
 			const std::string TemplateOwnershipText = TemplateOwnership.dump(2) + "\n";
 			if (auto Saved = WriteText(Candidate / std::filesystem::u8path(TemplateOwnershipName), TemplateOwnershipText); !Saved)
 				{ Finish(RequestID, AssetExportPhase::Failed, Saved.error()); return; }
@@ -2432,7 +2482,8 @@ namespace PulseForge
 					{ Finish(RequestID, AssetExportPhase::Failed, MakeError(AssetExportErrorCode::PublicationFailed,
 						"Existing package membership or contents changed after staging; preserving it", Output)); return; }
 				auto FreshOwnership = ValidateInventory(Output, TemplateFiles, ResourcePrefix,
-					Request.Profile.ProfileID.ToString(), Project->GetDescription().ID.ToString(), OutputCaseSensitive);
+					Request.Profile.ProfileID.ToString(), Project->GetDescription().ID.ToString(),
+					Descriptor->ArtifactRole, OutputCaseSensitive);
 				if (!FreshOwnership || FreshOwnership->Files != PreviousOwned)
 					{ Finish(RequestID, AssetExportPhase::Failed, FreshOwnership ?
 						MakeError(AssetExportErrorCode::PublicationFailed, "Package ownership changed after staging", Output) : FreshOwnership.error()); return; }

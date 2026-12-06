@@ -66,6 +66,14 @@ namespace PulseForgeEditor
 	{
 		if (!EditedProfile || (m_Profile && *EditedProfile == *m_Profile)) return;
 		m_Profile = std::move(EditedProfile);
+		if (!m_TemplateDescriptorPath.empty())
+		{
+			const auto Descriptor = PulseForge::LoadExportTemplateDescriptor(m_TemplateDescriptorPath);
+			if (!Descriptor || Descriptor->TargetPlatform != m_Profile->TargetPlatform ||
+				Descriptor->TargetArchitecture != m_Profile->Architecture ||
+				Descriptor->Configuration != m_Profile->Configuration || Descriptor->ArtifactRole != m_Profile->ArtifactRole)
+				m_TemplateDescriptorPath.clear();
+		}
 		m_StatusMessage = "Profile has unsaved edits.";
 	}
 
@@ -188,7 +196,34 @@ namespace PulseForgeEditor
 			return;
 		}
 		case EditorBuildProfileDialogKind::SelectTemplate:
-			m_TemplateDescriptorPath = *SelectedPath;
+			if (!m_Profile)
+			{
+				m_StatusMessage = "Create or load a profile before selecting its export template.";
+				return;
+			}
+			{
+				auto Descriptor = PulseForge::LoadExportTemplateDescriptor(*SelectedPath);
+				if (!Descriptor)
+				{
+					m_StatusMessage = Descriptor.error().Message;
+					return;
+				}
+				if (Descriptor->TargetPlatform != m_Profile->TargetPlatform ||
+					Descriptor->TargetArchitecture != m_Profile->Architecture ||
+					Descriptor->Configuration != m_Profile->Configuration || Descriptor->ArtifactRole != m_Profile->ArtifactRole)
+				{
+					m_StatusMessage = "The selected export template does not match the profile target, architecture, configuration, or artifact role.";
+					return;
+				}
+				auto Root = PulseForge::ResolveExportTemplateRoot(*SelectedPath);
+				if (!Root)
+				{
+					m_StatusMessage = Root.error().Message;
+					return;
+				}
+				m_TemplateDescriptorPath = *SelectedPath;
+				m_StatusMessage = "Export template selected.";
+			}
 			return;
 		}
 	}
@@ -235,7 +270,7 @@ namespace PulseForgeEditor
 		}
 		if (m_TemplateDescriptorPath.empty())
 		{
-			m_StatusMessage = "Select a compatible local player template before exporting.";
+			m_StatusMessage = "Select a compatible local export template before exporting.";
 			return;
 		}
 

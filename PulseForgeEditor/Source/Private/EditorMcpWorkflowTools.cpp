@@ -76,6 +76,7 @@ namespace PulseForgeEditor
 				{ "architecture", Profile.Architecture == PulseForge::ExportTargetArchitecture::X64 ? "x64" : "arm64" },
 				{ "configuration", PulseForge::GetCookedBuildConfigurationName(Profile.Configuration) },
 				{ "renderer", "vulkan" },
+				{ "artifactRole", Profile.ArtifactRole == PulseForge::ExportArtifactRole::Player ? "player" : "dedicatedServer" },
 				{ "startupSceneId", Profile.StartupScene.ToString() },
 				{ "dynamicRootIds", std::move(Roots) },
 				{ "defaultOutputPath", Profile.DefaultOutputPath.generic_string() },
@@ -216,6 +217,15 @@ namespace PulseForgeEditor
 				if (!Parsed) return std::unexpected(Parsed.error());
 				Profile.Configuration = *Parsed;
 			}
+			if (Arguments.contains("artifactRole"))
+			{
+				if (!Arguments["artifactRole"].is_string())
+					return std::unexpected("artifactRole must be player or dedicatedServer.");
+				const std::string Value = Arguments["artifactRole"].get<std::string>();
+				if (Value == "player") Profile.ArtifactRole = PulseForge::ExportArtifactRole::Player;
+				else if (Value == "dedicatedServer") Profile.ArtifactRole = PulseForge::ExportArtifactRole::DedicatedServer;
+				else return std::unexpected("artifactRole must be player or dedicatedServer.");
+			}
 			if (Arguments.contains("startupSceneId"))
 			{
 				if (!Arguments["startupSceneId"].is_string()) return std::unexpected("startupSceneId must be a scene UUID string.");
@@ -265,6 +275,12 @@ namespace PulseForgeEditor
 					Profile.Window = PulseForge::ExportWindowSettings{ *Width, *Height };
 				}
 			}
+			if (Profile.ArtifactRole == PulseForge::ExportArtifactRole::DedicatedServer)
+			{
+				Profile.TargetPlatform = PulseForge::ExportTargetPlatform::Linux;
+				Profile.Architecture = PulseForge::ExportTargetArchitecture::X64;
+				Profile.Window.reset();
+			}
 			auto Valid = PulseForge::ExportBuildProfileSerializer::Serialize(Profile);
 			if (!Valid) return std::unexpected(Valid.error().Message);
 			return Profile;
@@ -300,13 +316,13 @@ namespace PulseForgeEditor
 				R"({"type":"object","properties":{},"additionalProperties":false})" },
 			{ "build.profile.create", "Create Build Profile", "Create a profile through the existing Build Profiles controller.",
 				R"({"type":"object","properties":{},"additionalProperties":false})" },
-			{ "build.profile.configure", "Configure Build Profile", "Edit validated target, startup scene, dynamic roots and output through the Build Profiles owner.",
-				R"({"type":"object","properties":{"displayName":{"type":"string"},"targetPlatform":{"enum":["windows","linux","macos"]},"architecture":{"enum":["x64","arm64"]},"configuration":{"enum":["Debug","Release","Dist"]},"startupSceneId":{"type":"string"},"dynamicRootIds":{"type":"array","maxItems":4096,"items":{"type":"string"}},"defaultOutputPath":{"type":"string"},"window":{"type":["object","null"]}},"additionalProperties":false})" },
-			{ "build.template.select", "Select Player Template", "Select a validated local template descriptor compatible with the profile.",
+			{ "build.profile.configure", "Configure Build Profile", "Edit target, artifact role, startup scene, dynamic roots and output through the Build Profiles owner. Dedicated servers select Linux x64 and clear window settings.",
+				R"({"type":"object","properties":{"displayName":{"type":"string"},"targetPlatform":{"enum":["windows","linux","macos"]},"architecture":{"enum":["x64","arm64"]},"configuration":{"enum":["Debug","Release","Dist"]},"artifactRole":{"enum":["player","dedicatedServer"]},"startupSceneId":{"type":"string"},"dynamicRootIds":{"type":"array","maxItems":4096,"items":{"type":"string"}},"defaultOutputPath":{"type":"string"},"window":{"type":["object","null"]}},"additionalProperties":false})" },
+			{ "build.template.select", "Select Export Template", "Select a validated local player or dedicated-server template compatible with the profile.",
 				R"({"type":"object","properties":{"descriptorPath":{"type":"string"}},"required":["descriptorPath"],"additionalProperties":false})" },
 			{ "build.profile.save", "Save Build Profile", "Persist the profile under the selected project using the existing versioned serializer.",
 				R"({"type":"object","properties":{"projectRelativePath":{"type":"string"}},"required":["projectRelativePath"],"additionalProperties":false})" },
-			{ "build.validate", "Validate Export Request", "Check saved content, profile and compatible local player template before export.",
+			{ "build.validate", "Validate Export Request", "Check saved content, profile and compatible local export template before export.",
 				R"({"type":"object","properties":{},"additionalProperties":false})" },
 			{ "build.export.start", "Start Build Export", "Run the existing asynchronous cook/export service from saved project content.",
 				R"({"type":"object","properties":{},"additionalProperties":false})" },
@@ -494,15 +510,15 @@ namespace PulseForgeEditor
 		if (ToolName == "build.template.select")
 		{
 			if (!Arguments.contains("descriptorPath") || !Arguments["descriptorPath"].is_string())
-				return std::unexpected("descriptorPath must be a local player template path.");
+				return std::unexpected("descriptorPath must be a local export template path.");
 			const auto State = Context.BuildProfiles->GetPanelState(Context.BuildProfileContext);
 			if (!State.Profile) return std::unexpected("Create or load a build profile before selecting its template.");
 			const std::filesystem::path Descriptor = std::filesystem::u8path(Arguments["descriptorPath"].get<std::string>());
 			auto Loaded = PulseForge::LoadExportTemplateDescriptor(Descriptor);
 			if (!Loaded) return std::unexpected(Loaded.error().Message);
 			if (Loaded->TargetPlatform != State.Profile->TargetPlatform || Loaded->TargetArchitecture != State.Profile->Architecture ||
-				Loaded->Configuration != State.Profile->Configuration)
-				return std::unexpected("The selected player template does not match the profile target, architecture and configuration.");
+				Loaded->Configuration != State.Profile->Configuration || Loaded->ArtifactRole != State.Profile->ArtifactRole)
+				return std::unexpected("The selected export template does not match the profile target, architecture, configuration and artifact role.");
 			auto Root = PulseForge::ResolveExportTemplateRoot(Descriptor);
 			if (!Root) return std::unexpected(Root.error().Message);
 			Context.BuildProfiles->ResolveDialogResult({ EditorBuildProfileDialogKind::SelectTemplate, {}, {} }, Descriptor);
@@ -524,12 +540,12 @@ namespace PulseForgeEditor
 			if (!State.Profile) return std::unexpected("Create or load a build profile before validation.");
 			auto Serialized = PulseForge::ExportBuildProfileSerializer::Serialize(*State.Profile);
 			if (!Serialized) return std::unexpected(Serialized.error().Message);
-			if (State.TemplateDescriptorPath.empty()) return std::unexpected("Select a compatible local player template before validation.");
+			if (State.TemplateDescriptorPath.empty()) return std::unexpected("Select a compatible local export template before validation.");
 			auto Descriptor = PulseForge::LoadExportTemplateDescriptor(State.TemplateDescriptorPath);
 			if (!Descriptor) return std::unexpected(Descriptor.error().Message);
 			if (Descriptor->TargetPlatform != State.Profile->TargetPlatform || Descriptor->TargetArchitecture != State.Profile->Architecture ||
-				Descriptor->Configuration != State.Profile->Configuration)
-				return std::unexpected("The selected player template does not match the profile target, architecture and configuration.");
+				Descriptor->Configuration != State.Profile->Configuration || Descriptor->ArtifactRole != State.Profile->ArtifactRole)
+				return std::unexpected("The selected export template does not match the profile target, architecture, configuration and artifact role.");
 			auto Root = PulseForge::ResolveExportTemplateRoot(State.TemplateDescriptorPath);
 			if (!Root) return std::unexpected(Root.error().Message);
 			return Encode({ { "valid", true }, { "savedContentReady", State.SavedContentReady },

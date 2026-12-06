@@ -670,6 +670,9 @@ if(BUILD_TESTING)
 
 	add_custom_target(PulseForgeTests)
 	add_dependencies(PulseForgeTests ${PULSEFORGE_TEST_EXECUTABLE_TARGETS} PulseForgeCook)
+	if(TARGET PulseForgeDedicatedServerTemplate)
+		add_dependencies(PulseForgeTests PulseForgeDedicatedServerTemplate)
+	endif()
 	if(PULSEFORGE_ENABLE_QUALITY_CHECKS)
 		add_dependencies(PulseForgeTests PulseForgePublicHeaderChecks)
 	endif()
@@ -677,14 +680,15 @@ if(BUILD_TESTING)
 		TARGET PulseForgeCookedPlayerTemplate)
 		find_package(Python3 COMPONENTS Interpreter QUIET)
 		if(Python3_Interpreter_FOUND)
-			if(PULSEFORGE_PLATFORM_LINUX AND TARGET PulseForgeDedicatedServer)
+			if(PULSEFORGE_PLATFORM_LINUX AND TARGET PulseForgeDedicatedServerTemplate)
 				add_test(NAME PulseForge.SignalRelay.PackagedMultiplayerPlayers
 					COMMAND "${Python3_EXECUTABLE}"
 						"${CMAKE_CURRENT_SOURCE_DIR}/Tests/Platform/SignalRelayMultiplayerPackageAcceptance.py"
 						--export "$<TARGET_FILE:PulseForgeExport>"
-						--server "$<TARGET_FILE:PulseForgeDedicatedServer>"
 						--template-root "${PF_COOKED_PLAYER_TEMPLATE_ROOT}"
 						--template-descriptor "$<TARGET_FILE_DIR:PulseForgeCookedGame>/PulseForgePlayerTemplate.json"
+						--server-template-root "$<TARGET_FILE_DIR:PulseForgeDedicatedServer>"
+						--server-template-descriptor "$<TARGET_FILE_DIR:PulseForgeDedicatedServer>/PulseForgeDedicatedServerTemplate.json"
 						--source-project "${CMAKE_CURRENT_SOURCE_DIR}/Samples/SignalRelay/SignalRelay.pfproj")
 				set_tests_properties(PulseForge.SignalRelay.PackagedMultiplayerPlayers
 					PROPERTIES RUN_SERIAL TRUE TIMEOUT 720 CONFIGURATIONS Debug)

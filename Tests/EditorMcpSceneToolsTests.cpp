@@ -884,6 +884,14 @@ namespace
 		const auto Definitions = EditorMcpWorkflowTools::GetDefinitions();
 		PF_CHECK(Tests, std::any_of(Definitions.begin(), Definitions.end(),
 			[](const EditorMcpToolDefinition& Definition) { return Definition.Name == "play.actions.list"; }));
+		const auto BuildProfileDefinition = std::find_if(Definitions.begin(), Definitions.end(),
+			[](const EditorMcpToolDefinition& Definition) { return Definition.Name == "build.profile.configure"; });
+		PF_CHECK(Tests, BuildProfileDefinition != Definitions.end());
+		if (BuildProfileDefinition != Definitions.end())
+		{
+			const Json InputSchema = Json::parse(BuildProfileDefinition->InputSchemaJson);
+			PF_CHECK(Tests, InputSchema["properties"]["artifactRole"]["enum"] == Json::array({ "player", "dedicatedServer" }));
+		}
 		auto Started = Call("play.start");
 		PF_CHECK(Tests, Started && (*Started)["running"] == true && RuntimeActive);
 		Context.RuntimeActive = true;
@@ -936,6 +944,22 @@ namespace
 		});
 		PF_CHECK(Tests, Configured && (*Configured)["profile"]["displayName"] == "MCP test profile");
 		PF_CHECK(Tests, Configured && (*Configured)["profile"]["window"]["width"] == 1440);
+		auto ConfiguredServer = Call("build.profile.configure", {
+			{ "artifactRole", "dedicatedServer" }, { "window", { { "width", 800 }, { "height", 600 } } }
+		});
+		PF_CHECK(Tests, ConfiguredServer && (*ConfiguredServer)["profile"]["artifactRole"] == "dedicatedServer" &&
+			(*ConfiguredServer)["profile"]["targetPlatform"] == "linux" &&
+			(*ConfiguredServer)["profile"]["architecture"] == "x64" &&
+			(*ConfiguredServer)["profile"]["window"].is_null());
+		Configured = Call("build.profile.configure", {
+			{ "artifactRole", "player" }, { "targetPlatform", (*Configured)["profile"]["targetPlatform"] },
+			{ "architecture", (*Configured)["profile"]["architecture"] }, { "configuration", "Release" },
+			{ "startupSceneId", SceneID->ToString() }, { "dynamicRootIds", Json::array({ SceneID->ToString() }) },
+			{ "defaultOutputPath", "Build/Exports/MCP Test" },
+			{ "window", { { "width", 1440 }, { "height", 900 } } }
+		});
+		PF_CHECK(Tests, Configured && (*Configured)["profile"]["artifactRole"] == "player" &&
+			(*Configured)["profile"]["window"]["width"] == 1440);
 		PF_CHECK(Tests, !Call("build.profile.configure", { { "defaultOutputPath", "../outside" } }));
 		auto Saved = Call("build.profile.save", { { "projectRelativePath", "MCP.pfbuildprofile" } });
 		PF_CHECK(Tests, Saved && (*Saved)["profilePath"].get<std::string>().find("MCP.pfbuildprofile") != std::string::npos);

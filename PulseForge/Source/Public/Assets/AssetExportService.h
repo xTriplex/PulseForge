@@ -20,6 +20,7 @@
 namespace PulseForge
 {
 	inline constexpr std::string_view ExportTemplateFormat = "PulseForgePlayerTemplate";
+	inline constexpr std::string_view ExportDedicatedServerTemplateFormat = "PulseForgeDedicatedServerTemplate";
 	inline constexpr uint32_t ExportTemplateFormatVersion = 1;
 	inline constexpr size_t MaximumExportLogBytes = 128u * 1024u;
 	inline constexpr size_t MaximumExportFileCount = 4096;
@@ -31,6 +32,7 @@ namespace PulseForge
 		ExportTargetPlatform TargetPlatform = ExportTargetPlatform::Windows;
 		ExportTargetArchitecture TargetArchitecture = ExportTargetArchitecture::X64;
 		CookedBuildConfiguration Configuration = CookedBuildConfiguration::Release;
+		ExportArtifactRole ArtifactRole = ExportArtifactRole::Player;
 		std::string RendererBackend;
 		std::string RuntimeABI;
 		uint32_t CookManifestSchema = 0;

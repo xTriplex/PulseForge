@@ -16,6 +16,7 @@ namespace PulseForgeEditor
 		constexpr std::array<const char*, 3> TargetPlatformNames = { "Windows", "Linux", "macOS" };
 		constexpr std::array<const char*, 2> TargetArchitectureNames = { "x64", "Apple Silicon (arm64)" };
 		constexpr std::array<const char*, 3> ConfigurationNames = { "Debug", "Release", "Dist" };
+		constexpr std::array<const char*, 2> ArtifactRoleNames = { "Player", "Dedicated server (Linux x64)" };
 
 		const char* PhaseName(PulseForge::AssetExportPhase Phase) noexcept
 		{
@@ -24,7 +25,7 @@ namespace PulseForgeEditor
 			{
 			case AssetExportPhase::Idle: return "Idle";
 			case AssetExportPhase::Validate: return "Validate request";
-			case AssetExportPhase::ResolveTemplate: return "Resolve player template";
+			case AssetExportPhase::ResolveTemplate: return "Resolve export template";
 			case AssetExportPhase::Cook: return "Cook content";
 			case AssetExportPhase::Stage: return "Stage package";
 			case AssetExportPhase::Verify: return "Verify package";
@@ -91,8 +92,23 @@ namespace PulseForgeEditor
 				EditableProfile->DisplayName = NameBuffer.data();
 			}
 
+			int ArtifactRoleIndex = static_cast<int>(EditableProfile->ArtifactRole);
+			if (ArtifactRoleIndex < 0 || ArtifactRoleIndex >= static_cast<int>(ArtifactRoleNames.size())) ArtifactRoleIndex = 0;
+			if (ImGui::Combo("Artifact role", &ArtifactRoleIndex, ArtifactRoleNames.data(),
+					static_cast<int>(ArtifactRoleNames.size())))
+			{
+				EditableProfile->ArtifactRole = static_cast<PulseForge::ExportArtifactRole>(ArtifactRoleIndex);
+				if (EditableProfile->ArtifactRole == PulseForge::ExportArtifactRole::DedicatedServer)
+				{
+					EditableProfile->TargetPlatform = PulseForge::ExportTargetPlatform::Linux;
+					EditableProfile->Architecture = PulseForge::ExportTargetArchitecture::X64;
+					EditableProfile->Window.reset();
+				}
+			}
+
 			int PlatformIndex = static_cast<int>(EditableProfile->TargetPlatform);
 			if (PlatformIndex < 0 || PlatformIndex >= static_cast<int>(TargetPlatformNames.size())) PlatformIndex = 0;
+			ImGui::BeginDisabled(EditableProfile->ArtifactRole == PulseForge::ExportArtifactRole::DedicatedServer);
 			if (ImGui::Combo("Target platform", &PlatformIndex, TargetPlatformNames.data(), static_cast<int>(TargetPlatformNames.size())))
 			{
 				EditableProfile->TargetPlatform = static_cast<PulseForge::ExportTargetPlatform>(PlatformIndex);
@@ -105,6 +121,7 @@ namespace PulseForgeEditor
 			{
 				EditableProfile->Architecture = static_cast<PulseForge::ExportTargetArchitecture>(ArchitectureIndex);
 			}
+			ImGui::EndDisabled();
 
 			int ConfigurationIndex = static_cast<int>(EditableProfile->Configuration);
 			if (ConfigurationIndex < 0 || ConfigurationIndex >= static_cast<int>(ConfigurationNames.size())) ConfigurationIndex = 1;
@@ -113,7 +130,10 @@ namespace PulseForgeEditor
 			{
 				EditableProfile->Configuration = static_cast<PulseForge::CookedBuildConfiguration>(ConfigurationIndex);
 			}
-			ImGui::Text("Renderer: Vulkan");
+			if (EditableProfile->ArtifactRole == PulseForge::ExportArtifactRole::DedicatedServer)
+				ImGui::TextWrapped("Cooked-content compatibility: Vulkan. The server package contains no graphics runtime.");
+			else
+				ImGui::Text("Renderer: Vulkan");
 
 			if (!m_StartupSceneBufferInitialized || m_StartupSceneProfileID != EditableProfile->ProfileID ||
 				m_StartupSceneValue != EditableProfile->StartupScene)
@@ -169,9 +189,9 @@ namespace PulseForgeEditor
 			}
 
 			if (!TemplateDescriptorPath.empty())
-				ImGui::TextWrapped("Player template: %.*s", static_cast<int>(TemplateDescriptorPath.size()), TemplateDescriptorPath.data());
-			else Style.TextMuted("No local player template selected.");
-			if (ImGui::Button("Select player template...")) Result.Action.Kind = EditorBuildProfileActionKind::SelectTemplate;
+				ImGui::TextWrapped("Export template: %.*s", static_cast<int>(TemplateDescriptorPath.size()), TemplateDescriptorPath.data());
+			else Style.TextMuted("No compatible local export template selected.");
+			if (ImGui::Button("Select export template...")) Result.Action.Kind = EditorBuildProfileActionKind::SelectTemplate;
 
 			ImGui::Separator();
 			if (!ProjectOpen) Style.TextMuted("Open a project before exporting.");

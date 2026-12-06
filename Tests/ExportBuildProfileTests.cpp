@@ -57,6 +57,7 @@ namespace
 		PF_CHECK(Tests, Parsed->TargetPlatform == ExportTargetPlatform::Windows);
 		PF_CHECK(Tests, Parsed->Architecture == ExportTargetArchitecture::X64);
 		PF_CHECK(Tests, Parsed->Configuration == CookedBuildConfiguration::Release);
+		PF_CHECK(Tests, Parsed->ArtifactRole == ExportArtifactRole::Player);
 		PF_CHECK(Tests, Parsed->StartupScene == Profile.StartupScene);
 		PF_CHECK(Tests, Parsed->DynamicRoots.size() == 2);
 		PF_CHECK(Tests, std::is_sorted(Parsed->DynamicRoots.begin(), Parsed->DynamicRoots.end()));
@@ -74,17 +75,17 @@ namespace
 		if (!Serialized) return;
 
 		std::string MissingVersion = *Serialized;
-		PF_CHECK(Tests, ReplaceOnce(MissingVersion, "  \"version\": 1,\n", ""));
+		PF_CHECK(Tests, ReplaceOnce(MissingVersion, "  \"version\": 2,\n", ""));
 		auto Missing = ExportBuildProfileSerializer::Parse(MissingVersion);
 		PF_CHECK(Tests, !Missing && Missing.error().Code == ExportBuildProfileErrorCode::InvalidDocument);
 
 		std::string FutureVersion = *Serialized;
-		PF_CHECK(Tests, ReplaceOnce(FutureVersion, "\"version\": 1", "\"version\": 99"));
+		PF_CHECK(Tests, ReplaceOnce(FutureVersion, "\"version\": 2", "\"version\": 99"));
 		auto Future = ExportBuildProfileSerializer::Parse(FutureVersion);
 		PF_CHECK(Tests, !Future && Future.error().Code == ExportBuildProfileErrorCode::UnsupportedVersion);
 
 		std::string DuplicateField = *Serialized;
-		PF_CHECK(Tests, ReplaceOnce(DuplicateField, "\"version\": 1,", "\"version\": 1,\n  \"version\": 1,"));
+		PF_CHECK(Tests, ReplaceOnce(DuplicateField, "\"version\": 2,", "\"version\": 2,\n  \"version\": 2,"));
 		auto Duplicate = ExportBuildProfileSerializer::Parse(DuplicateField);
 		PF_CHECK(Tests, !Duplicate && Duplicate.error().Code == ExportBuildProfileErrorCode::InvalidDocument);
 
@@ -95,6 +96,48 @@ namespace
 		PF_CHECK(Tests, ReplaceOnce(MissingRequired, "  \"startupScene\": \"22000000-0000-0000-0000-000000000002\",\n", ""));
 		auto MissingField = ExportBuildProfileSerializer::Parse(MissingRequired);
 		PF_CHECK(Tests, !MissingField && MissingField.error().Code == ExportBuildProfileErrorCode::InvalidDocument);
+
+		std::string Legacy = *Serialized;
+		PF_CHECK(Tests, ReplaceOnce(Legacy, "\"version\": 2", "\"version\": 1"));
+		PF_CHECK(Tests, ReplaceOnce(Legacy, "  \"artifactRole\": \"player\",\n", ""));
+		const auto LegacyProfile = ExportBuildProfileSerializer::Parse(Legacy);
+		PF_CHECK(Tests, LegacyProfile && LegacyProfile->ArtifactRole == ExportArtifactRole::Player);
+		if (LegacyProfile)
+		{
+			const auto Upgraded = ExportBuildProfileSerializer::Serialize(*LegacyProfile);
+			PF_CHECK(Tests, Upgraded && Upgraded->find("\"version\": 2") != std::string::npos &&
+				Upgraded->find("\"artifactRole\": \"player\"") != std::string::npos);
+		}
+
+		for (const std::string_view InvalidVersion : { "1.5", "4294967296", "-1" })
+		{
+			std::string Invalid = *Serialized;
+			PF_CHECK(Tests, ReplaceOnce(Invalid, "\"version\": 2", "\"version\": " + std::string(InvalidVersion)));
+			const auto InvalidParsed = ExportBuildProfileSerializer::Parse(Invalid);
+			PF_CHECK(Tests, !InvalidParsed);
+		}
+	}
+
+	void TestDedicatedServerProfileContract(TestRunner& Tests)
+	{
+		ExportBuildProfile Profile = MakeProfile();
+		Profile.TargetPlatform = ExportTargetPlatform::Linux;
+		Profile.ArtifactRole = ExportArtifactRole::DedicatedServer;
+		Profile.Window.reset();
+		const auto Serialized = ExportBuildProfileSerializer::Serialize(Profile);
+		PF_CHECK(Tests, Serialized && Serialized->find("\"artifactRole\": \"dedicatedServer\"") != std::string::npos);
+		if (!Serialized) return;
+		const auto Parsed = ExportBuildProfileSerializer::Parse(*Serialized);
+		PF_CHECK(Tests, Parsed && Parsed->ArtifactRole == ExportArtifactRole::DedicatedServer &&
+			Parsed->TargetPlatform == ExportTargetPlatform::Linux && !Parsed->Window);
+
+		Profile.TargetPlatform = ExportTargetPlatform::Windows;
+		const auto WrongPlatform = ExportBuildProfileSerializer::Serialize(Profile);
+		PF_CHECK(Tests, !WrongPlatform && WrongPlatform.error().Code == ExportBuildProfileErrorCode::InvalidProfile);
+		Profile.TargetPlatform = ExportTargetPlatform::Linux;
+		Profile.Window = ExportWindowSettings{ 1280, 720 };
+		const auto WithWindow = ExportBuildProfileSerializer::Serialize(Profile);
+		PF_CHECK(Tests, !WithWindow && WithWindow.error().Code == ExportBuildProfileErrorCode::InvalidProfile);
 	}
 
 	void TestTargetArchitectureAndOutputValidation(TestRunner& Tests)
@@ -156,6 +199,7 @@ void RunExportBuildProfileTests(TestRunner& Tests)
 {
 	TestDeterministicRoundTrip(Tests);
 	TestVersionAndMalformedDocuments(Tests);
+	TestDedicatedServerProfileContract(Tests);
 	TestTargetArchitectureAndOutputValidation(Tests);
 	TestWindowBounds(Tests);
 }

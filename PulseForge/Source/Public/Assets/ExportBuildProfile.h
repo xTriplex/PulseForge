@@ -33,6 +33,12 @@ namespace PulseForge
 		Vulkan
 	};
 
+	enum class ExportArtifactRole : uint8_t
+	{
+		Player,
+		DedicatedServer
+	};
+
 	struct ExportWindowSettings final
 	{
 		uint32_t Width = 1280;
@@ -49,6 +55,7 @@ namespace PulseForge
 		ExportTargetArchitecture Architecture = ExportTargetArchitecture::X64;
 		CookedBuildConfiguration Configuration = CookedBuildConfiguration::Release;
 		ExportRendererBackend Renderer = ExportRendererBackend::Vulkan;
+		ExportArtifactRole ArtifactRole = ExportArtifactRole::Player;
 		AssetID StartupScene;
 		std::vector<AssetID> DynamicRoots;
 		std::filesystem::path DefaultOutputPath = std::filesystem::path("Build") / "Exports" / "Default";
@@ -79,7 +86,8 @@ namespace PulseForge
 	class PULSEFORGE_API ExportBuildProfileSerializer final
 	{
 	public:
-		static constexpr uint32_t CurrentVersion = 1;
+		static constexpr uint32_t LegacyVersion = 1;
+		static constexpr uint32_t CurrentVersion = 2;
 		static constexpr size_t MaximumDocumentBytes = 64u * 1024u;
 		static constexpr size_t MaximumDynamicRoots = 4096;
 		static constexpr uint32_t MaximumWindowDimension = 16384;
