@@ -35,6 +35,13 @@
       "parent": null
     },
     {
+      "uuid": "a7110000-0000-4000-8000-000000000019",
+      "tag": { "name": "Signal Beacon" },
+      "transform": { "translation": [0.0, 2.4, -1.0], "rotation": [1.0, 0.0, 0.0, 0.0], "scale": [0.3, 0.3, 0.3] },
+      "meshRenderer": { "meshAsset": "a7100000-0000-4000-8000-000000000020", "materialAsset": "a7100000-0000-4000-8000-000000000033" },
+      "parent": null
+    },
+    {
       "uuid": "a7110000-0000-4000-8000-000000000017",
       "tag": { "name": "Signal Relay Core" },
       "transform": { "translation": [3.0, 0.75, -3.0], "rotation": [1.0, 0.0, 0.0, 0.0], "scale": [1.1, 1.1, 1.1] },

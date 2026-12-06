@@ -1,6 +1,8 @@
 #include "Assets/AssetCookService.h"
 #include "Assets/AssetDependencyCatalog.h"
 #include "Assets/Project.h"
+#include "Audio/AudioEngine.h"
+#include "Audio/AudioSession.h"
 #include "Input/GameplayInput.h"
 #if defined(PULSEFORGE_SIGNAL_RELAY_MULTIPLAYER_TEST)
 #include "Network/SignalRelayNetwork.h"
@@ -68,6 +70,9 @@ namespace
 
 		auto Snapshot = AssetDependencyCatalogBuilder::Build(
 			ProjectValue->GetRootPath(), ProjectValue->GetDescription().ID, 1);
+		if (!Snapshot)
+			std::cerr << "Signal Relay dependency catalog failed at " << Snapshot.error().Path.string() << ": " <<
+				Snapshot.error().Message << '\n';
 		PF_CHECK(Tests, Snapshot.has_value());
 		if (!Snapshot) return;
 
@@ -130,6 +135,16 @@ namespace
 			}
 			return Count;
 		};
+		const auto BeaconID = UUID::Parse("a7110000-0000-4000-8000-000000000019");
+		PF_CHECK(Tests, BeaconID.has_value());
+		if (!BeaconID || !Session.GetActiveScene()) return;
+		auto Beacon = Session.GetActiveScene()->FindEntity(*BeaconID);
+		PF_CHECK(Tests, Beacon.has_value());
+		if (!Beacon) return;
+		auto* Audio = Session.GetAudioSession();
+		PF_CHECK(Tests, Audio != nullptr);
+		if (!Audio) return;
+		PF_CHECK(Tests, Audio->GetEngine().GetMemoryStats().LivePlaybackCount == 0);
 		InputRoutingState Routing;
 		Routing.FocusedWindow = 1;
 		Routing.Contexts[0] = { InputContext::Gameplay, InputDeviceMask::Keyboard, 1, true };
@@ -148,10 +163,20 @@ namespace
 		};
 
 		PF_CHECK(Tests, ModuleCount() == 2);
+		const auto InitialBeaconTransform = Beacon->GetTransform();
+		PF_CHECK(Tests, InitialBeaconTransform && std::abs(InitialBeaconTransform->Translation.y - 2.4f) < 0.001f);
 		PF_CHECK(Tests, AdvanceFrame());
+		for (uint32_t Frame = 0; Frame < 30; ++Frame) PF_CHECK(Tests, AdvanceFrame());
+		const auto BobbedBeaconTransform = Beacon->GetTransform();
+		PF_CHECK(Tests, BobbedBeaconTransform && InitialBeaconTransform &&
+			std::abs(BobbedBeaconTransform->Translation.x - InitialBeaconTransform->Translation.x) < 0.001f &&
+			std::abs(BobbedBeaconTransform->Translation.z - InitialBeaconTransform->Translation.z) < 0.001f &&
+			BobbedBeaconTransform->Translation.y > InitialBeaconTransform->Translation.y + 0.05f);
 		PF_CHECK(Tests, FindHudText("a7120000-0000-4000-8000-000000000042") == "POWER MODULES  0 / 2    SCORE 000");
 		PF_CHECK(Tests, SendKey(InputKey::Space));
 		PF_CHECK(Tests, FindHudText("a7120000-0000-4000-8000-000000000042") == "POWER MODULES  1 / 2    SCORE 050");
+		PF_CHECK(Tests, Audio->GetEngine().GetMemoryStats().LivePlaybackCount > 0 &&
+			Audio->GetEngine().GetMemoryStats().RetainedClipCount == 1);
 
 		const InputControl MoveRight{ InputDevice::Keyboard, static_cast<uint16_t>(InputKey::D) };
 		PF_CHECK(Tests, GameplayInput.QueueEvent({ .Kind = InputEventKind::Pressed, .Control = MoveRight, .Window = 1 }));
@@ -168,6 +193,8 @@ namespace
 		PF_CHECK(Tests, IntermediatePosition && std::abs(IntermediatePosition->Translation.x - 2.0f) < 0.01f);
 		PF_CHECK(Tests, SendKey(InputKey::Space));
 		PF_CHECK(Tests, FindHudText("a7120000-0000-4000-8000-000000000042") == "POWER MODULES  2 / 2    SCORE 100");
+		PF_CHECK(Tests, Audio->GetEngine().GetMemoryStats().LivePlaybackCount > 0 &&
+			Audio->GetEngine().GetMemoryStats().RetainedClipCount == 1);
 
 		const InputControl MoveUp{ InputDevice::Keyboard, static_cast<uint16_t>(InputKey::W) };
 		PF_CHECK(Tests, GameplayInput.QueueEvent({ .Kind = InputEventKind::Pressed, .Control = MoveUp, .Window = 1 }));

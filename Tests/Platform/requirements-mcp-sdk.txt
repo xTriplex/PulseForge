@@ -1,0 +1,2 @@
+# Official MCP SDK used only by the real-client editor interoperability acceptance test.
+mcp==2.3.0

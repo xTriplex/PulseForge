@@ -107,10 +107,46 @@ function Wait-RelayHud($Session, [string]$ExpectedText, [int]$TimeoutSeconds = 2
 	throw "Signal Relay did not publish expected runtime UI text '$ExpectedText'. Last state: $($state | ConvertTo-Json -Compress -Depth 8)"
 }
 
+function Initialize-McpSdkClient {
+	if ($script:McpSdkPython -and (Test-Path -LiteralPath $script:McpSdkPython -PathType Leaf)) {
+		return $script:McpSdkPython
+	}
+	$venvRoot = Join-Path $TestRoot 'MCP SDK Client Environment'
+	$venvPython = Join-Path $venvRoot 'Scripts/python.exe'
+	$requirements = Join-Path $PSScriptRoot 'requirements-mcp-sdk.txt'
+	if (-not (Test-Path -LiteralPath $requirements -PathType Leaf)) { throw "MCP SDK test requirements are missing: $requirements" }
+	if (-not (Test-Path -LiteralPath $venvPython -PathType Leaf)) {
+		$venvOutput = & $PythonExecutable -m venv $venvRoot 2>&1
+		if ($LASTEXITCODE -ne 0) { throw "Could not create the test-owned MCP SDK environment: $venvOutput" }
+	}
+	$installOutput = & $venvPython -m pip install --disable-pip-version-check --no-input --requirement $requirements 2>&1
+	if ($LASTEXITCODE -ne 0) { throw "Could not install the pinned official MCP test client: $installOutput" }
+	$installedVersion = & $venvPython -c "import importlib.metadata as m; print(m.version('mcp'))" 2>&1
+	if ($LASTEXITCODE -ne 0 -or [string]$installedVersion -ne '2.3.0') {
+		throw "The test environment does not contain official MCP SDK 2.3.0: $installedVersion"
+	}
+	$script:McpSdkPython = $venvPython
+	[Console]::WriteLine("PULSEFORGE_EDITOR_MCP_SDK=PASS; sdk=2.3.0; environment=$venvRoot")
+	return $venvPython
+}
+
+function Quote-ProcessArgument([string]$Value) {
+	return '"' + $Value.Replace('"', '\"') + '"'
+}
+
 function New-McpSession([string]$ProjectPath, [string]$WorkingDirectory, [string]$UserData, [string]$Settings) {
 	$start = [System.Diagnostics.ProcessStartInfo]::new()
-	$start.FileName = $ProxyPath
-	$start.Arguments = '--project "' + $ProjectPath + '" --editor "' + $EditorPath + '"'
+	$start.FileName = Initialize-McpSdkClient
+	$sdkClientScript = Join-Path $PSScriptRoot 'EditorMcpSdkClient.py'
+	$start.Arguments = @(
+		(Quote-ProcessArgument $sdkClientScript),
+		'--proxy', (Quote-ProcessArgument $ProxyPath),
+		'--editor', (Quote-ProcessArgument $EditorPath),
+		'--project', (Quote-ProcessArgument $ProjectPath),
+		'--working-directory', (Quote-ProcessArgument $WorkingDirectory),
+		'--user-data', (Quote-ProcessArgument $UserData),
+		'--settings', (Quote-ProcessArgument $Settings)
+	) -join ' '
 	$start.WorkingDirectory = $WorkingDirectory
 	$start.UseShellExecute = $false
 	$start.CreateNoWindow = $true
@@ -120,25 +156,33 @@ function New-McpSession([string]$ProjectPath, [string]$WorkingDirectory, [string
 	$start.EnvironmentVariables['PULSEFORGE_EDITOR_SETTINGS_DIR'] = $Settings
 	$process = [System.Diagnostics.Process]::new()
 	$process.StartInfo = $start
-	if (-not $process.Start()) { throw 'Could not start the private MCP proxy.' }
+	if (-not $process.Start()) { throw 'Could not start the official MCP client bridge.' }
+	$readyRead = $process.StandardOutput.ReadLineAsync()
+	if (-not $readyRead.Wait(120000)) {
+		$process.Kill()
+		throw 'Timed out waiting for the official MCP SDK to connect to the Editor.'
+	}
+	$readyLine = $readyRead.Result
+	if ([string]::IsNullOrWhiteSpace($readyLine)) {
+		$process.WaitForExit(5000) | Out-Null
+		throw 'The official MCP SDK client exited before the Editor session became ready.'
+	}
+	$ready = $readyLine | ConvertFrom-Json
+	if ($ready.type -ne 'ready' -or $ready.sdkVersion -ne '2.3.0' -or $ready.protocolVersion -ne '2026-07-28') {
+		$process.Kill()
+		throw "Unexpected official MCP client handshake result: $readyLine"
+	}
 	return [pscustomobject]@{
 		Process = $process
 		NextID = 1
+		ProtocolVersion = [string]$ready.protocolVersion
 	}
 }
 
 function Invoke-McpRequest($Session, [string]$Method, [hashtable]$Parameters) {
 	$id = $Session.NextID
 	$Session.NextID++
-	$meta = @{
-		'io.modelcontextprotocol/protocolVersion' = '2026-07-28'
-		'io.modelcontextprotocol/clientCapabilities' = @{}
-		'io.modelcontextprotocol/clientInfo' = @{ name = 'PulseForge private workflow regression'; version = '1' }
-	}
-	$params = @{}
-	foreach ($key in $Parameters.Keys) { $params[$key] = $Parameters[$key] }
-	$params['_meta'] = $meta
-	$request = @{ jsonrpc = '2.0'; id = $id; method = $Method; params = $params } | ConvertTo-Json -Compress -Depth 32
+	$request = @{ id = $id; method = $Method; params = $Parameters } | ConvertTo-Json -Compress -Depth 32
 	$Session.Process.StandardInput.WriteLine($request)
 	$Session.Process.StandardInput.Flush()
 	$read = $Session.Process.StandardOutput.ReadLineAsync()
@@ -150,8 +194,8 @@ function Invoke-McpRequest($Session, [string]$Method, [hashtable]$Parameters) {
 		throw "The private Editor closed its MCP output during $Method. Check the CTest stderr output."
 	}
 	$response = $line | ConvertFrom-Json
-	Assert-That ($response.id -eq $id) "MCP response id mismatch for $Method."
-	Assert-That (-not $response.error) "MCP JSON-RPC error for ${Method}: $($response.error | ConvertTo-Json -Compress)"
+	Assert-That ($response.id -eq $id) "MCP SDK bridge response id mismatch for $Method."
+	Assert-That (-not $response.error) "MCP SDK request failed for ${Method}: $($response.error | ConvertTo-Json -Compress)"
 	return $response.result
 }
 
@@ -165,12 +209,11 @@ function Invoke-McpTool($Session, [string]$Name, [hashtable]$Arguments) {
 }
 
 function Start-McpSession($Session) {
-	$discovery = Invoke-McpRequest $Session 'server/discover' @{}
-	Assert-That ($discovery.resultType -eq 'complete') 'MCP discovery did not complete.'
+	Assert-That ($Session.ProtocolVersion -eq '2026-07-28') 'The official MCP client did not negotiate the supported protocol version.'
 	$tools = Invoke-McpRequest $Session 'tools/list' @{}
 	$names = @($tools.tools | ForEach-Object { $_.name })
 	foreach ($name in @('project.create','project.inspect','assets.import_file','prefab.instantiate','scene.inspect','entity.properties.inspect',
-			'entity.property.set','scene.save','play.start','play.inspect','play.stop',
+			'assets.list','entity.property.set','scene.save','history.undo','history.redo','play.start','play.inspect','play.stop',
 			'entity.components.available','entity.component.add',
 			'play.actions.list','play.send_action','build.profile.create','build.profile.configure','build.template.select','build.profile.save',
 			'build.validate','build.export.start','build.export.status','ui.open','ui.inspect','ui.set_text','ui.save','ui.undo','ui.redo')) {
@@ -362,6 +405,10 @@ try {
 	# The source fixture may be nested under Samples/VisualValidation; find the common Samples root.
 	$sampleDirectory = Split-Path -Parent $SourceProject
 	$prefabSource = $null
+	$gltfSource = Join-Path $sampleDirectory 'Assets\Models\WorkflowCube.gltf'
+	if (-not (Test-Path -LiteralPath $gltfSource -PathType Leaf)) {
+		$gltfSource = $null
+	}
 	while ($sampleDirectory) {
 		$candidatePrefab = Join-Path $sampleDirectory 'SignalRelay\Assets\Prefabs\RelayModule.prefab'
 		if (Test-Path -LiteralPath $candidatePrefab -PathType Leaf) {
@@ -373,6 +420,24 @@ try {
 		$sampleDirectory = $parentDirectory
 	}
 	Assert-That (-not [string]::IsNullOrWhiteSpace($prefabSource)) 'SignalRelay Prefab fixture is unavailable beneath the source sample.'
+	Assert-That (-not [string]::IsNullOrWhiteSpace($gltfSource)) 'EditorWorkflow glTF fixture is unavailable beside the source project.'
+	$luaAuthoringProject = Join-Path $sampleDirectory 'LuaAuthoring\PrefabLinkedInstances.pfproj'
+	Assert-That (Test-Path -LiteralPath $luaAuthoringProject -PathType Leaf) 'Lua Authoring linked-instance project is unavailable beside Signal Relay.'
+	$luaAuthoringSourceRoot = Split-Path -Parent $luaAuthoringProject
+	if (@(Get-ChildItem -LiteralPath $luaAuthoringSourceRoot -Force -Recurse | Where-Object {
+		($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
+	}).Count -gt 0) { throw 'Lua Authoring source fixture contains a reparse point.' }
+	$luaAuthoringRoot = Join-Path $initialRoot 'LuaAuthoring'
+	New-Item -ItemType Directory -Path $luaAuthoringRoot | Out-Null
+	Get-ChildItem -LiteralPath $luaAuthoringSourceRoot -Force | Where-Object {
+		$_.Name -ne '.pulseforge' -and $_.Name -ne '__pycache__' -and $_.Name -ne 'Build'
+	} | ForEach-Object {
+		Copy-Item -LiteralPath $_.FullName -Destination $luaAuthoringRoot -Recurse -Force
+	}
+	if (@(Get-ChildItem -LiteralPath $luaAuthoringRoot -Force -Recurse | Where-Object {
+		($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0
+	}).Count -gt 0) { throw 'Lua Authoring disposable copy contains a reparse point.' }
+	$luaAuthoringProjectFile = Join-Path $luaAuthoringRoot (Split-Path -Leaf $luaAuthoringProject)
 
 	$first = New-McpSession $initialProject $initialRoot $userData $settings
 	try {
@@ -393,6 +458,51 @@ try {
 		}
 		Assert-That (-not [string]::IsNullOrWhiteSpace($importedPrefab.assetId) -and
 			$importedPrefab.projectRelativePath -eq 'Assets/RelayModule.prefab') 'MCP did not register the imported Prefab in the disposable project.'
+		$importedGltf = Invoke-McpTool $first 'assets.import_file' @{
+			projectId = $project.projectId
+			sourcePath = $gltfSource
+			destinationPath = 'Assets/Models/WorkflowCube.gltf'
+		}
+		Assert-That (-not [string]::IsNullOrWhiteSpace($importedGltf.assetId) -and
+			$importedGltf.projectRelativePath -eq 'Assets/Models/WorkflowCube.gltf') 'MCP did not import the glTF model into the disposable project.'
+		$sceneBeforeModel = Invoke-McpTool $first 'scene.inspect' @{ limit = 32 }
+		$modelEntity = Invoke-McpTool $first 'scene.create_entity' @{
+			projectId = $project.projectId
+			sceneId = $sceneBeforeModel.sceneId
+			expectedRevision = $sceneBeforeModel.revision
+			name = 'MCP Placed Workflow Model'
+		}
+		Assert-That ($modelEntity.created -eq $true -and
+			-not [string]::IsNullOrWhiteSpace($modelEntity.entityId)) 'MCP did not create an entity for the imported glTF model.'
+		$modelRenderer = Invoke-McpTool $first 'entity.component.add' @{
+			projectId = $project.projectId
+			sceneId = $sceneBeforeModel.sceneId
+			expectedRevision = $modelEntity.revision
+			entityId = $modelEntity.entityId
+			componentId = 'meshRenderer'
+			assetId = $importedGltf.assetId
+		}
+		Assert-That ($modelRenderer.changed -eq $true -and $modelRenderer.componentId -eq 'meshRenderer' -and
+			$modelRenderer.dirty -eq $true -and $modelRenderer.canUndo -eq $true) 'MCP did not attach the imported model through scene history.'
+		$modelProperties = Invoke-McpTool $first 'entity.properties.inspect' @{
+			projectId = $project.projectId
+			sceneId = $sceneBeforeModel.sceneId
+			entityId = $modelEntity.entityId
+		}
+		$meshProperty = $modelProperties.properties | Where-Object {
+			$_.componentId -eq 'meshRenderer' -and $_.propertyId -eq 'meshAsset'
+		} | Select-Object -First 1
+		Assert-That ($null -ne $meshProperty -and $meshProperty.value -eq $importedGltf.assetId) 'Imported model asset identity was not exposed on the placed entity.'
+		$modelMoved = Invoke-McpTool $first 'entity.set_transform' @{
+			projectId = $project.projectId
+			sceneId = $sceneBeforeModel.sceneId
+			expectedRevision = $modelRenderer.revision
+			entityId = $modelEntity.entityId
+			translation = [double[]]@(2.5, 0.0, 1.75)
+			rotation = [double[]]@(1.0, 0.0, 0.0, 0.0)
+			scale = [double[]]@(1.0, 1.0, 1.0)
+		}
+		Assert-That ($modelMoved.changed -eq $true -and $modelMoved.canUndo -eq $true) 'MCP did not place the imported model through an undoable transform edit.'
 
 		$before = Invoke-McpTool $first 'scene.inspect' @{ limit = 32 }
 		$cube = $before.entities | Where-Object { $_.name -eq 'Starter Cube' } | Select-Object -First 1
@@ -501,10 +611,24 @@ try {
 		$cubeAfterOpen = $sceneAfterOpen.entities | Where-Object { $_.name -eq 'Starter Cube' } | Select-Object -First 1
 		$addedEntityAfterOpen = $sceneAfterOpen.entities | Where-Object { $_.entityId -eq $createdEntity.entityId } | Select-Object -First 1
 		$prefabRootAfterOpen = $sceneAfterOpen.entities | Where-Object { $_.entityId -eq $instantiated.rootEntityId } | Select-Object -First 1
+		$modelAfterOpen = $sceneAfterOpen.entities | Where-Object { $_.entityId -eq $modelEntity.entityId } | Select-Object -First 1
 		Assert-That ($null -ne $cubeAfterOpen -and $cubeAfterOpen.entityId -eq $identity.entityId) 'Entity identity changed after reopening.'
 		Assert-That (($cubeAfterOpen.transform.translation -join ',') -eq '2.25,0.5,-1.75' -and $sceneAfterOpen.dirty -eq $false) 'Saved edit did not survive a fresh Editor process.'
 		Assert-That ($null -ne $prefabRootAfterOpen) 'Linked Prefab root did not survive a fresh Editor process.'
 		Assert-That ($null -ne $addedEntityAfterOpen -and $addedEntityAfterOpen.name -eq 'MCP Added Component') 'MCP-created entity did not survive a fresh Editor process.'
+		Assert-That ($null -ne $modelAfterOpen -and $modelAfterOpen.name -eq 'MCP Placed Workflow Model' -and
+			[double]$modelAfterOpen.transform.translation[0] -eq 2.5 -and
+			[double]$modelAfterOpen.transform.translation[1] -eq 0.0 -and
+			[double]$modelAfterOpen.transform.translation[2] -eq 1.75) 'Imported glTF placement did not survive a fresh Editor process.'
+		$modelPropertiesAfterOpen = Invoke-McpTool $reopened 'entity.properties.inspect' @{
+			projectId = $projectAfterOpen.projectId
+			sceneId = $sceneAfterOpen.sceneId
+			entityId = $modelEntity.entityId
+		}
+		$persistedMeshProperty = $modelPropertiesAfterOpen.properties | Where-Object {
+			$_.componentId -eq 'meshRenderer' -and $_.propertyId -eq 'meshAsset'
+		} | Select-Object -First 1
+		Assert-That ($null -ne $persistedMeshProperty -and $persistedMeshProperty.value -eq $importedGltf.assetId) 'Imported glTF identity did not survive save and reopen.'
 		$addedEntityProperties = Invoke-McpTool $reopened 'entity.properties.inspect' @{
 			projectId = $projectAfterOpen.projectId
 			sceneId = $sceneAfterOpen.sceneId
@@ -629,8 +753,219 @@ try {
 			expectedRevision = $lightEdit.revision
 		}
 		Assert-That ($savedRelayScene.dirty -eq $false) 'Signal Relay scene save did not establish a clean savepoint.'
+		$signalAssets = Invoke-McpTool $signalRelayAuthoring 'assets.list' @{ limit = 256 }
+		$moduleMaterial = $signalAssets.assets | Where-Object { $_.path -eq 'Assets/Materials/Module.material' } | Select-Object -First 1
+		Assert-That ($null -ne $moduleMaterial -and $moduleMaterial.extension -eq '.material') `
+			'Signal Relay did not expose Module.material as a managed asset in the selected project.'
+		$relayCore = $signalScene.entities | Where-Object { $_.entityId -eq 'a7110000-0000-4000-8000-000000000017' } | Select-Object -First 1
+		Assert-That ($null -ne $relayCore -and $relayCore.name -eq 'Signal Relay Core') 'Signal Relay did not find the stable core entity for Material assignment.'
+		$coreProperties = Invoke-McpTool $signalRelayAuthoring 'entity.properties.inspect' @{
+			projectId = $signalProject.projectId
+			sceneId = $signalScene.sceneId
+			entityId = $relayCore.entityId
+		}
+		$materialProperty = $coreProperties.properties | Where-Object {
+			$_.componentId -eq 'meshRenderer' -and $_.propertyId -eq 'materialAsset' -and $_.editable
+		} | Select-Object -First 1
+		Assert-That ($null -ne $materialProperty -and $materialProperty.referenceKind -eq 'material' -and
+			$materialProperty.value -eq 'a7100000-0000-4000-8000-000000000033') `
+			'MCP did not discover the Signal Relay Core Material reference and its original managed value.'
+		$materialEdit = Invoke-McpTool $signalRelayAuthoring 'entity.property.set' @{
+			projectId = $signalProject.projectId
+			sceneId = $signalScene.sceneId
+			entityId = $relayCore.entityId
+			expectedRevision = $savedRelayScene.revision
+			componentId = 'meshRenderer'
+			propertyId = 'materialAsset'
+			value = $moduleMaterial.assetId
+		}
+		Assert-That ($materialEdit.changed -eq $true -and $materialEdit.revision -gt $savedRelayScene.revision -and
+			$materialEdit.dirty -eq $true -and $materialEdit.canUndo -eq $true) `
+			'Managed Material assignment did not create one revisioned, undoable scene edit.'
+		$staleMaterialEdit = Invoke-McpRequest $signalRelayAuthoring 'tools/call' @{
+			name = 'entity.property.set'
+			arguments = @{
+				projectId = $signalProject.projectId
+				sceneId = $signalScene.sceneId
+				entityId = $relayCore.entityId
+				expectedRevision = $savedRelayScene.revision
+				componentId = 'meshRenderer'
+				propertyId = 'materialAsset'
+				value = $materialProperty.value
+			}
+		}
+		Assert-That ($staleMaterialEdit.isError -eq $true) 'Stale Material assignment was accepted by the Editor MCP tool.'
+		$afterStaleMaterialScene = Invoke-McpTool $signalRelayAuthoring 'scene.inspect' @{ limit = 64 }
+		$coreAfterStale = Invoke-McpTool $signalRelayAuthoring 'entity.properties.inspect' @{
+			projectId = $signalProject.projectId
+			sceneId = $signalScene.sceneId
+			entityId = $relayCore.entityId
+		}
+		$materialAfterStale = $coreAfterStale.properties | Where-Object {
+			$_.componentId -eq 'meshRenderer' -and $_.propertyId -eq 'materialAsset'
+		} | Select-Object -First 1
+		Assert-That ($afterStaleMaterialScene.revision -eq $materialEdit.revision -and
+			$afterStaleMaterialScene.dirty -eq $true -and $afterStaleMaterialScene.canUndo -eq $true -and
+			$materialAfterStale.value -eq $moduleMaterial.assetId) `
+			'Stale Material assignment changed the accepted reference, revision, dirty state, or history.'
+		$materialUndo = Invoke-McpTool $signalRelayAuthoring 'history.undo' @{
+			projectId = $signalProject.projectId
+			sceneId = $signalScene.sceneId
+			expectedRevision = $materialEdit.revision
+		}
+		$coreAfterUndo = Invoke-McpTool $signalRelayAuthoring 'entity.properties.inspect' @{
+			projectId = $signalProject.projectId
+			sceneId = $signalScene.sceneId
+			entityId = $relayCore.entityId
+		}
+		$materialAfterUndo = $coreAfterUndo.properties | Where-Object {
+			$_.componentId -eq 'meshRenderer' -and $_.propertyId -eq 'materialAsset'
+		} | Select-Object -First 1
+		Assert-That ($materialUndo.changed -eq $true -and $materialUndo.dirty -eq $false -and $materialUndo.canRedo -eq $true -and
+			$materialAfterUndo.value -eq $materialProperty.value) 'Material assignment Undo did not restore the saved reference and clean savepoint.'
+		$materialRedo = Invoke-McpTool $signalRelayAuthoring 'history.redo' @{
+			projectId = $signalProject.projectId
+			sceneId = $signalScene.sceneId
+			expectedRevision = $materialUndo.revision
+		}
+		Assert-That ($materialRedo.changed -eq $true -and $materialRedo.dirty -eq $true -and $materialRedo.canUndo -eq $true) `
+			'Material assignment Redo did not restore the edited dirty state.'
+		$savedMaterialScene = Invoke-McpTool $signalRelayAuthoring 'scene.save' @{
+			projectId = $signalProject.projectId
+			sceneId = $signalScene.sceneId
+			expectedRevision = $materialRedo.revision
+		}
+		Assert-That ($savedMaterialScene.dirty -eq $false) 'Signal Relay Material assignment save did not establish a clean savepoint.'
 	}
 	finally { Stop-McpSession $signalRelayAuthoring }
+	[Console]::WriteLine('PULSEFORGE_MCP_MATERIAL_REFERENCE=PASS; entity=Signal Relay Core; managed=Module.material; stale-revision=reject; undo-redo-save-reopen=covered')
+
+	$luaAuthoringSession = New-McpSession $luaAuthoringProjectFile $luaAuthoringRoot $userData $settings
+	try {
+		Start-McpSession $luaAuthoringSession
+		$luaProject = Invoke-McpTool $luaAuthoringSession 'project.inspect' @{}
+		Assert-That ($luaProject.projectFile -eq 'PrefabLinkedInstances.pfproj' -and
+			$luaProject.startupSceneId -eq 'd0010000-0000-4000-8000-000000000001') `
+			'MCP did not select the disposable Lua Authoring fixture and its linked-instance scene.'
+		$luaScene = Invoke-McpTool $luaAuthoringSession 'scene.inspect' @{ limit = 64 }
+		Assert-That ($luaScene.sceneId -eq $luaProject.startupSceneId -and $luaScene.dirty -eq $false -and
+			$luaScene.canUndo -eq $false -and $luaScene.canRedo -eq $false) `
+			'Lua linked-instance scene did not open at its clean initial history state.'
+		$luaEntityId = '21000000-0000-4000-8000-000000000002'
+		$luaEntity = $luaScene.entities | Where-Object { $_.entityId -eq $luaEntityId -and $_.name -eq 'Linked cube' } | Select-Object -First 1
+		Assert-That ($null -ne $luaEntity) 'Lua Authoring scene did not expose the expected linked script entity.'
+		$luaProperties = Invoke-McpTool $luaAuthoringSession 'entity.properties.inspect' @{
+			projectId = $luaProject.projectId
+			sceneId = $luaScene.sceneId
+			entityId = $luaEntityId
+		}
+		$offsetProperty = $luaProperties.properties | Where-Object {
+			$_.componentId -eq 'script.float' -and $_.propertyId -eq 'pulse.offset' -and $_.editable
+		} | Select-Object -First 1
+		Assert-That ($null -ne $offsetProperty -and $offsetProperty.type -eq 'float' -and
+			[math]::Abs([double]$offsetProperty.value - 1.25) -lt 0.000001 -and
+			[double]$offsetProperty.minimum -le 1.75 -and [double]$offsetProperty.maximum -ge 1.75) `
+			'MCP did not discover the declared pulse.offset float property and its current value/range.'
+		$luaEdit = Invoke-McpTool $luaAuthoringSession 'entity.property.set' @{
+			projectId = $luaProject.projectId
+			sceneId = $luaScene.sceneId
+			entityId = $luaEntityId
+			expectedRevision = $luaScene.revision
+			componentId = 'script.float'
+			propertyId = 'pulse.offset'
+			value = 1.75
+		}
+		Assert-That ($luaEdit.changed -eq $true -and $luaEdit.revision -gt $luaScene.revision -and
+			$luaEdit.dirty -eq $true -and $luaEdit.canUndo -eq $true) `
+			'Script float edit did not advance revision, mark dirty, and enter scene history.'
+		$staleLuaEdit = Invoke-McpRequest $luaAuthoringSession 'tools/call' @{
+			name = 'entity.property.set'
+			arguments = @{
+				projectId = $luaProject.projectId
+				sceneId = $luaScene.sceneId
+				entityId = $luaEntityId
+				expectedRevision = $luaScene.revision
+				componentId = 'script.float'
+				propertyId = 'pulse.offset'
+				value = 1.5
+			}
+		}
+		Assert-That ($staleLuaEdit.isError -eq $true) 'Stale dynamic script property edit was accepted.'
+		$afterStaleLua = Invoke-McpTool $luaAuthoringSession 'scene.inspect' @{ limit = 64 }
+		$afterStaleProperties = Invoke-McpTool $luaAuthoringSession 'entity.properties.inspect' @{
+			projectId = $luaProject.projectId
+			sceneId = $luaScene.sceneId
+			entityId = $luaEntityId
+		}
+		$afterStaleOffset = $afterStaleProperties.properties | Where-Object {
+			$_.componentId -eq 'script.float' -and $_.propertyId -eq 'pulse.offset'
+		} | Select-Object -First 1
+		Assert-That ($afterStaleLua.revision -eq $luaEdit.revision -and $afterStaleLua.dirty -eq $true -and
+			$afterStaleLua.canUndo -eq $true -and [math]::Abs([double]$afterStaleOffset.value - 1.75) -lt 0.000001) `
+			'Stale script edit changed revision, dirty/history state, or the accepted property value.'
+		$luaUndo = Invoke-McpTool $luaAuthoringSession 'history.undo' @{
+			projectId = $luaProject.projectId
+			sceneId = $luaScene.sceneId
+			expectedRevision = $luaEdit.revision
+		}
+		$luaPropertiesAfterUndo = Invoke-McpTool $luaAuthoringSession 'entity.properties.inspect' @{
+			projectId = $luaProject.projectId
+			sceneId = $luaScene.sceneId
+			entityId = $luaEntityId
+		}
+		$offsetAfterUndo = $luaPropertiesAfterUndo.properties | Where-Object {
+			$_.componentId -eq 'script.float' -and $_.propertyId -eq 'pulse.offset'
+		} | Select-Object -First 1
+		Assert-That ($luaUndo.changed -eq $true -and $luaUndo.dirty -eq $false -and $luaUndo.canRedo -eq $true -and
+			[math]::Abs([double]$offsetAfterUndo.value - 1.25) -lt 0.000001) `
+			'Script float Undo did not restore the original value and clean savepoint.'
+		$luaRedo = Invoke-McpTool $luaAuthoringSession 'history.redo' @{
+			projectId = $luaProject.projectId
+			sceneId = $luaScene.sceneId
+			expectedRevision = $luaUndo.revision
+		}
+		$luaPropertiesAfterRedo = Invoke-McpTool $luaAuthoringSession 'entity.properties.inspect' @{
+			projectId = $luaProject.projectId
+			sceneId = $luaScene.sceneId
+			entityId = $luaEntityId
+		}
+		$offsetAfterRedo = $luaPropertiesAfterRedo.properties | Where-Object {
+			$_.componentId -eq 'script.float' -and $_.propertyId -eq 'pulse.offset'
+		} | Select-Object -First 1
+		Assert-That ($luaRedo.changed -eq $true -and $luaRedo.dirty -eq $true -and $luaRedo.canUndo -eq $true -and
+			[math]::Abs([double]$offsetAfterRedo.value - 1.75) -lt 0.000001) `
+			'Script float Redo did not restore the accepted value and dirty state.'
+		$luaSaved = Invoke-McpTool $luaAuthoringSession 'scene.save' @{
+			projectId = $luaProject.projectId
+			sceneId = $luaScene.sceneId
+			expectedRevision = $luaRedo.revision
+		}
+		Assert-That ($luaSaved.dirty -eq $false) 'Lua linked-instance property save did not establish a clean savepoint.'
+	}
+	finally { Stop-McpSession $luaAuthoringSession }
+
+	$luaAuthoringReopened = New-McpSession $luaAuthoringProjectFile $luaAuthoringRoot $userData $settings
+	try {
+		Start-McpSession $luaAuthoringReopened
+		$reopenedLuaProject = Invoke-McpTool $luaAuthoringReopened 'project.inspect' @{}
+		$reopenedLuaScene = Invoke-McpTool $luaAuthoringReopened 'scene.inspect' @{ limit = 64 }
+		$reopenedLuaEntity = $reopenedLuaScene.entities | Where-Object { $_.entityId -eq $luaEntityId } | Select-Object -First 1
+		$reopenedLuaProperties = Invoke-McpTool $luaAuthoringReopened 'entity.properties.inspect' @{
+			projectId = $reopenedLuaProject.projectId
+			sceneId = $reopenedLuaScene.sceneId
+			entityId = $luaEntityId
+		}
+		$reopenedOffset = $reopenedLuaProperties.properties | Where-Object {
+			$_.componentId -eq 'script.float' -and $_.propertyId -eq 'pulse.offset'
+		} | Select-Object -First 1
+		Assert-That ($reopenedLuaProject.projectId -eq $luaProject.projectId -and
+			$reopenedLuaScene.sceneId -eq $luaScene.sceneId -and $reopenedLuaScene.dirty -eq $false -and
+			$null -ne $reopenedLuaEntity -and $reopenedLuaEntity.entityId -eq $luaEntityId -and
+			$null -ne $reopenedOffset -and [math]::Abs([double]$reopenedOffset.value - 1.75) -lt 0.000001) `
+			'Saved Lua script float edit did not survive a fresh Editor process with stable identity and clean state.'
+	}
+	finally { Stop-McpSession $luaAuthoringReopened }
+	[Console]::WriteLine('PULSEFORGE_MCP_SCRIPT_FLOAT=PASS; fixture=PrefabLinkedInstances; stale-revision=reject; undo-redo-save-reopen=covered')
 
 	$signalRelayPlay = New-McpSession $signalRelayProjectFile $signalRelayRoot $userData $settings
 	try {
@@ -638,12 +973,24 @@ try {
 		$reopenedProject = Invoke-McpTool $signalRelayPlay 'project.inspect' @{}
 		$reopenedScene = Invoke-McpTool $signalRelayPlay 'scene.inspect' @{ limit = 64 }
 		$reopenedLight = $reopenedScene.entities | Where-Object { $_.entityId -eq 'a7110000-0000-4000-8000-000000000011' } | Select-Object -First 1
+		$reopenedCore = $reopenedScene.entities | Where-Object { $_.entityId -eq 'a7110000-0000-4000-8000-000000000017' } | Select-Object -First 1
 		Assert-That ($reopenedProject.projectId -eq $signalProject.projectId -and
 			$reopenedScene.sceneId -eq $signalScene.sceneId -and $reopenedScene.dirty -eq $false) 'Signal Relay identity or clean savepoint changed after a fresh Editor process.'
 		Assert-That ($null -ne $reopenedLight -and $reopenedLight.transform.translation.Count -eq 3 -and
 			[math]::Abs([double]$reopenedLight.transform.translation[0] - 0.25) -lt 0.000001 -and
 			[math]::Abs([double]$reopenedLight.transform.translation[1] - 8.0) -lt 0.000001 -and
 			[math]::Abs([double]$reopenedLight.transform.translation[2] - 1.0) -lt 0.000001) 'MCP-authored key-light edit did not persist through save and reopen.'
+		Assert-That ($null -ne $reopenedCore -and $reopenedCore.name -eq 'Signal Relay Core') 'Signal Relay core identity did not survive a fresh Editor process.'
+		$reopenedCoreProperties = Invoke-McpTool $signalRelayPlay 'entity.properties.inspect' @{
+			projectId = $reopenedProject.projectId
+			sceneId = $reopenedScene.sceneId
+			entityId = $reopenedCore.entityId
+		}
+		$reopenedCoreMaterial = $reopenedCoreProperties.properties | Where-Object {
+			$_.componentId -eq 'meshRenderer' -and $_.propertyId -eq 'materialAsset'
+		} | Select-Object -First 1
+		Assert-That ($null -ne $reopenedCoreMaterial -and $reopenedCoreMaterial.value -eq $moduleMaterial.assetId) `
+			'MCP-assigned managed Material reference did not survive save and fresh-process reopen.'
 
 		$actionCatalog = Invoke-McpTool $signalRelayPlay 'play.actions.list' @{ offset = 0; limit = 128 }
 		foreach ($binding in @(
@@ -795,7 +1142,7 @@ try {
 	}
 	finally { Stop-McpSession $runtimeUIReopened }
 
-	Write-Output 'Private Editor MCP workflow passed: starter scene and Prefab authoring, stale revision rejection, fresh-process reopen, Runtime UI Undo/Redo, Signal Relay edit/save/reopen/play/export, and relocated execution of that MCP-published package.'
+	Write-Output 'Private Editor MCP workflow passed: starter scene and Prefab authoring, stale revision rejection, managed Material assignment, declared script float Undo/Redo/save/reopen, Runtime UI Undo/Redo, Signal Relay play/export, and relocated execution of that MCP-published package.'
 }
 finally {
 	if (Test-Path -LiteralPath $runRoot) {

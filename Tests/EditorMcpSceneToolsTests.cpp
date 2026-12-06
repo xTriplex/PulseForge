@@ -304,9 +304,13 @@ namespace
 			{ "params", { { "_meta", RequestMetadata } } } });
 		PF_CHECK(Tests, Discovery["result"]["supportedVersions"].size() == 1);
 		PF_CHECK(Tests, Discovery["result"]["supportedVersions"][0] == ProtocolVersion);
+		PF_CHECK(Tests, Discovery["result"]["resultType"] == "complete" &&
+			Discovery["result"]["cacheScope"] == "private" && Discovery["result"]["ttlMs"] == 0);
 		const Json ToolList = Exchange({ { "jsonrpc", "2.0" }, { "id", 2 }, { "method", "tools/list" },
 			{ "params", { { "_meta", RequestMetadata } } } });
 		PF_CHECK(Tests, ToolList["result"]["tools"].size() == Tools.size());
+		PF_CHECK(Tests, ToolList["result"]["resultType"] == "complete" &&
+			ToolList["result"]["cacheScope"] == "private" && ToolList["result"]["ttlMs"] == 0);
 		PF_CHECK(Tests, std::any_of(ToolList["result"]["tools"].begin(), ToolList["result"]["tools"].end(),
 			[](const Json& Tool) { return Tool.value("name", std::string{}) == "prefab.instantiate"; }));
 		PF_CHECK(Tests, std::any_of(ToolList["result"]["tools"].begin(), ToolList["result"]["tools"].end(),
@@ -322,7 +326,8 @@ namespace
 		Json OpenProjectArguments = { { "projectId", ProjectValue.GetDescription().ID.ToString() },
 			{ "projectFile", "Nested/Child.pfproj" } };
 		const Json OpenProjectResponse = Call(31, "project.open", OpenProjectArguments);
-		PF_CHECK(Tests, OpenProjectResponse["result"]["isError"] == false &&
+		PF_CHECK(Tests, OpenProjectResponse["result"]["resultType"] == "complete" &&
+			OpenProjectResponse["result"]["isError"] == false &&
 			OpenProjectResponse["result"]["structuredContent"]["opened"] == true && OpenProjectRequested &&
 			OpenProjectPath == "Nested/Child.pfproj");
 		Json StaleOpenProjectArguments = OpenProjectArguments;

@@ -1,5 +1,7 @@
 local firstModule = nil
 local secondModule = nil
+local signalBeacon = nil
+local beaconElapsed = 0.0
 local firstPowered = false
 local secondPowered = false
 local secondsRemaining = 180.0
@@ -49,12 +51,18 @@ end
 function OnCreate()
     firstModule = scene.spawn_prefab("a7100000-0000-4000-8000-000000000021")
     secondModule = scene.spawn_prefab("a7100000-0000-4000-8000-000000000021")
+    signalBeacon = scene.find_entity("a7110000-0000-4000-8000-000000000019")
     if firstModule then firstModule:set_translation(-3.0, 0.55, 2.0) end
     if secondModule then secondModule:set_translation(3.0, 0.55, 2.0) end
     resetRound()
 end
 
 function OnUpdate(deltaTime)
+    beaconElapsed = beaconElapsed + deltaTime
+    if signalBeacon then
+        signalBeacon:set_translation(0.0, 2.4 + math.sin(beaconElapsed * 2.4) * 0.16, -1.0)
+    end
+
     if roundState ~= "active" then
         if input.was_action_pressed("relay.retry") then resetRound() end
         return
@@ -71,9 +79,11 @@ function OnUpdate(deltaTime)
         if not firstPowered and isNear(firstModule) then
             firstPowered = true
             score = score + 50
+            if firstModule then firstModule:play_audio() end
         elseif not secondPowered and isNear(secondModule) then
             secondPowered = true
             score = score + 50
+            if secondModule then secondModule:play_audio() end
         elseif firstPowered and secondPowered then
             local relay = scene.find_entity("a7110000-0000-4000-8000-000000000017")
             if isNear(relay) then

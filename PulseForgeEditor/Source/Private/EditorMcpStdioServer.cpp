@@ -179,7 +179,7 @@ namespace PulseForgeEditor
 				{ "capabilities", { { "tools", Json::object() } } },
 				{ "_meta", { { "io.modelcontextprotocol/serverInfo", { { "name", ServerName }, { "version", ServerVersion } } } } },
 				{ "instructions", "This server controls the explicitly selected PulseForge Editor project. Mutations use its normal scene history and save services." },
-				{ "cacheScope", "process" } } } }).value();
+				{ "cacheScope", "private" }, { "ttlMs", 0 } } } }).value();
 		}
 
 		bool ModernRequest = m_Lifecycle == Lifecycle::Modern;
@@ -233,7 +233,12 @@ namespace PulseForgeEditor
 					{ "inputSchema", std::move(Schema) } });
 			}
 			Json Result = { { "tools", std::move(ToolList) } };
-			if (ModernRequest) Result["resultType"] = "complete";
+			if (ModernRequest)
+			{
+				Result["resultType"] = "complete";
+				Result["cacheScope"] = "private";
+				Result["ttlMs"] = 0;
+			}
 			return Respond({ { "jsonrpc", "2.0" }, { "id", ID }, { "result", std::move(Result) } });
 		}
 

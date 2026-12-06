@@ -6,6 +6,8 @@
 #include "Assets/SceneAssetService.h"
 #include "Assets/CookedAssetCatalog.h"
 #include "Assets/CookedProductCodec.h"
+#include "Audio/AudioEngine.h"
+#include "Audio/AudioSession.h"
 #include "Input/GameplayInputStore.h"
 #include "Runtime/CookedContentProvider.h"
 #include "Runtime/PlayerSession.h"
@@ -1888,10 +1890,21 @@ namespace
 
 		SceneRuntimeDesc RuntimeDescription;
 		RuntimeDescription.Audio.OutputBackend = AudioOutputBackend::Null;
-		SceneRuntimeServices RuntimeServices{ .GameplayInput = &GameplayInput };
+		ScriptObservationBuffer ScriptObservations;
+		SceneRuntimeServices RuntimeServices{
+			.GameplayInput = &GameplayInput,
+			.ScriptObserver = { &ScriptObservations, StoreScriptObservation }
+		};
 		PlayerSession Session(ProjectFile, RuntimeDescription, RuntimeServices);
 		auto Started = Session.Start();
 		if (!Started) std::cerr << "SignalRelay start error: " << Started.error().Message << '\n';
+		for (size_t Index = 0; Index < ScriptObservations.Count; ++Index)
+		{
+			const ScriptRuntimeObservation& Observation = ScriptObservations.Events[Index];
+			if (Observation.Kind == ScriptRuntimeObservationKind::Diagnostic)
+				std::cerr << "SignalRelay script diagnostic entity=" << Observation.Entity.ToString() << " asset=" <<
+					Observation.ScriptAsset.ToString() << " code=" << static_cast<unsigned>(Observation.Diagnostic) << '\n';
+		}
 		PF_CHECK(Tests, Started.has_value());
 		if (!Session.IsRunning()) return;
 
@@ -1914,6 +1927,16 @@ namespace
 		auto Player = Session.GetActiveScene()->FindEntity(*PlayerID);
 		PF_CHECK(Tests, Player.has_value());
 		if (!Player) return;
+		const auto BeaconID = UUID::Parse("a7110000-0000-4000-8000-000000000019");
+		PF_CHECK(Tests, BeaconID.has_value());
+		if (!BeaconID) return;
+		auto Beacon = Session.GetActiveScene()->FindEntity(*BeaconID);
+		PF_CHECK(Tests, Beacon.has_value());
+		if (!Beacon) return;
+		auto* Audio = Session.GetAudioSession();
+		PF_CHECK(Tests, Audio != nullptr);
+		if (!Audio) return;
+		PF_CHECK(Tests, Audio->GetEngine().GetMemoryStats().LivePlaybackCount == 0);
 
 		InputRoutingState Routing;
 		Routing.FocusedWindow = 1;
@@ -1940,12 +1963,22 @@ namespace
 			return {};
 		};
 
+		const auto InitialBeaconTransform = Beacon->GetTransform();
+		PF_CHECK(Tests, InitialBeaconTransform && std::abs(InitialBeaconTransform->Translation.y - 2.4f) < 0.001f);
 		PF_CHECK(Tests, AdvanceFrame());
+		for (uint32_t Frame = 0; Frame < 30; ++Frame) PF_CHECK(Tests, AdvanceFrame());
+		const auto BobbedBeaconTransform = Beacon->GetTransform();
+		PF_CHECK(Tests, BobbedBeaconTransform && InitialBeaconTransform &&
+			std::abs(BobbedBeaconTransform->Translation.x - InitialBeaconTransform->Translation.x) < 0.001f &&
+			std::abs(BobbedBeaconTransform->Translation.z - InitialBeaconTransform->Translation.z) < 0.001f &&
+			BobbedBeaconTransform->Translation.y > InitialBeaconTransform->Translation.y + 0.05f);
 		PF_CHECK(Tests, ModuleCount() == 2);
 		PF_CHECK(Tests, FindHudText("a7120000-0000-4000-8000-000000000042") == "POWER MODULES  0 / 2    SCORE 000");
 		PF_CHECK(Tests, SendKey(InputKey::Space));
 		PF_CHECK(Tests, AdvanceFrame());
 		PF_CHECK(Tests, FindHudText("a7120000-0000-4000-8000-000000000042") == "POWER MODULES  1 / 2    SCORE 050");
+		PF_CHECK(Tests, Audio->GetEngine().GetMemoryStats().LivePlaybackCount > 0 &&
+			Audio->GetEngine().GetMemoryStats().RetainedClipCount == 1);
 
 		const InputControl MoveRight{ InputDevice::Keyboard, static_cast<uint16_t>(InputKey::D) };
 		PF_CHECK(Tests, GameplayInput.QueueEvent({ .Kind = InputEventKind::Pressed, .Control = MoveRight, .Window = 1 }));
@@ -1957,6 +1990,8 @@ namespace
 		PF_CHECK(Tests, SendKey(InputKey::Space));
 		PF_CHECK(Tests, AdvanceFrame());
 		PF_CHECK(Tests, FindHudText("a7120000-0000-4000-8000-000000000042") == "POWER MODULES  2 / 2    SCORE 100");
+		PF_CHECK(Tests, Audio->GetEngine().GetMemoryStats().LivePlaybackCount > 0 &&
+			Audio->GetEngine().GetMemoryStats().RetainedClipCount == 1);
 
 		const InputControl MoveUp{ InputDevice::Keyboard, static_cast<uint16_t>(InputKey::W) };
 		PF_CHECK(Tests, GameplayInput.QueueEvent({ .Kind = InputEventKind::Pressed, .Control = MoveUp, .Window = 1 }));

@@ -11,6 +11,7 @@
         "tag": { "name": "Relay Module" },
         "transform": { "translation": [0.0, 0.55, 0.0], "rotation": [1.0, 0.0, 0.0, 0.0], "scale": [0.8, 0.8, 0.8] },
         "meshRenderer": { "meshAsset": "a7100000-0000-4000-8000-000000000020", "materialAsset": "a7100000-0000-4000-8000-000000000032" },
+        "audioSource": { "asset": "a7100000-0000-4000-8000-000000000050", "volume": 0.65, "looping": false, "playOnStart": false, "spatialized": true },
         "rigidbody": { "motionType": "static", "mass": 1.0, "friction": 0.8, "restitution": 0.0, "allowSleeping": true },
         "collider": {
           "shape": "box",
