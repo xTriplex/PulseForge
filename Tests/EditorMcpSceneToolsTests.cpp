@@ -1042,6 +1042,22 @@ namespace
 		PulseForge::Log::Init(true);
 		auto Fixture = MakeMcpChildProject(false);
 		if (!Fixture) return 40;
+		const std::filesystem::path ExportUserData = Fixture->Root.parent_path() /
+			(Fixture->Root.filename().string() + " User Data");
+		std::error_code ExportUserDataError;
+		std::filesystem::create_directories(ExportUserData, ExportUserDataError);
+		if (ExportUserDataError) return 51;
+#if defined(_WIN32)
+		if (!SetEnvironmentVariableW(L"PULSEFORGE_USER_DATA_DIR", ExportUserData.c_str())) return 52;
+#else
+		const std::string ExportUserDataText = ExportUserData.string();
+		if (setenv("PULSEFORGE_USER_DATA_DIR", ExportUserDataText.c_str(), 1) != 0) return 52;
+#endif
+		struct ExportUserDataCleanup final
+		{
+			std::filesystem::path Path;
+			~ExportUserDataCleanup() { std::error_code Error; std::filesystem::remove_all(Path, Error); }
+		} CleanupExportUserData{ ExportUserData };
 		std::optional<McpChildProject> RetiredFixture;
 		std::optional<std::filesystem::path> CreatedProjectFile;
 		std::optional<UUID> CreatedProjectID;
@@ -1049,6 +1065,39 @@ namespace
 		std::optional<UUID> EditedEntityID;
 		std::optional<UUID> MCPAddedEntityID;
 		std::optional<AssetID> MCPAddedMeshAssetID;
+		std::optional<AssetID> MCPImportedMeshAssetID;
+		std::optional<AssetID> PlayScriptAssetID;
+		GameplayInputService GameplayInput;
+		GameplayActionMap GameplayActions;
+		GameplayActionDefinition StepAction;
+		StepAction.Id = "mcp.step";
+		StepAction.Type = ActionValueType::Digital;
+		StepAction.Context = InputContext::Gameplay;
+		StepAction.Bindings.push_back(ActionBinding{ .Id = "space", .Kind = ActionBindingKind::Button,
+			.Primary = { InputDevice::Keyboard, static_cast<uint16_t>(InputKey::Space) } });
+		GameplayActions.Actions.push_back(std::move(StepAction));
+		InputRoutingState InputRouting;
+		InputRouting.FocusedWindow = 99;
+		InputRouting.Contexts[0] = { .Context = InputContext::Gameplay, .Consumes = InputDeviceMask::None,
+			.OwnerWindow = 99, .Active = true };
+		InputRouting.ContextCount = 1;
+		std::unique_ptr<AudioSession> PlayAudioSession;
+		std::unique_ptr<Scene> PlayScene;
+		std::unique_ptr<SceneRuntime> PlayRuntime;
+		EditorBuildProfileController BuildProfiles;
+		EditorMcpWorkflowToolContext WorkflowContext;
+		WorkflowContext.BuildProfiles = &BuildProfiles;
+		WorkflowContext.GameplayActions = &GameplayActions;
+		WorkflowContext.ResolveProfilePath = [&](std::string_view RelativePath)
+			-> std::expected<std::filesystem::path, std::string>
+		{
+			const std::filesystem::path Relative = std::filesystem::u8path(RelativePath.begin(), RelativePath.end());
+			if (Relative.empty() || Relative.is_absolute() || Relative.has_root_name() || Relative.has_root_directory())
+				return std::unexpected("The profile path must be relative to the MCP fixture project.");
+			for (const auto& Part : Relative)
+				if (Part == "..") return std::unexpected("The profile path cannot escape the MCP fixture project.");
+			return Fixture->ProjectValue.GetRootPath() / Relative;
+		};
 		EditorSceneEditController History;
 		EditorSceneWorkspaceState Workspace;
 		History.Reset(Fixture->SceneValue.get());
@@ -1104,6 +1153,9 @@ namespace
 			CreatedProjectFile = Fixture->ProjectValue.GetFilePath();
 			CreatedProjectID = Fixture->ProjectValue.GetDescription().ID;
 			CreatedSceneID = Fixture->SceneAsset;
+			WorkflowContext.BuildProfileContext.SavedProjectFile = Fixture->ProjectValue.GetFilePath();
+			WorkflowContext.BuildProfileContext.ProjectStartupScene = Fixture->SceneAsset;
+			WorkflowContext.BuildProfileContext.CurrentSceneAsset = Fixture->SceneAsset;
 			for (Entity Candidate : Fixture->SceneValue->GetEntities())
 			{
 				auto Tag = Candidate.GetTag();
@@ -1114,13 +1166,128 @@ namespace
 				}
 			}
 			if (!EditedEntityID) return std::unexpected("The Starter3D scene has no stable Starter Cube identity.");
+			const std::filesystem::path ScriptPath = Fixture->ProjectValue.GetRootPath() / "Assets/MCP Agent Action.lua";
+			{
+				std::ofstream Script(ScriptPath, std::ios::binary | std::ios::trunc);
+				constexpr std::string_view Source =
+					"function OnUpdate()\n"
+					"  if input.was_action_pressed('mcp.step') then\n"
+					"    local x, y, z = entity:get_translation()\n"
+					"    assert(entity:set_translation(x + 1, y, z))\n"
+					"  end\n"
+					"end\n";
+				if (!Script) return std::unexpected("Could not create the MCP Play action fixture script.");
+				Script.write(Source.data(), static_cast<std::streamsize>(Source.size()));
+				Script.flush();
+				if (!Script) return std::unexpected("Could not write the MCP Play action fixture script.");
+			}
+			auto ScriptMetadata = AssetMetadataSerializer::CreateForNewAsset(ScriptPath);
+			if (!ScriptMetadata || !Fixture->ProjectValue.GetAssetRegistry().Rebuild(Fixture->ProjectValue.GetRootPath()))
+				return std::unexpected("Could not register the MCP Play action fixture script.");
+			PlayScriptAssetID = ScriptMetadata->ID;
 			return {};
 		};
-
-		EditorMcpStdioServer Server;
-		if (!Server.Start(EditorMcpSceneTools::GetDefinitions(), [&](std::string_view Name, std::string_view Arguments)
+		Context.ImportAsset = [&](const std::filesystem::path& SourcePath, const std::filesystem::path& DestinationPath)
+			-> std::expected<AssetRecord, AssetOperationError>
+		{
+			auto Imported = AssetOperations::ImportFile(Fixture->ProjectValue.GetAssetRegistry(),
+				Fixture->ProjectValue.GetRootPath(), SourcePath, DestinationPath);
+			if (!Imported) return std::unexpected(std::move(Imported.error()));
+			return Imported;
+		};
+		WorkflowContext.StartPlay = [&]() -> std::expected<void, std::string>
+		{
+			if (PlayRuntime) return std::unexpected("Play is already active in the MCP starter project.");
+			if (auto Applied = GameplayInput.SetActionMap(GameplayActions); !Applied)
+				return std::unexpected(Applied.error().Message);
+			AudioSessionDesc AudioDescription;
+			AudioDescription.Engine.OutputBackend = AudioOutputBackend::Null;
+			AudioDescription.UserDataDirectory = Fixture->Root / "user-data";
+			auto Audio = AudioSession::CreateForProject(Fixture->ProjectValue, std::move(AudioDescription));
+			if (!Audio) return std::unexpected(Audio.error().Message);
+			auto CandidateScene = std::make_unique<Scene>();
+			auto Loaded = SceneAssetService::Load(Fixture->SceneAsset, Fixture->ProjectValue.GetRootPath(),
+				Fixture->ProjectValue.GetAssetRegistry(), *CandidateScene);
+			if (!Loaded) return std::unexpected(Loaded.error().Message);
+			auto StarterCube = CandidateScene->FindEntity(*EditedEntityID);
+			if (!StarterCube || !PlayScriptAssetID)
+				return std::unexpected("The saved Starter3D Play fixture is unavailable.");
+			if (auto Attached = StarterCube->SetScript(ScriptComponent{ *PlayScriptAssetID }); !Attached)
+				return std::unexpected(Attached.error().Message);
+			SceneRuntimeServices RuntimeServices{ .GameplayInput = &GameplayInput, .AudioSessionState = Audio->get() };
+			auto CandidateRuntime = std::make_unique<SceneRuntime>(Fixture->ProjectValue, SceneRuntimeDesc{}, RuntimeServices);
+			if (auto Started = CandidateRuntime->Start(*CandidateScene); !Started)
+				return std::unexpected(Started.error().Message);
+			GameplayInput.PublishFrame(InputRouting);
+			if (auto Advanced = CandidateRuntime->Advance(*CandidateScene, Timestep(1.0 / 60.0)); !Advanced)
+				return std::unexpected(Advanced.error().Message);
+			PlayAudioSession = std::move(*Audio);
+			PlayScene = std::move(CandidateScene);
+			PlayRuntime = std::move(CandidateRuntime);
+			return {};
+		};
+		WorkflowContext.StopPlay = [&]
+		{
+			if (PlayRuntime) PlayRuntime->Stop();
+			PlayRuntime.reset();
+			PlayScene.reset();
+			PlayAudioSession.reset();
+			GameplayInput.Reset();
+		};
+		WorkflowContext.InspectPlay = [&](std::string_view EntityID) -> std::expected<std::string, std::string>
+		{
+			Json Result = { { "running", PlayRuntime != nullptr } };
+			if (!PlayScene) return Result.dump();
+			const auto Entities = PlayScene->GetEntities();
+			Result["entityCount"] = Entities.size();
+			if (!EntityID.empty())
 			{
-				auto Result = EditorMcpSceneTools::Handle(Context, Name, Arguments);
+				auto RequestedID = UUID::Parse(EntityID);
+				if (!RequestedID) return std::unexpected("The requested runtime entity ID is invalid.");
+				auto EntityValue = PlayScene->FindEntity(*RequestedID);
+				if (!EntityValue) return std::unexpected("The requested runtime entity is unavailable.");
+				auto Tag = EntityValue->GetTag();
+				auto Transform = EntityValue->GetTransform();
+				if (!Tag || !Transform) return std::unexpected("MCP Play fixture entity state is unavailable.");
+				Result["entity"] = { { "entityId", EntityValue->GetUUID().ToString() }, { "name", Tag->Name },
+					{ "translation", { Transform->Translation.x, Transform->Translation.y, Transform->Translation.z } } };
+			}
+			Result["scriptDiagnostics"] = PlayRuntime->GetScriptDiagnostics().size();
+			return Result.dump();
+		};
+		WorkflowContext.SendAction = [&](std::string_view ActionID, std::string_view BindingID, size_t Frames)
+			-> std::expected<std::string, std::string>
+		{
+			if (!PlayRuntime || !PlayScene) return std::unexpected("Start Play before sending a game action.");
+			auto Target = EditorMcpWorkflowTools::ResolveActionPulseTarget(GameplayActions, ActionID, BindingID);
+			if (!Target) return std::unexpected(Target.error());
+			const auto& Binding = *Target->Binding;
+			if (!GameplayInput.QueueEvent({ .Kind = InputEventKind::Pressed, .Control = Binding.Primary, .Window = 99 }))
+				return std::unexpected("Could not queue MCP Play action press.");
+			for (size_t Frame = 0; Frame < Frames; ++Frame)
+			{
+				GameplayInput.PublishFrame(InputRouting);
+				if (auto Advanced = PlayRuntime->Advance(*PlayScene, Timestep(1.0 / 60.0)); !Advanced)
+					return std::unexpected(Advanced.error().Message);
+			}
+			if (!GameplayInput.QueueEvent({ .Kind = InputEventKind::Released, .Control = Binding.Primary, .Window = 99 }))
+				return std::unexpected("Could not queue MCP Play action release.");
+			GameplayInput.PublishFrame(InputRouting);
+			if (auto Advanced = PlayRuntime->Advance(*PlayScene, Timestep(1.0 / 60.0)); !Advanced)
+				return std::unexpected(Advanced.error().Message);
+			return Json({ { "queued", true }, { "actionId", ActionID }, { "bindingId", BindingID }, { "frames", Frames } }).dump();
+		};
+
+		auto ToolDefinitions = EditorMcpSceneTools::GetDefinitions();
+		for (EditorMcpToolDefinition& Definition : EditorMcpWorkflowTools::GetDefinitions())
+			ToolDefinitions.push_back(std::move(Definition));
+		EditorMcpStdioServer Server;
+		if (!Server.Start(std::move(ToolDefinitions), [&](std::string_view Name, std::string_view Arguments)
+			{
+				WorkflowContext.RuntimeActive = PlayRuntime != nullptr;
+				auto Result = EditorMcpWorkflowTools::Owns(Name)
+					? EditorMcpWorkflowTools::Handle(WorkflowContext, Name, Arguments)
+					: EditorMcpSceneTools::Handle(Context, Name, Arguments);
 				if (!Result) return Result;
 				try
 				{
@@ -1141,6 +1308,11 @@ namespace
 							MCPAddedMeshAssetID = *ParsedAsset;
 						}
 					}
+					else if (Name == "assets.import_file" && Response.contains("assetId") && Response["assetId"].is_string())
+					{
+						auto ParsedAsset = AssetID::Parse(Response["assetId"].get<std::string>());
+						if (ParsedAsset) MCPImportedMeshAssetID = *ParsedAsset;
+					}
 				}
 				catch (const Json::exception&) { }
 				return Result;
@@ -1155,7 +1327,7 @@ namespace
 		}
 		if (Server.IsRunning()) return 43;
 		if (!CreatedProjectFile || !CreatedProjectID || !CreatedSceneID || !EditedEntityID || !MCPAddedEntityID ||
-			!MCPAddedMeshAssetID || History.IsDirty()) return 44;
+			!MCPAddedMeshAssetID || !MCPImportedMeshAssetID || PlayRuntime || History.IsDirty()) return 44;
 		auto ReopenedProject = Project::Open(*CreatedProjectFile);
 		if (!ReopenedProject || ReopenedProject->GetDescription().ID != *CreatedProjectID ||
 			ReopenedProject->GetDescription().StartScene != CreatedSceneID) return 45;
@@ -1171,6 +1343,7 @@ namespace
 		const auto ReopenedMeshRenderer = ReopenedPlacedEntity->GetMeshRenderer();
 		if (!ReopenedMeshRenderer || !ReopenedMeshRenderer->has_value() ||
 			(**ReopenedMeshRenderer).MeshAsset != *MCPAddedMeshAssetID ||
+			*MCPAddedMeshAssetID != *MCPImportedMeshAssetID ||
 			!ReopenedProject->GetAssetRegistry().Find(*MCPAddedMeshAssetID)) return 50;
 		return 0;
 	}
@@ -1450,9 +1623,11 @@ namespace
 		auto ImportSourceIdentifier = PulseForge::UUID::Generate();
 		PF_CHECK(Tests, ImportSourceIdentifier.has_value());
 		if (!ImportSourceIdentifier) return;
-		const std::filesystem::path ImportSourcePath = std::filesystem::temp_directory_path() /
-			("PulseForgeMcpImport_" + ImportSourceIdentifier->ToString() + ".bin");
+		const std::filesystem::path ImportSourcePath = FreshStarterProject
+			? std::filesystem::path(PF_EDITOR_WORKFLOW_GLTF)
+			: std::filesystem::temp_directory_path() / ("PulseForgeMcpImport_" + ImportSourceIdentifier->ToString() + ".bin");
 		constexpr std::string_view ImportContents = "MCP stdio asset import regression payload";
+		if (!FreshStarterProject)
 		{
 			std::ofstream Source(ImportSourcePath, std::ios::binary | std::ios::trunc);
 			PF_CHECK(Tests, Source.is_open());
@@ -1465,8 +1640,9 @@ namespace
 		struct ImportSourceCleanup final
 		{
 			std::filesystem::path Path;
-			~ImportSourceCleanup() { std::error_code Error; std::filesystem::remove(Path, Error); }
-		} ImportSourceFile{ ImportSourcePath };
+			bool Remove = false;
+			~ImportSourceCleanup() { if (Remove) { std::error_code Error; std::filesystem::remove(Path, Error); } }
+		} ImportSourceFile{ ImportSourcePath, !FreshStarterProject };
 		const std::string ImportSourcePathText = ImportSourcePath.generic_string();
 		std::string InputBuffer;
 #if defined(_WIN32)
@@ -1687,6 +1863,22 @@ namespace
 				NewProjectInfo["projectFile"] == "AgentGame.pfproj" &&
 				NewProjectInfo["startupSceneId"].is_string() &&
 				NewProjectInfo["sceneId"] == NewProjectInfo["startupSceneId"]);
+			auto ImportMesh = CallTool(65, "assets.import_file", {
+				{ "projectId", NewProjectInfo["projectId"] }, { "sourcePath", ImportSourcePathText },
+				{ "destinationPath", "Assets/Models/Imported Workflow Cube.gltf" } });
+			PF_CHECK(Tests, ImportMesh && (*ImportMesh)["result"]["isError"] == false &&
+				(*ImportMesh)["result"]["structuredContent"]["projectRelativePath"] ==
+					"Assets/Models/Imported Workflow Cube.gltf");
+			if (!ImportMesh || (*ImportMesh)["result"]["isError"] != false) return;
+			const std::string ImportedMeshAssetID = (*ImportMesh)["result"]["structuredContent"]["assetId"].get<std::string>();
+			auto AssetsAfterImport = CallTool(66, "assets.list", { { "limit", 256 } });
+			bool ImportedMeshListed = false;
+			if (AssetsAfterImport && (*AssetsAfterImport)["result"]["isError"] == false)
+				for (const Json& Asset : (*AssetsAfterImport)["result"]["structuredContent"]["assets"])
+					ImportedMeshListed = ImportedMeshListed ||
+						(Asset.value("assetId", std::string{}) == ImportedMeshAssetID &&
+						Asset.value("path", std::string{}) == "Assets/Models/Imported Workflow Cube.gltf");
+			PF_CHECK(Tests, ImportedMeshListed);
 			auto SceneBeforeEdit = CallTool(6, "scene.inspect", { { "limit", 16 } });
 			PF_CHECK(Tests, SceneBeforeEdit && (*SceneBeforeEdit)["result"]["isError"] == false &&
 				(*SceneBeforeEdit)["result"]["structuredContent"]["entityCount"] == 4 &&
@@ -1759,7 +1951,7 @@ namespace
 			PF_CHECK(Tests, SceneAfterRejectedMeshAdds && (*SceneAfterRejectedMeshAdds)["result"]["isError"] == false &&
 				(*SceneAfterRejectedMeshAdds)["result"]["structuredContent"]["revision"] ==
 					CreatedPlacedEntityInfo["revision"]);
-			AddMeshArguments["assetId"] = *StarterMeshAssetID;
+			AddMeshArguments["assetId"] = ImportedMeshAssetID;
 			auto AddMesh = CallTool(55, "entity.component.add", AddMeshArguments);
 			PF_CHECK(Tests, AddMesh && (*AddMesh)["result"]["isError"] == false &&
 				(*AddMesh)["result"]["structuredContent"]["revision"] ==
@@ -1795,7 +1987,7 @@ namespace
 					MeshAssetRoundTrip = MeshAssetRoundTrip ||
 						(Property.value("componentId", std::string{}) == "meshRenderer" &&
 							Property.value("propertyId", std::string{}) == "meshAsset" &&
-							Property.value("value", std::string{}) == *StarterMeshAssetID);
+							Property.value("value", std::string{}) == ImportedMeshAssetID);
 			PF_CHECK(Tests, MeshAssetRoundTrip);
 			auto SaveMeshScene = CallTool(63, "scene.save", MakeSceneIdentity(RedoMeshInfo["revision"]));
 			PF_CHECK(Tests, SaveMeshScene && (*SaveMeshScene)["result"]["isError"] == false &&
@@ -1803,7 +1995,8 @@ namespace
 			Json ChangeTranslationArguments = MakeIdentity(RedoMeshInfo["revision"]);
 			ChangeTranslationArguments["componentId"] = "transform";
 			ChangeTranslationArguments["propertyId"] = "translation";
-			ChangeTranslationArguments["value"] = { 2.25, 0.5, -1.75 };
+			const Json EditedTranslation = { 2.25, 0.5, -1.75 };
+			ChangeTranslationArguments["value"] = EditedTranslation;
 			auto ChangeTranslation = CallTool(8, "entity.property.set", ChangeTranslationArguments);
 			PF_CHECK(Tests, ChangeTranslation && (*ChangeTranslation)["result"]["isError"] == false &&
 				(*ChangeTranslation)["result"]["structuredContent"]["dirty"] == true &&
@@ -1851,6 +2044,122 @@ namespace
 			PF_CHECK(Tests, Save && (*Save)["result"]["isError"] == false &&
 				(*Save)["result"]["structuredContent"]["saved"] == true &&
 				(*Save)["result"]["structuredContent"]["dirty"] == false);
+			auto StartPlay = CallTool(70, "play.start");
+			PF_CHECK(Tests, StartPlay && (*StartPlay)["result"]["isError"] == false &&
+				(*StartPlay)["result"]["structuredContent"]["running"] == true);
+			auto PlayInitial = CallTool(71, "play.inspect", { { "entityId", CubeID } });
+			if (!PlayInitial || (*PlayInitial)["result"]["isError"] != false ||
+				!(*PlayInitial)["result"]["structuredContent"]["entity"]["translation"].is_array() ||
+				(*PlayInitial)["result"]["structuredContent"]["entity"]["translation"].size() != 3 ||
+				std::abs((*PlayInitial)["result"]["structuredContent"]["entity"]["translation"][0].get<double>() -
+					EditedTranslation[0].get<double>()) > 0.001 ||
+				std::abs((*PlayInitial)["result"]["structuredContent"]["entity"]["translation"][1].get<double>() -
+					EditedTranslation[1].get<double>()) > 0.001 ||
+				std::abs((*PlayInitial)["result"]["structuredContent"]["entity"]["translation"][2].get<double>() -
+					EditedTranslation[2].get<double>()) > 0.001 ||
+				(*PlayInitial)["result"]["structuredContent"]["scriptDiagnostics"] != 0)
+				PF_INFO("MCP fresh Starter3D Play initial response: {}", PlayInitial ? PlayInitial->dump() : "<no response>");
+			PF_CHECK(Tests, PlayInitial && (*PlayInitial)["result"]["isError"] == false &&
+				(*PlayInitial)["result"]["structuredContent"]["running"] == true &&
+				std::abs((*PlayInitial)["result"]["structuredContent"]["entity"]["translation"][0].get<double>() -
+					EditedTranslation[0].get<double>()) < 0.001 &&
+				std::abs((*PlayInitial)["result"]["structuredContent"]["entity"]["translation"][1].get<double>() -
+					EditedTranslation[1].get<double>()) < 0.001 &&
+				std::abs((*PlayInitial)["result"]["structuredContent"]["entity"]["translation"][2].get<double>() -
+					EditedTranslation[2].get<double>()) < 0.001 &&
+				(*PlayInitial)["result"]["structuredContent"]["scriptDiagnostics"] == 0);
+			auto SendStep = CallTool(72, "play.send_action", {
+				{ "actionId", "mcp.step" }, { "bindingId", "space" }, { "frames", 1 } });
+			PF_CHECK(Tests, SendStep && (*SendStep)["result"]["isError"] == false &&
+				(*SendStep)["result"]["structuredContent"]["queued"] == true);
+			auto PlayAfterStep = CallTool(73, "play.inspect", { { "entityId", CubeID } });
+			double PlayAfterStepX = 0.0;
+			if (PlayAfterStep && (*PlayAfterStep)["result"]["isError"] == false &&
+				(*PlayAfterStep)["result"]["structuredContent"]["entity"]["translation"][0].is_number())
+				PlayAfterStepX = (*PlayAfterStep)["result"]["structuredContent"]["entity"]["translation"][0].get<double>();
+			if (!PlayAfterStep || (*PlayAfterStep)["result"]["isError"] != false ||
+				!(*PlayAfterStep)["result"]["structuredContent"]["entity"]["translation"][0].is_number() ||
+				std::abs(PlayAfterStepX - EditedTranslation[0].get<double>() - 1.0) >= 0.001 ||
+				(*PlayAfterStep)["result"]["structuredContent"]["scriptDiagnostics"] != 0)
+				PF_INFO("MCP fresh Starter3D Play action response: {}", PlayAfterStep ? PlayAfterStep->dump() : "<no response>");
+			PF_CHECK(Tests, PlayAfterStep && (*PlayAfterStep)["result"]["isError"] == false &&
+				(*PlayAfterStep)["result"]["structuredContent"]["entity"]["translation"][0].is_number() &&
+				std::abs(PlayAfterStepX - EditedTranslation[0].get<double>() - 1.0) < 0.001 &&
+				(*PlayAfterStep)["result"]["structuredContent"]["scriptDiagnostics"] == 0);
+			auto StopPlay = CallTool(74, "play.stop");
+			PF_CHECK(Tests, StopPlay && (*StopPlay)["result"]["isError"] == false &&
+				(*StopPlay)["result"]["structuredContent"]["running"] == false);
+			auto PlayAfterStop = CallTool(75, "play.inspect");
+			PF_CHECK(Tests, PlayAfterStop && (*PlayAfterStop)["result"]["isError"] == false &&
+				(*PlayAfterStop)["result"]["structuredContent"]["running"] == false);
+			auto SceneAfterPlay = CallTool(84, "scene.inspect", { { "limit", 16 } });
+			bool EditorSceneUnchanged = false;
+			if (SceneAfterPlay && (*SceneAfterPlay)["result"]["isError"] == false)
+				for (const Json& Entity : (*SceneAfterPlay)["result"]["structuredContent"]["entities"])
+					if (Entity.value("entityId", std::string{}) == CubeID)
+						EditorSceneUnchanged = Entity["transform"]["translation"] == EditedTranslation;
+			PF_CHECK(Tests, EditorSceneUnchanged &&
+				(*SceneAfterPlay)["result"]["structuredContent"]["dirty"] == false &&
+				(*SceneAfterPlay)["result"]["structuredContent"]["revision"] == RedoInfo["revision"]);
+			const std::filesystem::path TemplateDescriptorPath(PF_EDITOR_MCP_PLAYER_TEMPLATE_DESCRIPTOR);
+			auto TemplateDescriptor = PulseForge::LoadExportTemplateDescriptor(TemplateDescriptorPath);
+			PF_CHECK(Tests, TemplateDescriptor.has_value());
+			if (!TemplateDescriptor) return;
+			auto CreateBuildProfile = CallTool(76, "build.profile.create");
+			PF_CHECK(Tests, CreateBuildProfile && (*CreateBuildProfile)["result"]["isError"] == false &&
+				(*CreateBuildProfile)["result"]["structuredContent"]["profile"].is_object());
+			if (!CreateBuildProfile || (*CreateBuildProfile)["result"]["isError"] != false) return;
+			const char* TargetPlatform = TemplateDescriptor->TargetPlatform == PulseForge::ExportTargetPlatform::Windows ? "windows" :
+				TemplateDescriptor->TargetPlatform == PulseForge::ExportTargetPlatform::Linux ? "linux" : "macos";
+			const char* Architecture = TemplateDescriptor->TargetArchitecture == PulseForge::ExportTargetArchitecture::X64
+				? "x64" : "arm64";
+			const std::string Configuration(PulseForge::GetCookedBuildConfigurationName(TemplateDescriptor->Configuration));
+			auto ConfigureBuildProfile = CallTool(77, "build.profile.configure", {
+				{ "displayName", "MCP fresh Starter3D workflow" }, { "targetPlatform", TargetPlatform },
+				{ "architecture", Architecture }, { "configuration", Configuration },
+				{ "startupSceneId", NewProjectInfo["startupSceneId"] }, { "dynamicRootIds", Json::array() },
+				{ "defaultOutputPath", "Build/Exports/MCP fresh Starter3D workflow" } });
+			PF_CHECK(Tests, ConfigureBuildProfile && (*ConfigureBuildProfile)["result"]["isError"] == false);
+			if (!ConfigureBuildProfile || (*ConfigureBuildProfile)["result"]["isError"] != false) return;
+			auto SaveBuildProfile = CallTool(78, "build.profile.save", {
+				{ "projectRelativePath", "MCP fresh Starter3D.pfbuildprofile" } });
+			PF_CHECK(Tests, SaveBuildProfile && (*SaveBuildProfile)["result"]["isError"] == false);
+			auto SelectTemplate = CallTool(79, "build.template.select", {
+				{ "descriptorPath", TemplateDescriptorPath.generic_string() } });
+			PF_CHECK(Tests, SelectTemplate && (*SelectTemplate)["result"]["isError"] == false);
+			auto ValidateBuild = CallTool(80, "build.validate");
+			PF_CHECK(Tests, ValidateBuild && (*ValidateBuild)["result"]["isError"] == false &&
+				(*ValidateBuild)["result"]["structuredContent"]["valid"] == true &&
+				(*ValidateBuild)["result"]["structuredContent"]["savedContentReady"] == true);
+			auto StartExport = CallTool(81, "build.export.start");
+			PF_CHECK(Tests, StartExport && (*StartExport)["result"]["isError"] == false);
+			if (!StartExport || (*StartExport)["result"]["isError"] != false) return;
+			Json ExportState = (*StartExport)["result"]["structuredContent"]["export"];
+			const auto ExportDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(75);
+			int ExportStatusID = 90;
+			while (ExportState.value("running", false) && std::chrono::steady_clock::now() < ExportDeadline)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(25));
+				auto ExportStatus = CallTool(ExportStatusID++, "build.export.status");
+				PF_CHECK(Tests, ExportStatus && (*ExportStatus)["result"]["isError"] == false);
+				if (!ExportStatus || (*ExportStatus)["result"]["isError"] != false) return;
+				ExportState = (*ExportStatus)["result"]["structuredContent"]["export"];
+			}
+			if (ExportState["running"] != false || ExportState["phase"] != "complete" || !ExportState["error"].is_null() ||
+				!ExportState["publishedOutput"].is_string())
+				PF_INFO("MCP fresh Starter3D export response: {}", ExportState.dump());
+			PF_CHECK(Tests, ExportState["running"] == false && ExportState["phase"] == "complete" &&
+				ExportState["error"].is_null() && ExportState["publishedOutput"].is_string());
+			if (ExportState["publishedOutput"].is_string())
+			{
+				const std::filesystem::path PublishedOutput = std::filesystem::u8path(
+					ExportState["publishedOutput"].get<std::string>());
+				const std::filesystem::path Entrypoint = PublishedOutput /
+					std::filesystem::u8path(TemplateDescriptor->Entrypoint);
+				std::error_code EntrypointError;
+				PF_CHECK(Tests, std::filesystem::is_regular_file(MakeFilesystemLongPathCompatible(Entrypoint), EntrypointError) &&
+					!EntrypointError);
+			}
 			const auto ChildExit = FinishChild();
 			PF_CHECK(Tests, ChildExit && *ChildExit == 0);
 			return;
