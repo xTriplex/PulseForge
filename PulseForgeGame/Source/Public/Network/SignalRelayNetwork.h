@@ -48,6 +48,28 @@ namespace PulseForgeGame
 		std::vector<SignalRelayNetworkText> Text;
 	};
 
+	struct SignalRelayNetworkMetrics final
+	{
+		uint64_t ServerTicks = 0;
+		uint64_t NetworkEventsProcessed = 0;
+		uint64_t EventBudgetFilledUpdates = 0;
+		uint64_t AcceptedInputPackets = 0;
+		uint64_t RejectedMessages = 0;
+		uint64_t ThrottledInputPackets = 0;
+		uint64_t SnapshotPacketsAttempted = 0;
+		uint64_t SnapshotPacketsQueued = 0;
+		uint64_t SnapshotSendFailures = 0;
+		uint64_t BytesSent = 0;
+		uint64_t BytesReceived = 0;
+		uint64_t PeakOutgoingQueueCommands = 0;
+		uint64_t PeakOutgoingQueueBytes = 0;
+		uint64_t MaximumUpdateMicroseconds = 0;
+		uint64_t TotalUpdateMicroseconds = 0;
+		uint32_t PeakConnectedPlayers = 0;
+		uint32_t MaximumRoundTripTimeMilliseconds = 0;
+		uint32_t MaximumPacketLossPartsPerMillion = 0;
+	};
+
 	// The Signal Relay server owns the only authoritative PlayerSession. Connected clients submit bounded,
 	// game-specific input state; the server maps it through the cooked action map and advances the normal runtime.
 	class SignalRelayDedicatedServer final
@@ -58,7 +80,8 @@ namespace PulseForgeGame
 		[[nodiscard]] static std::expected<std::unique_ptr<SignalRelayDedicatedServer>, SignalRelayNetworkError> Create(
 			std::shared_ptr<const PulseForge::CookedContentProvider> Content,
 			uint16_t Port,
-			size_t PlayerLimit = MaximumPlayers);
+			size_t PlayerLimit = MaximumPlayers,
+			bool EnableMetrics = false);
 		~SignalRelayDedicatedServer();
 		SignalRelayDedicatedServer(const SignalRelayDedicatedServer&) = delete;
 		SignalRelayDedicatedServer& operator=(const SignalRelayDedicatedServer&) = delete;
@@ -66,6 +89,8 @@ namespace PulseForgeGame
 		[[nodiscard]] uint16_t GetPort() const noexcept;
 		[[nodiscard]] uint32_t GetConnectedPlayers() const noexcept;
 		[[nodiscard]] const SignalRelayNetworkSnapshot& GetSnapshot() const noexcept;
+		// Returns and resets bounded counters accumulated since the previous sample. Call on the server thread.
+		[[nodiscard]] SignalRelayNetworkMetrics TakeMetrics() noexcept;
 		[[nodiscard]] std::expected<void, SignalRelayNetworkError> Advance(PulseForge::Timestep DeltaTime);
 		void Stop() noexcept;
 

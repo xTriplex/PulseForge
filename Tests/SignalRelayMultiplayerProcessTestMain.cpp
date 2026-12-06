@@ -23,10 +23,14 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <regex>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <unistd.h>
 
 namespace
@@ -230,7 +234,7 @@ namespace
 		}
 	}
 
-	bool StartServer(ServerProcess& Server, const std::filesystem::path& ContentRoot)
+	bool StartServer(ServerProcess& Server, const std::filesystem::path& ContentRoot, uint32_t TelemetryIntervalSeconds)
 	{
 		int OutputPipe[2]{};
 		if (::pipe(OutputPipe) != 0) return false;
@@ -242,11 +246,17 @@ namespace
 			(void)::dup2(OutputPipe[1], STDERR_FILENO);
 			::close(OutputPipe[1]);
 			const std::string Executable(PULSEFORGE_SIGNAL_RELAY_SERVER_EXE);
-			const std::string Content = ContentRoot.string();
-			std::array<char*, 6> Arguments{
-				const_cast<char*>(Executable.c_str()), const_cast<char*>("--content-root"),
-				const_cast<char*>(Content.c_str()), const_cast<char*>("--port"), const_cast<char*>("0"), nullptr };
-			::execv(Executable.c_str(), Arguments.data());
+			std::vector<std::string> Arguments{ Executable, "--content-root", ContentRoot.string(), "--port", "0" };
+			if (TelemetryIntervalSeconds != 0)
+			{
+				Arguments.emplace_back("--telemetry-interval-seconds");
+				Arguments.push_back(std::to_string(TelemetryIntervalSeconds));
+			}
+			std::vector<char*> ArgumentValues;
+			ArgumentValues.reserve(Arguments.size() + 1);
+			for (std::string& Argument : Arguments) ArgumentValues.push_back(Argument.data());
+			ArgumentValues.push_back(nullptr);
+			::execv(Executable.c_str(), ArgumentValues.data());
 			::_exit(127);
 		}
 		::close(OutputPipe[1]);
@@ -282,7 +292,11 @@ namespace
 	}
 
 	ClientProcess StartClient(
-		const std::filesystem::path& ContentRoot, uint16_t EndpointPort, std::string_view Role, const std::filesystem::path& Log)
+		const std::filesystem::path& ContentRoot,
+		uint16_t EndpointPort,
+		std::string_view Role,
+		const std::filesystem::path& Log,
+		uint32_t SoakSeconds = 0)
 	{
 		ClientProcess Client;
 		Client.Log = Log;
@@ -295,22 +309,26 @@ namespace
 			(void)::dup2(LogFile, STDERR_FILENO);
 			::close(LogFile);
 			const std::string Executable(PULSEFORGE_SIGNAL_RELAY_CLIENT_EXE);
-			const std::string Content = ContentRoot.string();
-			const std::string PortText = std::to_string(EndpointPort);
-			const std::string RoleText(Role);
-			std::array<char*, 8> Arguments{
-				const_cast<char*>(Executable.c_str()), const_cast<char*>("--content-root"),
-				const_cast<char*>(Content.c_str()), const_cast<char*>("--port"),
-				const_cast<char*>(PortText.c_str()), const_cast<char*>("--role"), const_cast<char*>(RoleText.c_str()), nullptr };
-			::execv(Executable.c_str(), Arguments.data());
+			std::vector<std::string> Arguments{ Executable, "--content-root", ContentRoot.string(), "--port",
+				std::to_string(EndpointPort), "--role", std::string(Role) };
+			if (SoakSeconds != 0)
+			{
+				Arguments.emplace_back("--soak-seconds");
+				Arguments.push_back(std::to_string(SoakSeconds));
+			}
+			std::vector<char*> ArgumentValues;
+			ArgumentValues.reserve(Arguments.size() + 1);
+			for (std::string& Argument : Arguments) ArgumentValues.push_back(Argument.data());
+			ArgumentValues.push_back(nullptr);
+			::execv(Executable.c_str(), ArgumentValues.data());
 			::_exit(127);
 		}
 		return Client;
 	}
 
-	bool WaitForClients(std::vector<ClientProcess>& Clients)
+	bool WaitForClients(std::vector<ClientProcess>& Clients, uint32_t TimeoutSeconds)
 	{
-		const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+		const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(TimeoutSeconds);
 		while (std::chrono::steady_clock::now() < Deadline)
 		{
 			bool AllExited = true;
@@ -350,7 +368,55 @@ namespace
 		return { std::istreambuf_iterator<char>(Input), std::istreambuf_iterator<char>() };
 	}
 
-	void RunProcessAcceptance(TestRunner& Tests)
+	uint64_t ReadTelemetryMetric(std::string_view Line, std::string_view Name)
+	{
+		const std::string Key = std::string(Name) + "=";
+		const size_t Start = Line.find(Key);
+		if (Start == std::string_view::npos) return 0;
+		const size_t ValueStart = Start + Key.size();
+		const size_t ValueEnd = Line.find_first_not_of("0123456789", ValueStart);
+		const char* Begin = Line.data() + ValueStart;
+		const char* End = Line.data() + (ValueEnd == std::string_view::npos ? Line.size() : ValueEnd);
+		uint64_t Value = 0;
+		const auto [ParsedEnd, Error] = std::from_chars(Begin, End, Value);
+		return Error == std::errc{} && ParsedEnd == End ? Value : 0;
+	}
+
+	void CheckSoakClient(TestRunner& Tests, const ClientProcess& Client, std::string_view Role, uint32_t SoakSeconds)
+	{
+		const std::string Output = ReadLog(Client.Log);
+		const std::regex SamplePattern(
+			R"(PULSEFORGE_SIGNAL_RELAY_SOAK_SAMPLE=PASS; elapsed_seconds=(\d+); tick=(\d+); players=(\d+); player_number=(\d+))");
+		std::vector<std::array<uint64_t, 4>> Samples;
+		for (std::sregex_iterator It(Output.begin(), Output.end(), SamplePattern), End; It != End; ++It)
+			Samples.push_back({ std::stoull((*It)[1].str()), std::stoull((*It)[2].str()),
+				std::stoull((*It)[3].str()), std::stoull((*It)[4].str()) });
+		const std::string EscapedRole(Role);
+		const std::regex CompletionPattern(
+			"PULSEFORGE_SIGNAL_RELAY_SOAK_CLIENT=PASS; role=" + EscapedRole +
+			R"(; seconds=(\d+); final_tick=(\d+); samples=(\d+))");
+		std::smatch Completion;
+		const bool HasCompletion = std::regex_search(Output, Completion, CompletionPattern);
+		const size_t MinimumSamples = (std::max)(size_t{ 1 }, static_cast<size_t>(SoakSeconds / 60));
+		PF_CHECK(Tests, HasCompletion && Client.ExitCode == 0);
+		PF_CHECK(Tests, Samples.size() >= MinimumSamples);
+		if (HasCompletion)
+		{
+			PF_CHECK(Tests, std::stoul(Completion[1].str()) == SoakSeconds);
+			PF_CHECK(Tests, std::stoull(Completion[2].str()) >= static_cast<uint64_t>(SoakSeconds) * 30);
+			PF_CHECK(Tests, std::stoul(Completion[3].str()) == Samples.size());
+		}
+		for (size_t Index = 0; Index < Samples.size(); ++Index)
+		{
+			PF_CHECK(Tests, Samples[Index][2] == 2 && Samples[Index][3] >= 1 && Samples[Index][3] <= 4);
+			if (Index > 0)
+				PF_CHECK(Tests, Samples[Index][0] > Samples[Index - 1][0] && Samples[Index][1] > Samples[Index - 1][1]);
+		}
+		if (!HasCompletion || Client.ExitCode != 0)
+			std::cerr << "Signal Relay soak client failed (exit " << Client.ExitCode << "): " << Output << '\n';
+	}
+
+	void RunProcessAcceptance(TestRunner& Tests, uint32_t SoakSeconds)
 	{
 		const auto Identifier = UUID::Generate();
 		PF_CHECK(Tests, Identifier.has_value());
@@ -399,7 +465,7 @@ namespace
 		if (!Cooked) return;
 
 		ServerProcess Server;
-		const bool Started = StartServer(Server, Request.OutputRoot);
+		const bool Started = StartServer(Server, Request.OutputRoot, SoakSeconds == 0 ? 0 : 60);
 		PF_CHECK(Tests, Started);
 		if (!Started)
 		{
@@ -419,12 +485,17 @@ namespace
 			return;
 		}
 		std::vector<ClientProcess> Clients;
-		Clients.push_back(StartClient(Request.OutputRoot, FirstConditioner.GetPort(), "driver", Root / "driver.log"));
-		Clients.push_back(StartClient(Request.OutputRoot, SecondConditioner.GetPort(), "observer", Root / "observer.log"));
+		const std::string_view DriverRole = SoakSeconds == 0 ? "driver" : "soak-driver";
+		const std::string_view ObserverRole = SoakSeconds == 0 ? "observer" : "soak-observer";
+		Clients.push_back(StartClient(Request.OutputRoot, FirstConditioner.GetPort(), DriverRole,
+			Root / "driver.log", SoakSeconds));
+		Clients.push_back(StartClient(Request.OutputRoot, SecondConditioner.GetPort(), ObserverRole,
+			Root / "observer.log", SoakSeconds));
 		const bool FirstConditioned = FirstConditioner.Start();
 		const bool SecondConditioned = SecondConditioner.Start();
 		PF_CHECK(Tests, FirstConditioned && SecondConditioned);
-		const bool Finished = WaitForClients(Clients);
+		const uint32_t ClientTimeout = SoakSeconds == 0 ? 60 : SoakSeconds + 120;
+		const bool Finished = WaitForClients(Clients, ClientTimeout);
 		PF_CHECK(Tests, Finished);
 		for (const ClientProcess& Client : Clients)
 		{
@@ -434,8 +505,12 @@ namespace
 			else
 			{
 				const std::string Log = ReadLog(Client.Log);
-				PF_CHECK(Tests, Log.find("PULSEFORGE_SIGNAL_RELAY_CLIENT=PASS") != std::string::npos);
-				PF_CHECK(Tests, Log.find("completed_rounds=3") != std::string::npos);
+				if (SoakSeconds == 0)
+				{
+					PF_CHECK(Tests, Log.find("PULSEFORGE_SIGNAL_RELAY_CLIENT=PASS") != std::string::npos);
+					PF_CHECK(Tests, Log.find("completed_rounds=3") != std::string::npos);
+				}
+				else CheckSoakClient(Tests, Client, Client.Log.filename() == "driver.log" ? "driver" : "observer", SoakSeconds);
 			}
 		}
 		PF_CHECK(Tests, FirstConditioner.GetForwardedServerPackets() > 0);
@@ -453,13 +528,78 @@ namespace
 		PF_CHECK(Tests, Server.OutputText.find("PULSEFORGE_SERVER_STOP=PASS") != std::string::npos);
 		if (Server.OutputText.find("PULSEFORGE_SERVER_STOP=PASS") == std::string::npos)
 			std::cerr << "Signal Relay dedicated server output: " << Server.OutputText << '\n';
+		if (SoakSeconds != 0)
+		{
+			uint64_t MetricsSamples = 0;
+			uint64_t TotalTicks = 0;
+			uint64_t AcceptedInputs = 0;
+			uint64_t SnapshotPacketsQueued = 0;
+			uint64_t SnapshotSendFailures = 0;
+			uint64_t BytesSent = 0;
+			uint64_t BytesReceived = 0;
+			uint64_t PeakPlayers = 0;
+			uint64_t PeakQueueCommands = 0;
+			uint64_t PeakQueueBytes = 0;
+			uint64_t MaximumRttMilliseconds = 0;
+			uint64_t MaximumPacketLossPartsPerMillion = 0;
+			size_t Start = 0;
+			while ((Start = Server.OutputText.find("PULSEFORGE_SERVER_TELEMETRY=1", Start)) != std::string::npos)
+			{
+				const size_t End = Server.OutputText.find('\n', Start);
+				const std::string_view Line(Server.OutputText.data() + Start,
+					(End == std::string::npos ? Server.OutputText.size() : End) - Start);
+				++MetricsSamples;
+				TotalTicks += ReadTelemetryMetric(Line, "ticks");
+				AcceptedInputs += ReadTelemetryMetric(Line, "accepted_inputs");
+				SnapshotPacketsQueued += ReadTelemetryMetric(Line, "snapshots_queued");
+				SnapshotSendFailures += ReadTelemetryMetric(Line, "snapshot_send_failures");
+				BytesSent += ReadTelemetryMetric(Line, "bytes_sent");
+				BytesReceived += ReadTelemetryMetric(Line, "bytes_received");
+				PeakPlayers = (std::max)(PeakPlayers, ReadTelemetryMetric(Line, "peak_players"));
+				PeakQueueCommands = (std::max)(PeakQueueCommands,
+					ReadTelemetryMetric(Line, "peak_outgoing_queue_commands"));
+				PeakQueueBytes = (std::max)(PeakQueueBytes, ReadTelemetryMetric(Line, "peak_outgoing_queue_bytes"));
+				MaximumRttMilliseconds = (std::max)(MaximumRttMilliseconds,
+					ReadTelemetryMetric(Line, "max_rtt_ms"));
+				MaximumPacketLossPartsPerMillion = (std::max)(MaximumPacketLossPartsPerMillion,
+					ReadTelemetryMetric(Line, "max_packet_loss_ppm"));
+				Start = End == std::string::npos ? Server.OutputText.size() : End + 1;
+			}
+			PF_CHECK(Tests, MetricsSamples >= (std::max)(uint64_t{ 1 }, static_cast<uint64_t>(SoakSeconds / 60)));
+			PF_CHECK(Tests, TotalTicks >= static_cast<uint64_t>(SoakSeconds) * 30);
+			PF_CHECK(Tests, AcceptedInputs > 0 && SnapshotPacketsQueued > 0 && SnapshotSendFailures == 0);
+			PF_CHECK(Tests, BytesSent > 0 && BytesReceived > 0 && PeakPlayers == 2);
+			std::cout << "SIGNAL_RELAY_PROCESS_SOAK_METRICS=PASS; samples=" << MetricsSamples
+				<< "; ticks=" << TotalTicks << "; accepted_inputs=" << AcceptedInputs
+				<< "; snapshots_queued=" << SnapshotPacketsQueued << "; bytes_sent=" << BytesSent
+				<< "; bytes_received=" << BytesReceived << "; peak_queue_commands=" << PeakQueueCommands
+				<< "; peak_queue_bytes=" << PeakQueueBytes << "; max_rtt_ms=" << MaximumRttMilliseconds
+				<< "; max_packet_loss_ppm=" << MaximumPacketLossPartsPerMillion << '\n';
+		}
 	}
 }
 
-int main()
+int main(int ArgumentCount, char** ArgumentValues)
 {
 	PulseForge::Log::Init();
+	uint32_t SoakSeconds = 0;
+	if (ArgumentCount == 3 && std::string_view(ArgumentValues[1]) == "--soak-seconds")
+	{
+		const std::string_view DurationText(ArgumentValues[2]);
+		const auto [End, Error] = std::from_chars(DurationText.data(), DurationText.data() + DurationText.size(), SoakSeconds);
+		if (Error != std::errc{} || End != DurationText.data() + DurationText.size() ||
+			SoakSeconds == 0 || SoakSeconds > 86'400)
+		{
+			std::cerr << "Usage: PulseForgeSignalRelayMultiplayerProcessTests [--soak-seconds 1..86400]\n";
+			return 2;
+		}
+	}
+	else if (ArgumentCount != 1)
+	{
+		std::cerr << "Usage: PulseForgeSignalRelayMultiplayerProcessTests [--soak-seconds 1..86400]\n";
+		return 2;
+	}
 	TestRunner Tests;
-	RunProcessAcceptance(Tests);
+	RunProcessAcceptance(Tests, SoakSeconds);
 	return Tests.Finish();
 }

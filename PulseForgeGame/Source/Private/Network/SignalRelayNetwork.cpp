@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <initializer_list>
@@ -150,6 +151,17 @@ namespace PulseForgeGame
 				return false;
 			}
 			return true;
+		}
+
+		uint64_t GetOutgoingQueueBytes(ENetList* Queue) noexcept
+		{
+			uint64_t Bytes = 0;
+			for (ENetListIterator It = enet_list_begin(Queue); It != enet_list_end(Queue); It = enet_list_next(It))
+			{
+				const auto* Command = reinterpret_cast<const ENetOutgoingCommand*>(It);
+				if (Command->packet) Bytes += Command->packet->dataLength;
+			}
+			return Bytes;
 		}
 
 		std::optional<Json> ParseMessage(const ENetPacket* Packet)
@@ -340,6 +352,8 @@ namespace PulseForgeGame
 		size_t PlayerLimit = 0;
 		uint64_t Tick = 0;
 		uint8_t AppliedMask = 0;
+		SignalRelayNetworkMetrics Metrics;
+		bool MetricsEnabled = false;
 		bool Running = true;
 
 		~Impl()
@@ -349,6 +363,7 @@ namespace PulseForgeGame
 
 		void Reject(ENetPeer* Peer, std::string_view Message)
 		{
+			if (MetricsEnabled) ++Metrics.RejectedMessages;
 			Json Response = MakeMessage("reject");
 			Response["reason"] = Message;
 			(void)SendJson(Peer, Response, ENET_PACKET_FLAG_RELIABLE);
@@ -413,7 +428,11 @@ namespace PulseForgeGame
 				return;
 			}
 			PeerState& State = Found->second;
-			if (State.InputPacketsThisUpdate >= MaximumInputPacketsPerPeerPerUpdate) return;
+			if (State.InputPacketsThisUpdate >= MaximumInputPacketsPerPeerPerUpdate)
+			{
+				if (MetricsEnabled) ++Metrics.ThrottledInputPackets;
+				return;
+			}
 			++State.InputPacketsThisUpdate;
 			if (!HasExactFields(Message, { "protocol", "type", "sequence", "moveX", "moveY", "interact", "retry" }) ||
 				Message["type"] != "input" || !Message["sequence"].is_number_unsigned() ||
@@ -442,14 +461,18 @@ namespace PulseForgeGame
 			State.LastInputSequence = Sequence;
 			State.LastInputTick = Tick;
 			State.InputMask = Mask;
+			if (MetricsEnabled) ++Metrics.AcceptedInputPackets;
 		}
 
 		void PollEvents()
 		{
 			for (auto& [Peer, State] : Peers) State.InputPacketsThisUpdate = 0;
 			ENetEvent Event{};
-			for (size_t Count = 0; Count < MaximumNetworkEventsPerUpdate && enet_host_service(Host, &Event, 0) > 0; ++Count)
+			size_t Count = 0;
+			while (Count < MaximumNetworkEventsPerUpdate && enet_host_service(Host, &Event, 0) > 0)
 			{
+				++Count;
+				if (MetricsEnabled) ++Metrics.NetworkEventsProcessed;
 				switch (Event.type)
 				{
 				case ENET_EVENT_TYPE_CONNECT:
@@ -473,6 +496,7 @@ namespace PulseForgeGame
 					break;
 				}
 			}
+			if (MetricsEnabled && Count == MaximumNetworkEventsPerUpdate) ++Metrics.EventBudgetFilledUpdates;
 		}
 
 		std::expected<void, SignalRelayNetworkError> ApplyAggregateInput()
@@ -497,8 +521,50 @@ namespace PulseForgeGame
 		void BroadcastSnapshot(const Json& Message)
 		{
 			for (const auto& [Peer, State] : Peers)
-				(void)SendJson(Peer, Message, ENET_PACKET_FLAG_UNSEQUENCED);
+			{
+				const bool Sent = SendJson(Peer, Message, ENET_PACKET_FLAG_UNSEQUENCED);
+				if (!MetricsEnabled) continue;
+				++Metrics.SnapshotPacketsAttempted;
+				if (Sent) ++Metrics.SnapshotPacketsQueued;
+				else ++Metrics.SnapshotSendFailures;
+			}
+			if (MetricsEnabled) RecordQueueAndPeerMetrics();
 			enet_host_flush(Host);
+		}
+
+		void RecordQueueAndPeerMetrics()
+		{
+			Metrics.PeakConnectedPlayers = (std::max)(Metrics.PeakConnectedPlayers,
+				static_cast<uint32_t>(Peers.size()));
+			for (size_t Index = 0; Index < Host->peerCount; ++Index)
+			{
+				ENetPeer& Peer = Host->peers[Index];
+				if (Peer.state != ENET_PEER_STATE_CONNECTED) continue;
+				const uint64_t CommandCount = enet_list_size(&Peer.outgoingCommands) +
+					enet_list_size(&Peer.outgoingSendReliableCommands);
+				const uint64_t QueuedBytes = GetOutgoingQueueBytes(&Peer.outgoingCommands) +
+					GetOutgoingQueueBytes(&Peer.outgoingSendReliableCommands);
+				Metrics.PeakOutgoingQueueCommands = (std::max)(Metrics.PeakOutgoingQueueCommands, CommandCount);
+				Metrics.PeakOutgoingQueueBytes = (std::max)(Metrics.PeakOutgoingQueueBytes, QueuedBytes);
+				Metrics.MaximumRoundTripTimeMilliseconds = (std::max)(Metrics.MaximumRoundTripTimeMilliseconds,
+					Peer.roundTripTime);
+				const uint64_t PacketLossPartsPerMillion = static_cast<uint64_t>(Peer.packetLoss) * 1'000'000u /
+					ENET_PEER_PACKET_LOSS_SCALE;
+				Metrics.MaximumPacketLossPartsPerMillion = (std::max)(
+					Metrics.MaximumPacketLossPartsPerMillion,
+					static_cast<uint32_t>((std::min)(PacketLossPartsPerMillion,
+						static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)()))));
+			}
+		}
+
+		void RecordHostBytes() noexcept
+		{
+			Metrics.BytesSent += Host->totalSentData;
+			Metrics.BytesReceived += Host->totalReceivedData;
+			Host->totalSentData = 0;
+			Host->totalSentPackets = 0;
+			Host->totalReceivedData = 0;
+			Host->totalReceivedPackets = 0;
 		}
 	};
 
@@ -508,7 +574,10 @@ namespace PulseForgeGame
 	}
 
 	std::expected<std::unique_ptr<SignalRelayDedicatedServer>, SignalRelayNetworkError> SignalRelayDedicatedServer::Create(
-		std::shared_ptr<const PulseForge::CookedContentProvider> Content, uint16_t Port, size_t PlayerLimit)
+		std::shared_ptr<const PulseForge::CookedContentProvider> Content,
+		uint16_t Port,
+		size_t PlayerLimit,
+		bool EnableMetrics)
 	{
 		using namespace PulseForge;
 		if (!Content) return std::unexpected(Error("Dedicated server requires validated cooked content"));
@@ -518,6 +587,7 @@ namespace PulseForgeGame
 		if (!Implementation->Runtime.IsInitialized()) return std::unexpected(Error("Could not initialize ENet"));
 		Implementation->Content = std::move(Content);
 		Implementation->PlayerLimit = PlayerLimit;
+		Implementation->MetricsEnabled = EnableMetrics;
 		auto ActionMap = Implementation->Content->LoadGameplayInput(Implementation->Content->GetProjectID());
 		if (!ActionMap) return std::unexpected(Error("Could not load cooked gameplay input: " + ActionMap.error().Message));
 		auto Controls = ResolveRelayControls(*ActionMap);
@@ -571,10 +641,20 @@ namespace PulseForgeGame
 		return m_Impl ? m_Impl->Snapshot : Empty;
 	}
 
+	SignalRelayNetworkMetrics SignalRelayDedicatedServer::TakeMetrics() noexcept
+	{
+		if (!m_Impl || !m_Impl->MetricsEnabled) return {};
+		SignalRelayNetworkMetrics Metrics = m_Impl->Metrics;
+		m_Impl->Metrics = {};
+		return Metrics;
+	}
+
 	std::expected<void, SignalRelayNetworkError> SignalRelayDedicatedServer::Advance(PulseForge::Timestep DeltaTime)
 	{
 		using namespace PulseForge;
 		if (!m_Impl || !m_Impl->Running) return std::unexpected(Error("Dedicated server is stopped"));
+		const auto UpdateStarted = m_Impl->MetricsEnabled ? std::chrono::steady_clock::now() :
+			std::chrono::steady_clock::time_point{};
 		const double DeltaSeconds = DeltaTime.GetSeconds();
 		if (!std::isfinite(DeltaSeconds) || DeltaSeconds <= 0.0 || DeltaSeconds > 0.25)
 			return std::unexpected(Error("Dedicated server frame delta must be finite and in (0, 0.25]"));
@@ -593,6 +673,17 @@ namespace PulseForgeGame
 			static_cast<uint32_t>(m_Impl->Peers.size()), m_Impl->Snapshot);
 		if (!Message) return std::unexpected(Message.error());
 		m_Impl->BroadcastSnapshot(*Message);
+		if (m_Impl->MetricsEnabled)
+		{
+			m_Impl->RecordQueueAndPeerMetrics();
+			m_Impl->RecordHostBytes();
+			const auto UpdateMicroseconds = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now() - UpdateStarted).count());
+			++m_Impl->Metrics.ServerTicks;
+			m_Impl->Metrics.TotalUpdateMicroseconds += UpdateMicroseconds;
+			m_Impl->Metrics.MaximumUpdateMicroseconds = (std::max)(
+				m_Impl->Metrics.MaximumUpdateMicroseconds, UpdateMicroseconds);
+		}
 		return {};
 	}
 

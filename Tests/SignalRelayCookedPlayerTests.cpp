@@ -310,7 +310,7 @@ void RunSignalRelayMultiplayerTests(TestRunner& Tests)
 	PF_CHECK(Tests, PresentationSession.GetRuntimeUIViewport().FramebufferWidth == PresentationViewport.FramebufferWidth &&
 		PresentationSession.GetRuntimeUIViewport().FramebufferHeight == PresentationViewport.FramebufferHeight);
 	PresentationSession.Stop();
-	auto ServerResult = SignalRelayDedicatedServer::Create(*Provider, 0, 4);
+	auto ServerResult = SignalRelayDedicatedServer::Create(*Provider, 0, 4, true);
 	PF_CHECK(Tests, ServerResult.has_value());
 	if (!ServerResult) return;
 	auto Server = std::move(*ServerResult);
@@ -605,6 +605,15 @@ void RunSignalRelayMultiplayerTests(TestRunner& Tests)
 		{ return SignalRelayHudContains(State, "SCORE 000"); }));
 	PF_CHECK(Tests, SignalRelayHudContains(Reconnected->GetSnapshot(), "SCORE 000"));
 	PF_CHECK(Tests, SignalRelayHudContains(Reconnected->GetSnapshot(), "Restore both modules"));
+	const SignalRelayNetworkMetrics Metrics = Server->TakeMetrics();
+	PF_CHECK(Tests, Metrics.ServerTicks > 0 && Metrics.NetworkEventsProcessed > 0);
+	PF_CHECK(Tests, Metrics.AcceptedInputPackets > 0 && Metrics.RejectedMessages > 0);
+	PF_CHECK(Tests, Metrics.SnapshotPacketsAttempted > 0 && Metrics.SnapshotPacketsQueued > 0 &&
+		Metrics.SnapshotSendFailures == 0);
+	PF_CHECK(Tests, Metrics.BytesSent > 0 && Metrics.BytesReceived > 0 && Metrics.PeakConnectedPlayers == 4);
+	PF_CHECK(Tests, Metrics.TotalUpdateMicroseconds >= Metrics.MaximumUpdateMicroseconds);
+	const SignalRelayNetworkMetrics DrainedMetrics = Server->TakeMetrics();
+	PF_CHECK(Tests, DrainedMetrics.ServerTicks == 0 && DrainedMetrics.BytesSent == 0 && DrainedMetrics.BytesReceived == 0);
 	Third->Disconnect();
 	Fourth->Disconnect();
 	Reconnected->Disconnect();

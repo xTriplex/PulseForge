@@ -121,6 +121,90 @@ namespace
 			<< " final_tick=" << Client.GetSnapshot().Tick << '\n';
 		return 0;
 	}
+
+	int RunSoak(SignalRelayNetworkClient& Client, uint32_t DurationSeconds, bool Driver)
+	{
+		if (!WaitFor(Client, [&Client] { return Client.IsReady() && Client.GetSnapshot().ConnectedPlayers >= 2; }))
+		{
+			std::cerr << "Signal Relay soak client did not join a two-player session\n";
+			return 3;
+		}
+		using Clock = std::chrono::steady_clock;
+		const auto Started = Clock::now();
+		auto NextInput = Started;
+		auto LastProgress = Started;
+		uint64_t LastTick = Client.GetSnapshot().Tick;
+		uint32_t LastSampleSeconds = 0;
+		while (Clock::now() - Started < std::chrono::seconds(DurationSeconds))
+		{
+			Client.Poll();
+			if (!Client.GetRejection().empty())
+			{
+				std::cerr << "Signal Relay soak client rejected: " << Client.GetRejection() << '\n';
+				return 4;
+			}
+			const SignalRelayNetworkSnapshot& Snapshot = Client.GetSnapshot();
+			if (Snapshot.ConnectedPlayers < 2)
+			{
+				std::cerr << "Signal Relay soak session lost a player\n";
+				return 5;
+			}
+			if (Snapshot.Tick > LastTick)
+			{
+				LastTick = Snapshot.Tick;
+				LastProgress = Clock::now();
+			}
+			else if (Clock::now() - LastProgress > std::chrono::seconds(5))
+			{
+				std::cerr << "Signal Relay soak client stopped receiving authoritative snapshots at tick " << LastTick << '\n';
+				return 6;
+			}
+
+			const uint32_t ElapsedSeconds = static_cast<uint32_t>(
+				std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - Started).count());
+			while (ElapsedSeconds >= LastSampleSeconds + 60)
+			{
+				LastSampleSeconds += 60;
+				std::cout << "PULSEFORGE_SIGNAL_RELAY_SOAK_SAMPLE=PASS; elapsed_seconds=" << LastSampleSeconds
+					<< "; tick=" << Snapshot.Tick << "; players=" << Snapshot.ConnectedPlayers
+					<< "; player_number=" << Client.GetPlayerNumber() << std::endl;
+			}
+
+			if (Clock::now() >= NextInput)
+			{
+				SignalRelayInputState Input;
+				const uint64_t Phase = Snapshot.Tick % 600;
+				if (Driver)
+				{
+					Input.MoveX = Phase < 180 ? 0.5f : (Phase < 360 ? -0.5f : 0.0f);
+					Input.Interact = Snapshot.Tick % 600 < 6;
+				}
+				else Input.MoveY = Phase < 300 ? 0.5f : -0.5f;
+				if (!Client.SendInput(Input))
+				{
+					std::cerr << "Signal Relay soak client could not queue gameplay input\n";
+					return 7;
+				}
+				NextInput = Clock::now() + std::chrono::milliseconds(16);
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(4));
+		}
+
+		if (LastSampleSeconds < DurationSeconds)
+		{
+			LastSampleSeconds = DurationSeconds;
+			const SignalRelayNetworkSnapshot& Snapshot = Client.GetSnapshot();
+			std::cout << "PULSEFORGE_SIGNAL_RELAY_SOAK_SAMPLE=PASS; elapsed_seconds=" << LastSampleSeconds
+				<< "; tick=" << Snapshot.Tick << "; players=" << Snapshot.ConnectedPlayers
+				<< "; player_number=" << Client.GetPlayerNumber() << std::endl;
+		}
+		const SignalRelayNetworkSnapshot& FinalSnapshot = Client.GetSnapshot();
+		std::cout << "PULSEFORGE_SIGNAL_RELAY_SOAK_CLIENT=PASS; role=" << (Driver ? "driver" : "observer")
+			<< "; seconds=" << DurationSeconds << "; final_tick=" << FinalSnapshot.Tick
+			<< "; samples=" << (LastSampleSeconds + 59) / 60 << std::endl;
+		Client.Disconnect();
+		return 0;
+	}
 }
 
 int main(int ArgumentCount, char** ArgumentValues)
@@ -128,10 +212,11 @@ int main(int ArgumentCount, char** ArgumentValues)
 	using namespace PulseForge;
 	using namespace PulseForgeGame;
 	Log::Init();
-	if (ArgumentCount != 7 || std::string_view(ArgumentValues[1]) != "--content-root" ||
+	if ((ArgumentCount != 7 && ArgumentCount != 9) || std::string_view(ArgumentValues[1]) != "--content-root" ||
 		std::string_view(ArgumentValues[3]) != "--port" || std::string_view(ArgumentValues[5]) != "--role")
 	{
-		std::cerr << "Usage: SignalRelayNetworkProcessClient --content-root PATH --port PORT --role driver|observer\n";
+		std::cerr << "Usage: SignalRelayNetworkProcessClient --content-root PATH --port PORT --role "
+			"driver|observer|soak-driver|soak-observer [--soak-seconds 1..86400]\n";
 		return 2;
 	}
 #if !defined(PF_BUILD_CONFIGURATION)
@@ -167,12 +252,29 @@ int main(int ArgumentCount, char** ArgumentValues)
 		return 3;
 	}
 	auto Client = std::move(*Connected);
-	if (std::string_view(ArgumentValues[6]) == "driver") return RunDriver(*Client);
-	if (std::string_view(ArgumentValues[6]) != "observer")
+	const std::string_view Role(ArgumentValues[6]);
+	if (ArgumentCount == 9)
 	{
-		std::cerr << "Signal Relay network client role must be driver or observer\n";
-		return 2;
+		if (std::string_view(ArgumentValues[7]) != "--soak-seconds")
+		{
+			std::cerr << "Signal Relay soak duration option is invalid\n";
+			return 2;
+		}
+		const std::string_view DurationText(ArgumentValues[8]);
+		uint32_t DurationSeconds = 0;
+		const auto [DurationEnd, DurationError] = std::from_chars(
+			DurationText.data(), DurationText.data() + DurationText.size(), DurationSeconds);
+		if (DurationError != std::errc{} || DurationEnd != DurationText.data() + DurationText.size() ||
+			DurationSeconds == 0 || DurationSeconds > 86'400 || (Role != "soak-driver" && Role != "soak-observer"))
+		{
+			std::cerr << "Signal Relay soak role and duration are invalid\n";
+			return 2;
+		}
+		return RunSoak(*Client, DurationSeconds, Role == "soak-driver");
 	}
-	return RunObserver(*Client);
+	if (Role == "driver") return RunDriver(*Client);
+	if (Role == "observer") return RunObserver(*Client);
+	std::cerr << "Signal Relay network client role must be driver or observer\n";
+	return 2;
 #endif
 }
