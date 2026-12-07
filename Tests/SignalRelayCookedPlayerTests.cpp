@@ -454,6 +454,40 @@ void RunSignalRelayMultiplayerTests(TestRunner& Tests)
 		}
 	}
 
+	// Build configuration is manifest provenance for cooked payload loading, but it is part of the
+	// multiplayer handshake identity. A Release client must not join a Debug authoritative session.
+	AssetCookRequest ReleaseRequest = Request;
+	ReleaseRequest.Compatibility.Configuration = CookedBuildConfiguration::Release;
+	ReleaseRequest.OutputRoot = Root / "ReleaseContent";
+	const auto ReleaseCooked = AssetCookService::Cook(ReleaseRequest);
+	PF_CHECK(Tests, ReleaseCooked.has_value());
+	if (ReleaseCooked)
+	{
+		PF_CHECK(Tests, !ReleaseCooked->StagingCleanupPending && ReleaseCooked->ProductCount >= 10);
+		auto ReleaseProvider = CookedContentProvider::Open(ReleaseRequest.OutputRoot, ReleaseRequest.Compatibility);
+		PF_CHECK(Tests, ReleaseProvider.has_value());
+		if (ReleaseProvider)
+		{
+			PF_CHECK(Tests, (*ReleaseProvider)->GetCompatibility().Configuration == CookedBuildConfiguration::Release);
+			auto ReleaseClientResult = SignalRelayNetworkClient::Connect("127.0.0.1", Server->GetPort(), *ReleaseProvider);
+			PF_CHECK(Tests, ReleaseClientResult.has_value());
+			if (ReleaseClientResult)
+			{
+				auto ReleaseClient = std::move(*ReleaseClientResult);
+				for (uint32_t Attempt = 0; Attempt < 2000 && ReleaseClient->GetRejection().empty(); ++Attempt)
+				{
+					ReleaseClient->Poll();
+					PF_CHECK(Tests, Server->Advance(Timestep(1.0 / 60.0)).has_value());
+					ReleaseClient->Poll();
+					if (ReleaseClient->GetRejection().empty())
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				PF_CHECK(Tests, ReleaseClient->GetRejection().find("does not match") != std::string::npos);
+				PF_CHECK(Tests, Server->GetConnectedPlayers() == 2);
+			}
+		}
+	}
+
 	// A Windows client has a different local platform tag and generation-prefixed payload paths,
 	// but its verified products and gameplay settings can match this Linux server exactly.
 	const auto CrossPlatformRoot = Root / "CrossPlatformContent";
